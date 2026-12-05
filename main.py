@@ -27602,16 +27602,21 @@ def get_naplan_numeracy_dates(
     db: Session = Depends(get_db)
 ):
     try:
+        sydney_upload_date = func.date(
+            func.timezone(
+                "Australia/Sydney",
+                QuestionNumeracyLC.created_at
+            )
+        )
+
         dates = (
-            db.query(func.date(QuestionNumeracyLC.created_at))
+            db.query(sydney_upload_date)
             .filter(
                 func.lower(QuestionNumeracyLC.subject) == "numeracy",
                 QuestionNumeracyLC.year == class_year
             )
             .distinct()
-            .order_by(
-                func.date(QuestionNumeracyLC.created_at).desc()
-            )
+            .order_by(sydney_upload_date.desc())
             .all()
         )
 
@@ -27632,6 +27637,7 @@ def get_naplan_numeracy_dates(
             status_code=500,
             detail="Failed to fetch available dates"
         )
+
 @app.get("/api/exams/oc-reading-dates/{class_year}")
 def get_oc_reading_dates(
     class_year: str,
@@ -130761,6 +130767,12 @@ def get_available_naplan_batches(
     print(f"   date       = {date}")
 
     try:
+        sydney_upload_date = func.date(
+            func.timezone(
+                "Australia/Sydney",
+                QuestionNumeracyLC.created_at
+            )
+        )
 
         # --------------------------------------------------
         # STEP 1: Verify matching rows before distinct query
@@ -130771,9 +130783,10 @@ def get_available_naplan_batches(
             db.query(QuestionNumeracyLC)
             .filter(
                 QuestionNumeracyLC.year == class_year,
-                func.date(
-                    QuestionNumeracyLC.created_at
-                ) == date,
+                func.lower(QuestionNumeracyLC.subject) == "numeracy",
+                sydney_upload_date == datetime.strptime(
+                    date, "%Y-%m-%d"
+                ).date(),
             )
             .all()
         )
@@ -130802,9 +130815,10 @@ def get_available_naplan_batches(
             db.query(QuestionNumeracyLC)
             .filter(
                 QuestionNumeracyLC.year == class_year,
-                func.date(
-                    QuestionNumeracyLC.created_at
-                ) == date,
+                func.lower(QuestionNumeracyLC.subject) == "numeracy",
+                sydney_upload_date == datetime.strptime(
+                    date, "%Y-%m-%d"
+                ).date(),
                 QuestionNumeracyLC.batch_id.isnot(None)
             )
             .all()
@@ -130831,9 +130845,10 @@ def get_available_naplan_batches(
             db.query(QuestionNumeracyLC.batch_id)
             .filter(
                 QuestionNumeracyLC.year == class_year,
-                func.date(
-                    QuestionNumeracyLC.created_at
-                ) == date,
+                func.lower(QuestionNumeracyLC.subject) == "numeracy",
+                sydney_upload_date == datetime.strptime(
+                    date, "%Y-%m-%d"
+                ).date(),
                 QuestionNumeracyLC.batch_id.isnot(None)
             )
             .distinct()
