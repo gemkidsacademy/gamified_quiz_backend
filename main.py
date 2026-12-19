@@ -10,6 +10,7 @@ import time
 from datetime import datetime, timedelta, time as datetime_time
 from zoneinfo import ZoneInfo
 SYDNEY_TZ = ZoneInfo("Australia/Sydney")
+from academy_time import academy_now, academy_today, interview_has_started
 # Google APIs
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
@@ -10942,7 +10943,8 @@ def get_parent_teacher_interview_event(
             ParentTeacherInterviewInvitation.status == "SENT",
             ParentTeacherInterviewEvent.center_code == center_code,
             ParentTeacherInterviewEvent.status == "UPCOMING",
-            ParentTeacherInterviewEvent.event_date >= date.today()
+            # Sydney date, not the server's UTC date (see academy_time.py)
+            ParentTeacherInterviewEvent.event_date >= academy_today()
         )
         .order_by(
             ParentTeacherInterviewInvitation.created_at.desc()
@@ -12216,6 +12218,34 @@ def change_parent_teacher_interview_booking(
     if not current_slot:
         raise HTTPException(status_code=404, detail="Current interview slot not found.")
 
+    # --------------------------------------------------
+    # Block changes once the interview has started or the
+    # event day is over (Sydney time, not server UTC).
+    # --------------------------------------------------
+    event = (
+        db.query(ParentTeacherInterviewEvent)
+        .filter(
+            ParentTeacherInterviewEvent.id == booking.event_id,
+            ParentTeacherInterviewEvent.center_code == center_code
+        )
+        .first()
+    )
+
+    if not event:
+        raise HTTPException(status_code=404, detail="Interview event not found.")
+
+    if interview_has_started(event.event_date, current_slot.start_time):
+        raise HTTPException(
+            status_code=400,
+            detail="This interview has already taken place and can no longer be changed."
+        )
+
+    if interview_has_started(event.event_date, request.start_time):
+        raise HTTPException(
+            status_code=400,
+            detail="This interview time has already passed."
+        )
+
     availability = (
         db.query(ParentTeacherInterviewTeacherAvailability)
         .filter(
@@ -12853,7 +12883,7 @@ def get_completed_parent_teacher_interview_event_summary(
         .filter(
             ParentTeacherInterviewEvent.id == event_id,
             ParentTeacherInterviewEvent.center_code == center_code,
-            ParentTeacherInterviewEvent.event_date < date.today()
+            ParentTeacherInterviewEvent.event_date < academy_today()
         )
         .first()
     )
@@ -13595,6 +13625,12 @@ def create_parent_teacher_interview_booking(
         raise HTTPException(
             status_code=404,
             detail="Interview event not found."
+        )
+
+    if interview_has_started(event.event_date, request.start_time):
+        raise HTTPException(
+            status_code=400,
+            detail="This interview time has already passed."
         )
 
     # ------------------------------------
@@ -16263,9 +16299,9 @@ def get_completed_parent_teacher_interview_events(
     db: Session = Depends(get_db)
 ):
     # --------------------------------------------------
-    # Get today's date
+    # Get today's date (Sydney, not the server's UTC date)
     # --------------------------------------------------
-    today = date.today()
+    today = academy_today()
 
     
 
