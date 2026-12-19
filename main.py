@@ -10,6 +10,24 @@ import time
 from datetime import datetime, timedelta, time as datetime_time
 from zoneinfo import ZoneInfo
 SYDNEY_TZ = ZoneInfo("Australia/Sydney")
+from academy_time import DEFAULT_TIMEZONE, local_now, interview_has_started
+
+
+def get_center_time_zone(db, center_code):
+    """The centre's IANA timezone (Center.time_zone), e.g. Australia/Sydney.
+    Falls back to DEFAULT_TIMEZONE when the centre or its timezone is missing."""
+    center = db.query(Center).filter(Center.center_code == center_code).first()
+    return (center.time_zone if center and center.time_zone else DEFAULT_TIMEZONE)
+
+
+def center_now(db, center_code):
+    """Current wall-clock time at the centre (naive datetime)."""
+    return local_now(get_center_time_zone(db, center_code))
+
+
+def center_today(db, center_code):
+    """Today's date at the centre, not the server's UTC date."""
+    return center_now(db, center_code).date()
 # Google APIs
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
@@ -10942,7 +10960,8 @@ def get_parent_teacher_interview_event(
             ParentTeacherInterviewInvitation.status == "SENT",
             ParentTeacherInterviewEvent.center_code == center_code,
             ParentTeacherInterviewEvent.status == "UPCOMING",
-            ParentTeacherInterviewEvent.event_date >= date.today()
+            # Centre's local date, not the server's UTC date (see academy_time.py)
+            ParentTeacherInterviewEvent.event_date >= center_today(db, center_code)
         )
         .order_by(
             ParentTeacherInterviewInvitation.created_at.desc()
@@ -12216,6 +12235,36 @@ def change_parent_teacher_interview_booking(
     if not current_slot:
         raise HTTPException(status_code=404, detail="Current interview slot not found.")
 
+    # --------------------------------------------------
+    # Block changes once the interview has started or the
+    # event day is over (centre's local time, not server UTC).
+    # --------------------------------------------------
+    event = (
+        db.query(ParentTeacherInterviewEvent)
+        .filter(
+            ParentTeacherInterviewEvent.id == booking.event_id,
+            ParentTeacherInterviewEvent.center_code == center_code
+        )
+        .first()
+    )
+
+    if not event:
+        raise HTTPException(status_code=404, detail="Interview event not found.")
+
+    now_at_center = center_now(db, center_code)
+
+    if interview_has_started(event.event_date, current_slot.start_time, now_at_center):
+        raise HTTPException(
+            status_code=400,
+            detail="This interview has already taken place and can no longer be changed."
+        )
+
+    if interview_has_started(event.event_date, request.start_time, now_at_center):
+        raise HTTPException(
+            status_code=400,
+            detail="This interview time has already passed."
+        )
+
     availability = (
         db.query(ParentTeacherInterviewTeacherAvailability)
         .filter(
@@ -12853,7 +12902,7 @@ def get_completed_parent_teacher_interview_event_summary(
         .filter(
             ParentTeacherInterviewEvent.id == event_id,
             ParentTeacherInterviewEvent.center_code == center_code,
-            ParentTeacherInterviewEvent.event_date < date.today()
+            ParentTeacherInterviewEvent.event_date < center_today(db, center_code)
         )
         .first()
     )
@@ -13595,6 +13644,14 @@ def create_parent_teacher_interview_booking(
         raise HTTPException(
             status_code=404,
             detail="Interview event not found."
+        )
+
+    if interview_has_started(
+        event.event_date, request.start_time, center_now(db, center_code)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="This interview time has already passed."
         )
 
     # ------------------------------------
@@ -16263,9 +16320,9 @@ def get_completed_parent_teacher_interview_events(
     db: Session = Depends(get_db)
 ):
     # --------------------------------------------------
-    # Get today's date
+    # Get today's date at the centre (not the server's UTC date)
     # --------------------------------------------------
-    today = date.today()
+    today = center_today(db, center_code)
 
     
 
@@ -16344,7 +16401,9 @@ def get_parent_teacher_interview_events(
     )
 
     return {
-        "events": events
+        "events": events,
+        # Lets the portal work out "today" in the centre's own timezone.
+        "center_time_zone": get_center_time_zone(db, center_code)
     }
 
 @app.get("/parent-teacher-interview/events")
