@@ -37,7 +37,9 @@ from typing import Optional
 import jwt
 
 TOKEN_ALGORITHM = "HS256"
-TOKEN_ISSUER = "gemkids-main-backend"
+# Shared by the main and chatbot backends, so one login works on both
+# (set the same AUTH_TOKEN_SECRET on both Railway services).
+TOKEN_ISSUER = "gemkids"
 
 # Endpoints anyone may call without logging in.
 PUBLIC_PATHS = {
