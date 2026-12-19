@@ -18,6 +18,7 @@ from googleapiclient.errors import HttpError
 from google.cloud import storage
 
 from fastapi.middleware.cors import CORSMiddleware 
+from auth import AuthMiddleware, issue_token
 from pydantic import BaseModel, EmailStr, Field
 from dotenv import load_dotenv
 from werkzeug.security import generate_password_hash
@@ -8960,6 +8961,9 @@ except Exception as e:
 app = FastAPI(title="Gem Kids Gamified Quiz API")
 
  
+# Login token check. Must be added before CORSMiddleware (see auth.py).
+app.add_middleware(AuthMiddleware)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -9951,7 +9955,7 @@ def send_otp_sms(phone_number: str, otp: int):
         from_=twilio_number,
         to=phone_number
     )
-    print(f"Sent OTP {otp} to {phone_number}, SID: {message.sid}")
+    print(f"Sent OTP, SID: {message.sid}")
 
 def sync_oc_homework_profile_report_record(
     db,
@@ -20865,7 +20869,7 @@ def guest_send_whatsapp_otp(
 
     otp = generate_otp()
 
-    print(f"[DEBUG] Generated OTP {otp} for {contact}")
+    print("[DEBUG] Generated guest OTP")
 
     # ------------------------------------
     # Store OTP
@@ -25192,6 +25196,7 @@ def student_login(
         return {
             "message": "Login successful",
             "user_type": "admin",
+            "access_token": issue_token("admin", admin.username, admin.role, admin.center_code),
             "admin": {
                 "id": admin.id,
                 "username": admin.username,
@@ -25224,6 +25229,7 @@ def student_login(
     return {
         "message": "Login successful",
         "user_type": "student",
+        "access_token": issue_token("student", student.student_id, "STUDENT", student.center_code),
         "student": {
             "student_id": student.student_id,
             "name": student.name,
@@ -131163,7 +131169,6 @@ def login_exam_module(
 
     print("Received login request")
     print(f"Entered Username: {login_data.student_id}")
-    print(f"Entered Password: {login_data.password}")
 
     # ==================================================
     # STEP 1: CHECK ADMIN USERS TABLE FIRST
@@ -131188,7 +131193,6 @@ def login_exam_module(
         print("Admin user found")
         print(f"Database Username: {admin_user.username}")
         print(f"Database Role: {admin_user.role}")
-        print(f"Database Password: {admin_user.password}")
 
         print("Checking admin password...")
 
@@ -131212,10 +131216,8 @@ def login_exam_module(
             "name": admin_user.full_name,
             "center_code": admin_user.center_code,
             "email": admin_user.email,
+            "access_token": issue_token("admin", admin_user.username, admin_user.role, admin_user.center_code),
         }
-
-        print("Returning admin response:")
-        print(admin_response)
 
         print("================ LOGIN REQUEST END ================\n")
 
@@ -131278,10 +131280,9 @@ def login_exam_module(
 
             "redirect_to": "ADMIN_PANEL",
 
-        }
+            "access_token": issue_token("teacher", teacher.username, "CENTER_TEACHER", teacher.center_code),
 
-        print("Returning teacher response:")
-        print(teacher_response)
+        }
 
         print("================ LOGIN REQUEST END ================\n")
 
@@ -131330,10 +131331,8 @@ def login_exam_module(
             "parent_email": student.parent_email,
             "class_name": student.class_name,
             "class_day": student.class_day,
+            "access_token": issue_token("student", student.student_id, "STUDENT", getattr(student, "center_code", None)),
         }
-
-        print("Returning student response:")
-        print(student_response)
 
         print("================ LOGIN REQUEST END ================\n")
 
@@ -132922,7 +132921,7 @@ def send_otp_endpoint(
     # --------------------------------------------------
     otp = generate_otp()
 
-    print(f"[DEBUG] Generated OTP for {email}: {otp}")
+    print("[DEBUG] Generated OTP")
 
     
 
@@ -133208,13 +133207,10 @@ def guest_verify_otp(
     otp_store.pop(contact, None)
 
     return {
-
         "message": "OTP verified",
-
         "user_type": "guest",
-
+        "access_token": issue_token("guest", guest_user.contact, "GUEST"),
         "guest": guest
-
     }
 
         
@@ -133255,6 +133251,7 @@ def verify_otp(request: OTPVerify, db: Session = Depends(get_db)):
         return {
             "message": "OTP verified",
             "user_type": "admin",
+            "access_token": issue_token("admin", admin.username, admin.role, admin.center_code),
             "admin": {
                 "id": admin.id,
                 "username": admin.username,
@@ -133284,6 +133281,7 @@ def verify_otp(request: OTPVerify, db: Session = Depends(get_db)):
     return {
         "message": "OTP verified",
         "user_type": "student",
+        "access_token": issue_token("parent", email, "PARENT", student.center_code),
         "student": {
             "student_id": student.student_id,
             "name": student.name,
@@ -133313,6 +133311,7 @@ def interview_booking_admin_login(
     if admin and admin.password == data.password:
         return {
             "success": True,
+            "access_token": issue_token("admin", admin.username, "CENTER_ADMIN", admin.center_code),
             "interview_admin": {
                 "id": admin.id,
                 "username": admin.username,
@@ -133333,6 +133332,7 @@ def interview_booking_admin_login(
     if teacher and teacher.password == data.password:
         return {
             "success": True,
+            "access_token": issue_token("teacher", teacher.username, "TEACHER", teacher.center_code),
             "interview_admin": {
                 "id": teacher.id,
                 "username": teacher.username,
@@ -133375,7 +133375,7 @@ def login(request: LoginRequest, response: Response, db: Session = Depends(get_d
         raise HTTPException(status_code=400, detail="OTP expired")
 
     if str(request.otp) != str(record["otp"]):
-        print(f"[WARNING] Entered OTP ({request.otp}) does not match stored OTP ({record['otp']})")
+        print(f"[WARNING] Entered OTP does not match for phone {phone[-3:]}")
         raise HTTPException(status_code=400, detail="Invalid OTP")
 
     print(f"[INFO] OTP for phone {phone} is valid")
@@ -133413,8 +133413,12 @@ def login(request: LoginRequest, response: Response, db: Session = Depends(get_d
         "class_day": user.class_day  # optional
     }
 
-    print(f"[INFO] Login successful for user {user.name}")
-    return {"message": "Login successful", "user": user_info}
+    print(f"[INFO] Login successful for user {user.id}")
+    return {
+        "message": "Login successful",
+        "access_token": issue_token("student", user.id, "STUDENT"),
+        "user": user_info,
+    }
 
 
 
@@ -134696,7 +134700,7 @@ def guest_send_otp(
     # --------------------------------------------------
 
     otp = generate_otp()
-    print(f"[DEBUG] Generated OTP for {contact}: {otp}")
+    print("[DEBUG] Generated guest OTP")
 
     # --------------------------------------------------
     # Save OTP + Guest Details
