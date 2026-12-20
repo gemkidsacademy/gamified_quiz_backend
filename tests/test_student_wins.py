@@ -68,6 +68,7 @@ def setup(monkeypatch):
             send_email=send_email,
             current_year_for_centre=lambda code: 2026,
             wp_client_factory=lambda: state["wp"],
+            centre_name_for_code=lambda code: {"MP01": "Marsden Park Centre"}.get(code),
         )
     )
     state["client"] = TestClient(app)
@@ -120,6 +121,16 @@ def test_options_lists_programs_and_centres(setup):
     assert r.status_code == 200
     assert r.json()["centres"] == CENTRES
     assert "Selective preparation" in r.json()["programs"]
+    # The login's centre (MP01 = "Marsden Park Centre") is preselected.
+    assert r.json()["default_centre_id"] == 5692
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [("Marsden Park", 5692), ("rouse-hill", 5693), ("Gem Kids Rouse Hill", 5693), ("Frisco", None), (None, None)],
+)
+def test_match_centre(name, expected):
+    assert student_wins.match_centre(CENTRES, name) == expected
 
 
 # --- Happy path -----------------------------------------------------------

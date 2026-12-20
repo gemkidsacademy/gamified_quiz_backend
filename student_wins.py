@@ -358,6 +358,25 @@ def build_email(
 # ---------------------------------------------------------------------------
 
 
+def _name_key(name: Optional[str]) -> str:
+    return re.sub(r"[^a-z0-9]", "", (name or "").lower())
+
+
+def match_centre(centres: List[dict], centre_name: Optional[str]) -> Optional[int]:
+    """The website centre whose name matches the login's centre (Center.center_name)."""
+    key = _name_key(centre_name)
+    if not key:
+        return None
+    for centre in centres:
+        if _name_key(centre["name"]) == key:
+            return centre["id"]
+    for centre in centres:
+        other = _name_key(centre["name"])
+        if other and (other in key or key in other):
+            return centre["id"]
+    return None
+
+
 def require_staff_login(request: Request) -> dict:
     """The caller's token claims. Admins and teachers only.
 
@@ -383,6 +402,7 @@ def create_router(
     send_email: SendEmail,
     current_year_for_centre: Callable[[Optional[str]], int],
     wp_client_factory: Callable[[], WordPressClient] = wordpress_client_from_env,
+    centre_name_for_code: Callable[[Optional[str]], Optional[str]] = lambda code: None,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -398,9 +418,15 @@ def create_router(
 
     @router.get("/student-wins/options")
     def student_win_options(request: Request):
-        require_staff_login(request)
-        client = wp_client_factory()
-        return {"programs": PROGRAMS, "centres": load_centres(client)}
+        claims = require_staff_login(request)
+        centres = load_centres(wp_client_factory())
+        return {
+            "programs": PROGRAMS,
+            "centres": centres,
+            "default_centre_id": match_centre(
+                centres, centre_name_for_code(claims.get("center_code"))
+            ),
+        }
 
     @router.post("/student-wins")
     async def submit_student_win(

@@ -9047,6 +9047,17 @@ def _send_student_win_email(to_email, subject, html_body, reply_to=None, attachm
         raise RuntimeError(f"SendGrid status {response.status_code}")
 
 
+def _student_win_centre_name(center_code):
+    if not center_code:
+        return None
+    db = SessionLocal()
+    try:
+        center = db.query(Center).filter(Center.center_code == center_code).first()
+        return center.center_name if center else None
+    finally:
+        db.close()
+
+
 def _student_win_current_year(center_code):
     db = SessionLocal()
     try:
@@ -9059,6 +9070,7 @@ app.include_router(
     student_wins.create_router(
         send_email=_send_student_win_email,
         current_year_for_centre=_student_win_current_year,
+        centre_name_for_code=_student_win_centre_name,
     )
 )
 # ---------------------------
