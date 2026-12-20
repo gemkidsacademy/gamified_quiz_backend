@@ -221,20 +221,23 @@ def test_view_links_only_for_ready_files(env):
 
 
 def test_cycle_uses_centre_time_zone():
-    # Wed 13 Jan 2027 06:30 UTC = 5:30 pm in Melbourne (past deadline)
-    # but still 12:30 am Wednesday in Chicago.
-    moment = datetime(2027, 1, 13, 6, 30)
+    # Uploads are due Saturday 8 pm at the centre.
+    # Sat 16 Jan 2027 09:30 UTC = 8:30 pm in Melbourne (past the deadline)
+    # but only 3:30 am Saturday in Chicago.
+    moment = datetime(2027, 1, 16, 9, 30)
     assert sm.cycle_for(moment, "Australia/Melbourne") == date(2027, 1, 18)
     assert sm.cycle_for(moment, "America/Chicago") == date(2027, 1, 11)
-    # 4:59 pm Melbourne is still this week
-    assert sm.cycle_for(datetime(2027, 1, 13, 5, 59), "Australia/Melbourne") == date(2027, 1, 11)
+    # 7:59 pm Saturday in Melbourne is still this week
+    assert sm.cycle_for(datetime(2027, 1, 16, 8, 59), "Australia/Melbourne") == date(2027, 1, 11)
+    # Sunday belongs to the next week's cycle
+    assert sm.cycle_for(datetime(2027, 1, 16, 14, 0), "Australia/Melbourne") == date(2027, 1, 18)
 
 
 def test_summary_shows_local_deadline(env):
     r = env["client"].get("/social/summary", headers=env["be"]).json()
     assert r["time_zone"] == "Australia/Melbourne"
     assert r["cycle_week"] == "2027-01-11"
-    assert r["upload_deadline_local"] == "2027-01-13 17:00"
+    assert r["upload_deadline_local"] == "2027-01-16 20:00"
 
 
 def test_post_time_is_stored_in_centre_time(env):
