@@ -9073,6 +9073,29 @@ app.include_router(
         centre_name_for_code=_student_win_centre_name,
     )
 )
+
+# ---------------------------
+# Social media routine (franchise uploads -> drafted posts -> approval)
+# ---------------------------
+import social_media
+
+social_media.SocialBase.metadata.create_all(bind=engine)
+
+
+def _social_centres(db):
+    return [
+        {"center_code": c.center_code, "center_name": c.center_name}
+        for c in db.query(Center).order_by(Center.center_name).all()
+    ]
+
+
+app.include_router(
+    social_media.create_router(
+        session_factory=SessionLocal,
+        time_zone_for_centre=get_center_time_zone,
+        list_centres=_social_centres,
+    )
+)
 # ---------------------------
 # In-memory OTP storage
 # ---------------------------
