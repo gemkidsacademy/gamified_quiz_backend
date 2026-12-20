@@ -39,10 +39,11 @@ SOCIAL_ALLOWED_ORIGINS     optional, websites allowed to upload
 
 Weekly timing
 -------------
-Uploads are due Wednesday 5 pm in the centre's own time zone (never
-Sydney or UTC by default). An upload belongs to the "cycle" whose
-deadline is the next Wednesday 5 pm at the centre; the cycle is named by
-the Monday of that week.
+Uploads are due Saturday 8 pm in the centre's own time zone (never
+Sydney or UTC by default); Claude reads them on Sunday and drafts the
+posts. An upload belongs to the "cycle" whose deadline is the next
+Saturday 8 pm at the centre; the cycle is named by the Monday of that
+week.
 """
 
 from __future__ import annotations
@@ -98,8 +99,8 @@ MAX_CAPTION_LENGTH = 2200  # Instagram's caption limit
 LINK_TTL_SECONDS = 15 * 60
 UNUSED_RETENTION_DAYS = 90
 
-UPLOAD_DEADLINE_WEEKDAY = 2  # Wednesday (Monday = 0)
-UPLOAD_DEADLINE_TIME = time(17, 0)
+UPLOAD_DEADLINE_WEEKDAY = 5  # Saturday (Monday = 0)
+UPLOAD_DEADLINE_TIME = time(20, 0)
 DEFAULT_POST_TIME = time(18, 30)
 DEFAULT_TIMEZONE = "Australia/Sydney"
 
@@ -211,7 +212,7 @@ def to_local(utc_naive: datetime, tz_name: str) -> datetime:
 def cycle_for(utc_naive: datetime, tz_name: str) -> date:
     """Monday (centre date) of the cycle an upload made at this moment joins.
 
-    Before Wednesday 5 pm local it joins this week's cycle; after it, next
+    Before Saturday 8 pm local it joins this week's cycle; after it, next
     week's.
     """
     local = to_local(utc_naive, tz_name)
