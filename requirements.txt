@@ -114,3 +114,4 @@ xxhash==3.6.0
 yarl==1.22.0
 zopfli==0.4.1
 zstandard==0.25.0
+boto3==1.45.5
