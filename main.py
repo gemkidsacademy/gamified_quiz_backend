@@ -9015,6 +9015,52 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# ---------------------------
+# Share a student win (franchise admin -> pending Achievement on the website)
+# ---------------------------
+import student_wins
+
+
+def _send_student_win_email(to_email, subject, html_body, reply_to=None, attachments=None):
+    import base64
+
+    message = Mail(
+        from_email="noreply@gemkidsacademy.com.au",
+        to_emails=to_email,
+        subject=subject,
+        html_content=html_body,
+    )
+    if reply_to:
+        message.reply_to = Email(reply_to)
+    for filename, content_type, data in attachments or []:
+        message.add_attachment(
+            Attachment(
+                FileContent(base64.b64encode(data).decode()),
+                FileName(filename),
+                FileType(content_type),
+                Disposition("attachment"),
+            )
+        )
+    response = SendGridAPIClient(SENDGRID_API_KEY).send(message)
+    if response.status_code >= 300:
+        raise RuntimeError(f"SendGrid status {response.status_code}")
+
+
+def _student_win_current_year(center_code):
+    db = SessionLocal()
+    try:
+        return center_today(db, center_code).year
+    finally:
+        db.close()
+
+
+app.include_router(
+    student_wins.create_router(
+        send_email=_send_student_win_email,
+        current_year_for_centre=_student_win_current_year,
+    )
+)
 # ---------------------------
 # In-memory OTP storage
 # ---------------------------
