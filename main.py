@@ -9080,6 +9080,7 @@ app.include_router(
 import social_media
 
 social_media.SocialBase.metadata.create_all(bind=engine)
+social_media.add_missing_columns(engine)
 
 
 def _social_centres(db):
@@ -9089,11 +9090,21 @@ def _social_centres(db):
     ]
 
 
+def _social_child_names(db, center_code):
+    """Students' names at the centre, so post captions can be checked for them."""
+    return [
+        name
+        for (name,) in db.query(Student.name).filter(Student.center_code == center_code).all()
+        if name
+    ]
+
+
 app.include_router(
     social_media.create_router(
         session_factory=SessionLocal,
         time_zone_for_centre=get_center_time_zone,
         list_centres=_social_centres,
+        child_names_for_centre=_social_child_names,
     )
 )
 # ---------------------------

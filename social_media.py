@@ -175,6 +175,12 @@ class SocialPost(SocialBase):
     approved_by = Column(String(150), nullable=True)
     approved_at = Column(DateTime, nullable=True)
     scheduled_by = Column(String(150), nullable=True)
+    # The finished image or video (branded artwork, cut reel) that will be
+    # published. Head office approves exactly this file.
+    asset_key = Column(String(300), nullable=True)
+    asset_content_type = Column(String(100), nullable=True)
+    asset_size_bytes = Column(Integer, nullable=True)
+    asset_pending_key = Column(String(300), nullable=True)  # link handed out, not finished
     created_at = Column(DateTime, nullable=False, default=utcnow)
     updated_at = Column(DateTime, nullable=False, default=utcnow)
 
@@ -500,8 +506,8 @@ def upload_out(u: SocialUpload, storage: Optional[Storage], tz_name: str) -> dic
     return out
 
 
-def post_out(p: SocialPost) -> dict:
-    return {
+def post_out(p: SocialPost, storage: Optional["Storage"] = None, checks: Optional[List[dict]] = None) -> dict:
+    out = {
         "id": p.id,
         "center_code": p.center_code,
         "brand": p.brand,
@@ -518,7 +524,146 @@ def post_out(p: SocialPost) -> dict:
         "centre_comment": p.centre_comment,
         "head_office_comment": p.head_office_comment,
         "approved_by": p.approved_by,
+        "has_asset": bool(p.asset_key),
+        "asset_content_type": p.asset_content_type,
     }
+    if storage is not None and p.asset_key:
+        out["asset_url"] = storage.view_link(p.asset_key)
+    if checks is not None:
+        out["checks"] = checks
+    return out
+
+
+# Columns added after social_posts first went live. create_all() never
+# alters an existing table, so add them here (safe to run on every start).
+LATER_POST_COLUMNS = {
+    "asset_key": "VARCHAR(300)",
+    "asset_content_type": "VARCHAR(100)",
+    "asset_size_bytes": "INTEGER",
+    "asset_pending_key": "VARCHAR(300)",
+}
+
+
+def add_missing_columns(engine) -> List[str]:
+    from sqlalchemy import inspect, text
+
+    inspector = inspect(engine)
+    if "social_posts" not in inspector.get_table_names():
+        return []
+    have = {c["name"] for c in inspector.get_columns("social_posts")}
+    added = []
+    with engine.begin() as conn:
+        for name, sql_type in LATER_POST_COLUMNS.items():
+            if name not in have:
+                conn.execute(text(f"ALTER TABLE social_posts ADD COLUMN {name} {sql_type}"))
+                added.append(name)
+    return added
+
+
+# ---------------------------------------------------------------------------
+# Content rules (set by head office, Dec 2026)
+# ---------------------------------------------------------------------------
+# * Each brand has its own link: Gem posts use the Gem contact page,
+#   RoboThink posts use the RoboThink trial-class page. No other links.
+# * Facebook allows only about 8 posts with a link in the caption per Page
+#   per month. Past that, put the link in the image or rely on the Page's
+#   website button.
+# * Captions never name children.
+#
+# SOCIAL_GEM_LINK             default https://gemkidsacademy.com.au/contact
+# SOCIAL_ROBOTHINK_LINK       the RoboThink trial-class link
+# SOCIAL_MONTHLY_LINK_LIMIT   default 8
+
+DEFAULT_GEM_LINK = "https://gemkidsacademy.com.au/contact"
+DEFAULT_MONTHLY_LINK_LIMIT = 8
+BLOCK = "block"  # head office can't approve until it's fixed
+CONFIRM = "confirm"  # head office can approve after confirming it's fine
+
+URL_PATTERN = re.compile(
+    r"(?:https?://|www\.)[^\s)\]>,]+|\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com\.au|net\.au|org\.au|com|net|org|au|io|co)(?:/[^\s)\]>,]*)?",
+    re.IGNORECASE,
+)
+
+
+def brand_link(brand: str) -> Optional[str]:
+    if brand == "RoboThink":
+        return (os.getenv("SOCIAL_ROBOTHINK_LINK") or "").strip() or None
+    return (os.getenv("SOCIAL_GEM_LINK") or "").strip() or DEFAULT_GEM_LINK
+
+
+def monthly_link_limit() -> int:
+    try:
+        return max(0, int(os.getenv("SOCIAL_MONTHLY_LINK_LIMIT") or DEFAULT_MONTHLY_LINK_LIMIT))
+    except ValueError:
+        return DEFAULT_MONTHLY_LINK_LIMIT
+
+
+def links_in(caption: str) -> List[str]:
+    return [m.group(0).rstrip(".!?;:") for m in URL_PATTERN.finditer(caption or "")]
+
+
+def host_of(link: str) -> str:
+    link = re.sub(r"^https?://", "", link.strip(), flags=re.IGNORECASE)
+    host = link.split("/")[0].lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def name_words(names: Iterable[str]) -> set:
+    """Each part of each child's name, 3+ letters, e.g. "Ava Lee" -> {"Ava", "Lee"}."""
+    words = set()
+    for name in names or []:
+        for part in re.split(r"[\s\-']+", name or ""):
+            part = part.strip(".,")
+            if len(part) >= 3 and part.isalpha():
+                words.add(part[0].upper() + part[1:].lower())
+    return words
+
+
+def caption_checks(caption: str, brand: str, links_used: int, child_names: Iterable[str] = ()) -> List[dict]:
+    """Problems with a caption, as [{"rule", "level", "message"}].
+
+    links_used: posts with a caption link already approved for the same
+    Facebook Page (centre + brand) in the same calendar month.
+    """
+    problems = []
+    links = links_in(caption)
+    right = brand_link(brand)
+    if links:
+        if not right:
+            problems.append({
+                "rule": "brand_link",
+                "level": BLOCK,
+                "message": f"The {brand} link isn't set up yet, so the caption can't include a link.",
+            })
+        else:
+            wrong = [l for l in links if host_of(l) != host_of(right)]
+            if wrong:
+                problems.append({
+                    "rule": "brand_link",
+                    "level": BLOCK,
+                    "message": f"{brand} posts can only link to {right}. Remove {', '.join(wrong)}.",
+                })
+        limit = monthly_link_limit()
+        if links_used >= limit:
+            problems.append({
+                "rule": "monthly_links",
+                "level": BLOCK,
+                "message": (
+                    f"This Page has used its {limit} caption links for the month. "
+                    "Take the link out and put it in the image, or rely on the Page's website button."
+                ),
+            })
+    found = sorted(w for w in name_words(child_names) if re.search(rf"\b{re.escape(w)}\b", caption or ""))
+    if found:
+        problems.append({
+            "rule": "child_names",
+            "level": CONFIRM,
+            "message": (
+                f"The caption may name a child ({', '.join(found)}). "
+                "Captions never name children; confirm these words aren't names before approving."
+            ),
+        })
+    return problems
 
 
 # ---------------------------------------------------------------------------
@@ -602,8 +747,11 @@ def create_router(
     storage_factory: Callable[[], Optional[Storage]] = storage_from_env,
     now: Callable[[], datetime] = utcnow,
     meta_status_factory: Callable[[], dict] = lambda: meta_status(meta_token()),
+    child_names_for_centre: Callable[[Session, str], List[str]] = lambda db, code: [],
 ) -> APIRouter:
-    """list_centres(db) -> [{"center_code", "center_name"}]."""
+    """list_centres(db) -> [{"center_code", "center_name"}].
+    child_names_for_centre(db, code) -> the centre's students' names, so
+    captions can be checked for them."""
     router = APIRouter(prefix="/social")
 
     @contextmanager
@@ -669,6 +817,44 @@ def create_router(
                     status_code=409,
                     detail=f"Upload {upload_id} was already posted on {used.platform} for this Page.",
                 )
+
+    def links_used(db, post: SocialPost) -> int:
+        """Approved or scheduled Facebook posts with a caption link on the
+        same Page in the same month (centre time)."""
+        if "facebook" not in (post.platforms or ""):
+            return 0
+        month = (post.scheduled_local or "")[:7]
+        others = (
+            db.query(SocialPost)
+            .filter(
+                SocialPost.center_code == post.center_code,
+                SocialPost.brand == post.brand,
+                SocialPost.status.in_([APPROVED, SCHEDULED]),
+                SocialPost.id != post.id,
+            )
+            .all()
+        )
+        return sum(
+            1
+            for o in others
+            if (o.scheduled_local or "")[:7] == month and "facebook" in (o.platforms or "") and links_in(o.caption)
+        )
+
+    def checks_for(db, post: SocialPost, names_cache: Optional[dict] = None) -> List[dict]:
+        if names_cache is not None and post.center_code in names_cache:
+            names = names_cache[post.center_code]
+        else:
+            names = child_names_for_centre(db, post.center_code) or []
+            if names_cache is not None:
+                names_cache[post.center_code] = names
+        problems = caption_checks(post.caption, post.brand, links_used(db, post), names)
+        if not post.asset_key:
+            problems.append({
+                "rule": "finished_asset",
+                "level": BLOCK,
+                "message": "Attach the finished image or video, so head office approves exactly what will be published.",
+            })
+        return problems
 
     # -- overview ---------------------------------------------------------
 
@@ -864,7 +1050,14 @@ def create_router(
                 except ValueError:
                     raise HTTPException(status_code=400, detail="week_start must be YYYY-MM-DD.")
             posts = q.order_by(SocialPost.scheduled_utc).limit(500).all()
-            return {"posts": [post_out(p) for p in posts]}
+            storage = storage_factory()
+            names_cache: dict = {}
+            return {
+                "posts": [
+                    post_out(p, storage, checks_for(db, p, names_cache) if caller.head_office else None)
+                    for p in posts
+                ]
+            }
 
     def apply_post_fields(db, post: SocialPost, data: dict, creating: bool):
         if creating or "brand" in data:
@@ -978,6 +1171,15 @@ def create_router(
                     raise HTTPException(status_code=409, detail="This post can't be approved now.")
                 check_post_media(db, post.center_code, upload_ids_of(post))
                 check_repeats(db, post)
+                problems = checks_for(db, post)
+                blocking = [c for c in problems if c["level"] == BLOCK]
+                if not truthy(data.get("confirmed")):
+                    blocking += [c for c in problems if c["level"] == CONFIRM]
+                if blocking:
+                    raise HTTPException(
+                        status_code=422,
+                        detail={"message": " ".join(c["message"] for c in blocking), "checks": problems},
+                    )
                 post.status = APPROVED
                 post.approved_by = caller.username
                 post.approved_at = now()
@@ -1011,6 +1213,75 @@ def create_router(
             post.updated_at = now()
             db.commit()
             return post_out(post)
+
+    # -- finished asset ---------------------------------------------------
+
+    @router.post("/posts/{post_id}/asset/start")
+    def start_asset(post_id: int, request: Request, data: dict = Body(...)):
+        """Head office (or the drafting agent) uploads the finished image or video."""
+        caller = caller_from(request)
+        require_head_office(caller)
+        storage = need_storage()
+        content_type = (data.get("content_type") or "").lower()
+        ext = PHOTO_TYPES.get(content_type) or VIDEO_TYPES.get(content_type)
+        if not ext:
+            raise HTTPException(status_code=422, detail="Use a JPG, PNG, WebP, MP4, MOV or WebM file.")
+        with db_session() as db:
+            post = get_post(db, post_id, caller)
+            if post.status == SCHEDULED:
+                raise HTTPException(status_code=409, detail="This post is already scheduled.")
+            key = f"social/{post.center_code}/posts/{post.id}/{uuid.uuid4().hex}.{ext}"
+            post.asset_pending_key = key
+            post.asset_content_type = content_type if not post.asset_key else post.asset_content_type
+            post.updated_at = now()
+            db.commit()
+            return {
+                "upload_url": storage.upload_link(key, content_type),
+                "key": key,
+                "content_type": content_type,
+                "expires_in": LINK_TTL_SECONDS,
+            }
+
+    @router.post("/posts/{post_id}/asset/finish")
+    def finish_asset(post_id: int, request: Request, data: dict = Body(...)):
+        caller = caller_from(request)
+        require_head_office(caller)
+        storage = need_storage()
+        with db_session() as db:
+            post = get_post(db, post_id, caller)
+            key = data.get("key")
+            if not key or key != post.asset_pending_key:
+                raise HTTPException(status_code=409, detail="Start the upload again.")
+            size = storage.size_of(key)
+            if size is None:
+                raise HTTPException(status_code=409, detail="The file hasn't arrived yet.")
+            content_type = (data.get("content_type") or "").lower()
+            is_video = content_type in VIDEO_TYPES or key.rsplit(".", 1)[-1] in VIDEO_TYPES.values()
+            limit = MAX_VIDEO_BYTES if is_video else MAX_PHOTO_BYTES
+            if size > limit:
+                storage.delete(key)
+                post.asset_pending_key = None
+                db.commit()
+                raise HTTPException(status_code=422, detail="That file is too big.")
+            old = post.asset_key
+            post.asset_key = key
+            post.asset_pending_key = None
+            post.asset_size_bytes = size
+            if content_type in PHOTO_TYPES or content_type in VIDEO_TYPES:
+                post.asset_content_type = content_type
+            # A new file means a new approval.
+            if post.status == APPROVED:
+                post.status = CENTRE_CONFIRMED
+                post.approved_by = None
+                post.approved_at = None
+            post.updated_at = now()
+            db.commit()
+            if old and old != key:
+                try:
+                    storage.delete(old)
+                except Exception:
+                    pass
+            return post_out(post, storage, checks_for(db, post))
 
     # -- upkeep -----------------------------------------------------------
 
