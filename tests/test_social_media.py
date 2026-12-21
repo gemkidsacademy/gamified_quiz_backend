@@ -846,15 +846,64 @@ def test_publish_switch_and_job(env, monkeypatch):
     assert env["client"].post("/social/maintenance/publish-due", headers=env["be"]).status_code == 403
 
 
-def test_daily_purge_job_removes_only_old_unused(env):
-    old = upload(env)
+def test_ninety_day_rule_covers_everything(env):
+    c = env["client"]
+    old_unused = upload(env)
     used = upload(env)
-    post = make_post(env, [used["id"]])
-    approve(env, post["id"])
-    env["client"].post(f"/social/posts/{post['id']}/decide", json={"action": "mark_scheduled"}, headers=env["ho"])
-    later = datetime(2027, 4, 20, 0, 0)  # more than 90 days after the uploads
-    assert sm.run_purge_job(env["Session"], storage_factory=lambda: env["storage"], now=lambda: later) == 1
+    published = make_post(env, [used["id"]])
+    approve(env, published["id"])
+    c.post(f"/social/posts/{published['id']}/decide", json={"action": "mark_scheduled"}, headers=env["ho"])
+    spare = make_post(env, [upload(env)["id"]])
+    c.post(f"/social/posts/{spare['id']}/plan", json={"reserve": True}, headers=env["be"])
     with env["Session"]() as db:
-        assert db.get(sm.SocialUpload, old["id"]).status == sm.REMOVED
-        assert db.get(sm.SocialUpload, used["id"]).status == sm.USED
-    assert sm.run_purge_job(env["Session"], storage_factory=lambda: None) == 0
+        published_asset = db.get(sm.SocialPost, published["id"]).asset_key
+        spare_asset = db.get(sm.SocialPost, spare["id"]).asset_key
+    # 89 days later nothing goes.
+    soon = datetime(2027, 4, 9, 0, 0)
+    assert sm.run_purge_job(env["Session"], storage_factory=lambda: env["storage"], now=lambda: soon)["removed"] == 0
+    later = datetime(2027, 4, 20, 0, 0)  # more than 90 days after everything above
+    result = sm.run_purge_job(env["Session"], storage_factory=lambda: env["storage"], now=lambda: later)
+    assert result == {"removed": 3, "posts_skipped": 1, "finished_files_removed": 2}
+    with env["Session"]() as db:
+        assert db.get(sm.SocialUpload, old_unused["id"]).status == sm.REMOVED
+        assert db.get(sm.SocialUpload, used["id"]).status == sm.REMOVED
+        p = db.get(sm.SocialPost, published["id"])
+        assert p.status == sm.SCHEDULED and p.asset_key is None and p.caption  # record kept
+        assert db.get(sm.SocialPost, spare["id"]).status == sm.SKIPPED
+        assert db.query(sm.SocialMediaUse).filter_by(upload_id=used["id"]).count() == 2  # register kept
+    assert published_asset in env["storage"].deleted and spare_asset in env["storage"].deleted
+    assert sm.run_purge_job(env["Session"], storage_factory=lambda: None)["removed"] == 0
+
+
+def test_spare_posts_wait_and_can_be_swapped_in(env):
+    c = env["client"]
+    gem = "Gem Kids Academy"
+    week = make_post(env, [upload(env, brand=gem)["id"]], brand=gem, when="2027-01-19T18:30")
+    spare = make_post(env, [upload(env, brand=gem)["id"]], brand=gem, when="2027-01-26T18:30")
+    r = c.post(f"/social/posts/{spare['id']}/plan", json={"reserve": True}, headers=env["be"])
+    assert r.json()["reserve"] is True
+    # Spares are listed with their flag; another centre can't touch them.
+    assert c.post(f"/social/posts/{spare['id']}/plan", json={"reserve": False}, headers=env["rh"]).status_code == 404
+    # An approved spare never publishes.
+    approve(env, spare["id"])
+    assert run(env, FakeGraph(), datetime(2027, 2, 1, 0, 0)) == []
+    # The centre swaps the spare into this week.
+    approve(env, week["id"])
+    r = c.post(f"/social/posts/{spare['id']}/swap", json={"with": week["id"]}, headers=env["be"])
+    assert r.status_code == 200
+    by_id = {p["id"]: p for p in r.json()["posts"]}
+    assert by_id[spare["id"]]["reserve"] is False and by_id[spare["id"]]["scheduled_local"] == "2027-01-19T18:30"
+    assert by_id[week["id"]]["reserve"] is True and by_id[week["id"]]["scheduled_local"] == "2027-01-26T18:30"
+    assert by_id[spare["id"]]["status"] == sm.APPROVED  # approval kept
+    results = run(env, FakeGraph(), datetime(2027, 1, 20, 0, 0))
+    assert [x["post_id"] for x in results] == [spare["id"]]
+
+
+def test_agent_can_plan_but_not_swap(env, agent):
+    c = env["client"]
+    post = make_post(env, [upload(env)["id"]])
+    other = make_post(env, [upload(env)["id"]])
+    assert c.post(f"/social/posts/{post['id']}/plan", json={"reserve": True, "scheduled_local": "2027-02-02T18:30"}, headers=agent).status_code == 200
+    assert c.post(f"/social/posts/{post['id']}/swap", json={"with": other["id"]}, headers=agent).status_code == 403
+    r = c.post("/social/posts", json={"center_code": "BE01", "brand": "RoboThink", "caption": "Spare", "scheduled_local": "2027-01-28T18:30", "reserve": True}, headers=agent)
+    assert r.json()["reserve"] is True

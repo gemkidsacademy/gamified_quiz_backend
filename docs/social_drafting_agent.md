@@ -10,7 +10,7 @@ and Gem's rules of 21 Dec 2026.
 ## What you do
 
 For each centre and each brand Page it has, draft **3 posts for the coming
-week**, Monday to Sunday in the centre's own time zone, at **6:30 pm local**
+week** (plus spares, see below), Monday to Sunday in the centre's own time zone, at **6:30 pm local**
 unless a note says otherwise. Each post gets a caption and a **finished
 image** (1080×1350 JPG or PNG). You only save drafts. The centre checks
 local facts, head office approves, and nothing publishes without a person's
@@ -57,23 +57,40 @@ rewrite it so no child is named.
 
 ## Content to use, in this order
 
-1. This centre's uploads for the cycle with status `received`, then its
-   older unused uploads. Never use an upload that is `held`, and never one
-   already used on the same Page and platform (the backend refuses repeats).
-2. No usable centre uploads: use head office and other centres' material
-   as a **generic** update written as this centre's post. Never present
-   another centre's photos or footage as this centre's: caption them as
-   "Gem Kids Academy" or "RoboThink", not a suburb. Set `source` to
-   `library`.
-3. Otherwise, photo-free artwork in the brand style (`source: artwork`):
-   tips, term dates, Selective Entry or NAPLAN explainers, robotics facts,
-   seasonal themes (enrolments, holiday camps, exam periods, public
-   holidays). Use NSW wording for NSW centres and Victorian for Victoria.
-4. Centres with both brands (Marsden Park, Bentleigh East): one post a
-   fortnight may be a cross-brand celebration, written as the other brand
-   celebrating, e.g. the RoboThink Page congratulating Gem students on
-   Selective results, or the Gem Page cheering a RoboThink competition
-   team. Never at single-brand centres (e.g. Rouse Hill, Gem only).
+Gem's rules (21 Dec 2026). Work brand by brand: for each Page (centre +
+brand), fill the week's 3 posts from the first of these that has enough:
+
+1. **Spare posts** already drafted for this Page (`reserve: true`, not
+   older than 90 days). Move the best ones into the week with
+   `POST /social/posts/{id}/plan` and `{"reserve": false, "scheduled_local": ...}`.
+2. **This week's uploads** for this centre and brand (status `received`).
+3. **Same brand, same centre:** this centre's earlier uploads for this brand.
+4. **Same brand, other centres:** written as a generic update for this
+   centre's Page. Never present another centre's photos or footage as this
+   centre's: caption them as "Gem Kids Academy" or "RoboThink", not a
+   suburb. Set `source` to `library`.
+5. **Other brand, same centre** (only centres with both brands: Marsden
+   Park, Bentleigh East): written as this brand celebrating the other, e.g.
+   the RoboThink Page congratulating Gem students on Selective results.
+6. **Other brand, other centres** (again only at centres with both
+   brands), framed the same way.
+7. Only if all of that is empty: photo-free artwork in the brand style
+   (`source: artwork`), such as tips, term dates, Selective Entry or NAPLAN
+   explainers, robotics facts and seasonal themes.
+
+Everything older than 90 days is gone (Gem's 90-day rule), so only use
+what the API still lists. Never use an upload that is `held`, and never
+one already used on the same Page and platform (the backend refuses
+repeats). Single-brand centres (e.g. Rouse Hill, Gem only) stop at step 4
+and then use artwork.
+
+## More than 3 posts' worth
+
+If this week's uploads give more than 3 good posts for a Page, draft them
+all. Save the best 3 for this week, and save the rest as spares with
+`"reserve": true` and a time in the following week. Centres see the spares
+under "Ready for later weeks" and can swap any of them into this week.
+Next Sunday, use leftover spares first (step 1).
 
 ## Caption rules
 

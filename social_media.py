@@ -105,7 +105,8 @@ MAX_CENTRE_BYTES_PER_CYCLE = 5 * 1024 * 1024 * 1024
 MAX_NOTE_LENGTH = 1000
 MAX_CAPTION_LENGTH = 2200  # Instagram's caption limit
 LINK_TTL_SECONDS = 15 * 60
-UNUSED_RETENTION_DAYS = 90
+RETENTION_DAYS = 90  # Gem (21 Dec 2026): anything older is out of context, used or not
+UNUSED_RETENTION_DAYS = RETENTION_DAYS
 
 UPLOAD_DEADLINE_WEEKDAY = 5  # Saturday (Monday = 0)
 UPLOAD_DEADLINE_TIME = time(20, 0)
@@ -193,6 +194,9 @@ class SocialPost(SocialBase):
     asset_content_type = Column(String(100), nullable=True)
     asset_size_bytes = Column(Integer, nullable=True)
     asset_pending_key = Column(String(300), nullable=True)  # link handed out, not finished
+    # A spare post: drafted when uploads allow more than 3 posts a week. It
+    # never publishes until a centre or head office moves it into a week.
+    is_reserve = Column(Boolean, nullable=False, default=False)
     meta_result = Column(Text, nullable=True)  # JSON {"facebook": id, "instagram": id}
     publish_error = Column(Text, nullable=True)
     published_at = Column(DateTime, nullable=True)  # UTC
@@ -583,6 +587,7 @@ def post_out(p: SocialPost, storage: Optional["Storage"] = None, checks: Optiona
         "head_office_comment": p.head_office_comment,
         "approved_by": p.approved_by,
         "has_asset": bool(p.asset_key),
+        "reserve": bool(p.is_reserve),
         "publish_error": p.publish_error,
         "published_at": p.published_at.isoformat() + "Z" if p.published_at else None,
         "asset_content_type": p.asset_content_type,
@@ -604,6 +609,7 @@ LATER_POST_COLUMNS = {
     "meta_result": "TEXT",
     "publish_error": "TEXT",
     "published_at": "TIMESTAMP",
+    "is_reserve": "BOOLEAN NOT NULL DEFAULT FALSE",
 }
 
 
@@ -956,6 +962,7 @@ def publish_due(
             SocialPost.status == APPROVED,
             SocialPost.scheduled_utc <= now_utc,
             SocialPost.asset_key.isnot(None),
+            SocialPost.is_reserve.is_(False),
         )
         .order_by(SocialPost.scheduled_utc)
         .limit(limit)
@@ -1117,6 +1124,7 @@ def create_router(
                 SocialPost.center_code == post.center_code,
                 SocialPost.brand == post.brand,
                 SocialPost.status.in_([APPROVED, SCHEDULED, PUBLISHING, PUBLISHED]),
+                SocialPost.is_reserve.is_(False),
                 SocialPost.id != post.id,
             )
             .all()
@@ -1375,6 +1383,8 @@ def create_router(
             post.source = data.get("source") or "uploads"
         if "needs_head_office" in data:
             post.needs_head_office = truthy(data.get("needs_head_office"))
+        if creating or "reserve" in data:
+            post.is_reserve = truthy(data.get("reserve"))
         if creating or "upload_ids" in data:
             post.upload_ids = json.dumps(check_post_media(db, post.center_code, data.get("upload_ids") or []))
         if creating or "scheduled_local" in data:
@@ -1510,6 +1520,60 @@ def create_router(
             post.updated_at = now()
             db.commit()
             return post_out(post)
+
+    # -- spare posts: this week or later --------------------------------
+
+    def set_time(db, post, value):
+        post.time_zone = time_zone_for_centre(db, post.center_code)
+        try:
+            post.scheduled_utc = parse_local(value, post.time_zone)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        post.scheduled_local = value
+        local_day = datetime.strptime(value, "%Y-%m-%dT%H:%M").date()
+        post.week_start = local_day - timedelta(days=local_day.weekday())
+
+    def plannable(db, post_id, caller) -> SocialPost:
+        post = get_post(db, post_id, caller)
+        if post.status in LOCKED | {SKIPPED}:
+            raise HTTPException(status_code=409, detail="This post can't be moved now.")
+        return post
+
+    @router.post("/posts/{post_id}/plan")
+    def plan_post(post_id: int, request: Request, data: dict = Body(...)):
+        """Move a post between this week and the spares, or to another time.
+        Centre admins (own centre), head office and the drafting agent.
+        Approval stays: the post itself doesn't change."""
+        caller = caller_from(request)
+        with db_session() as db:
+            post = plannable(db, post_id, caller)
+            if "scheduled_local" in data:
+                set_time(db, post, data.get("scheduled_local") or "")
+            if "reserve" in data:
+                post.is_reserve = truthy(data.get("reserve"))
+            post.updated_at = now()
+            db.commit()
+            return post_out(post, storage_factory(), checks_for(db, post))
+
+    @router.post("/posts/{post_id}/swap")
+    def swap_posts(post_id: int, request: Request, data: dict = Body(...)):
+        """Swap a spare post into this week: the two posts trade their
+        times and their spare flag. Same centre only."""
+        caller = caller_from(request)
+        refuse_agent(caller)
+        with db_session() as db:
+            first = plannable(db, post_id, caller)
+            second = plannable(db, int(data.get("with") or 0), caller)
+            if first.id == second.id or first.center_code != second.center_code:
+                raise HTTPException(status_code=422, detail="Pick another post from the same centre.")
+            a_time, b_time = first.scheduled_local, second.scheduled_local
+            a_res, b_res = first.is_reserve, second.is_reserve
+            set_time(db, first, b_time)
+            set_time(db, second, a_time)
+            first.is_reserve, second.is_reserve = b_res, a_res
+            first.updated_at = second.updated_at = now()
+            db.commit()
+            return {"posts": [post_out(first, storage_factory()), post_out(second, storage_factory())]}
 
     # -- finished asset ---------------------------------------------------
 
@@ -1659,27 +1723,32 @@ def create_router(
 
     @router.post("/maintenance/remove-old-unused")
     def remove_old_unused(request: Request):
-        """Delete files never used in a post after UNUSED_RETENTION_DAYS."""
+        """Run the 90-day rule now (it also runs daily)."""
         caller = caller_from(request)
         require_head_office(caller)
         storage = need_storage()
         with db_session() as db:
-            return {"removed": purge_unused(db, storage, now())}
+            return purge_old(db, storage, now())
 
     return router
 
 
-def purge_unused(db: Session, storage: Storage, now_utc: datetime) -> int:
-    cutoff = now_utc - timedelta(days=UNUSED_RETENTION_DAYS)
-    old = (
-        db.query(SocialUpload)
-        .filter(
-            SocialUpload.status.in_([RECEIVED, HELD, UPLOADING]),
-            SocialUpload.created_at < cutoff,
-        )
-        .all()
-    )
-    for upload in old:
+def purge_old(db: Session, storage: Storage, now_utc: datetime) -> dict:
+    """The 90-day rule (Gem, 21 Dec 2026): anything older than RETENTION_DAYS
+    is out of context, used or not.
+
+    * Uploads: the file is deleted and the upload marked removed.
+    * Posts not yet published (drafts, spares, approved but not out): skipped,
+      and their finished file deleted.
+    * Published or skipped posts: their finished file is deleted; the record
+      (caption, date, which Page) stays, and so does the media register.
+    """
+    cutoff = now_utc - timedelta(days=RETENTION_DAYS)
+    removed_uploads = 0
+    for upload in db.query(SocialUpload).filter(
+        SocialUpload.status != REMOVED,
+        SocialUpload.created_at < cutoff,
+    ).all():
         try:
             storage.delete(upload.object_key)
         except Exception as exc:
@@ -1687,18 +1756,41 @@ def purge_unused(db: Session, storage: Storage, now_utc: datetime) -> int:
             continue
         upload.status = REMOVED
         upload.removed_at = now_utc
+        removed_uploads += 1
+    skipped_posts = 0
+    cleared_files = 0
+    for post in db.query(SocialPost).filter(SocialPost.created_at < cutoff).all():
+        if post.status not in LOCKED | {SKIPPED}:
+            post.status = SKIPPED
+            post.head_office_comment = "Older than 90 days, so it was skipped."
+            post.updated_at = now_utc
+            skipped_posts += 1
+        if post.status == PUBLISHING:
+            continue
+        if post.asset_key:
+            try:
+                storage.delete(post.asset_key)
+            except Exception as exc:
+                print(f"[SOCIAL] could not delete {post.asset_key}: {exc}")
+                continue
+            post.asset_key = None
+            cleared_files += 1
     db.commit()
-    return len(old)
+    return {"removed": removed_uploads, "posts_skipped": skipped_posts, "finished_files_removed": cleared_files}
 
 
-def run_purge_job(session_factory, storage_factory=None, now=utcnow) -> int:
-    """Daily: delete uploads never used in a post after UNUSED_RETENTION_DAYS.
-    Files used in posts are kept (the media register needs them)."""
+def purge_unused(db: Session, storage: Storage, now_utc: datetime) -> int:
+    """Kept for older callers: runs the 90-day rule, returns uploads removed."""
+    return purge_old(db, storage, now_utc)["removed"]
+
+
+def run_purge_job(session_factory, storage_factory=None, now=utcnow) -> dict:
+    """Daily: the 90-day rule (see purge_old)."""
     storage = (storage_factory or storage_from_env)()
     if storage is None:
-        return 0
+        return {"removed": 0, "posts_skipped": 0, "finished_files_removed": 0}
     db = session_factory()
     try:
-        return purge_unused(db, storage, now())
+        return purge_old(db, storage, now())
     finally:
         db.close()
