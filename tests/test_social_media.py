@@ -381,3 +381,54 @@ def test_storage_off_until_all_variables_set(monkeypatch):
     for name in ("ENDPOINT", "NAME", "ACCESS_KEY", "SECRET_KEY"):
         monkeypatch.delenv(f"SOCIAL_BUCKET_{name}", raising=False)
     assert sm.storage_from_env() is None
+
+
+# -- Meta connection check ---------------------------------------------------
+
+
+def fake_graph(responses):
+    def get(path, params):
+        assert params["access_token"] == "secret-token"
+        if isinstance(responses.get(path), Exception):
+            raise responses[path]
+        return responses[path]
+
+    return get
+
+
+def test_meta_status_lists_pages_without_the_token():
+    graph = fake_graph(
+        {
+            "me": {"id": "1", "name": "gem-ai-poster"},
+            "me/permissions": {
+                "data": [{"permission": p, "status": "granted"} for p in sm.NEEDED_PERMISSIONS[:-1]]
+                + [{"permission": "instagram_manage_insights", "status": "declined"}]
+            },
+            "me/accounts": {
+                "data": [
+                    {"id": "10", "name": "Gem Kids Academy Rouse Hill", "instagram_business_account": {"id": "9", "username": "gemkids_rh"}},
+                    {"id": "11", "name": "Gem Kids Academy Marsden Park"},
+                ]
+            },
+        }
+    )
+    status = sm.meta_status("secret-token", graph)
+    assert status["connected"] is True
+    assert status["missing_permissions"] == ["instagram_manage_insights"]
+    assert status["pages"][0]["instagram"] == "gemkids_rh"
+    assert status["pages"][1]["instagram"] is None
+    assert "secret-token" not in str(status)
+
+
+def test_meta_status_without_token_or_when_refused():
+    assert sm.meta_status(None)["connected"] is False
+    graph = fake_graph({"me": RuntimeError("Invalid OAuth access token")})
+    status = sm.meta_status("secret-token", graph)
+    assert status["connected"] is False
+    assert "Invalid OAuth" in status["problem"]
+
+
+def test_meta_status_is_head_office_only(env):
+    assert env["client"].get("/social/meta/status", headers=env["be"]).status_code == 403
+    r = env["client"].get("/social/meta/status", headers=env["ho"])
+    assert r.status_code == 200

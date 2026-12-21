@@ -526,12 +526,82 @@ def post_out(p: SocialPost) -> dict:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Meta (Facebook and Instagram)
+# ---------------------------------------------------------------------------
+# META_SYSTEM_USER_TOKEN  The "gem-ai-poster" system user's token from the
+#                         GemKidsAcademy business portfolio. Head office only:
+#                         it is never sent to the browser.
+
+GRAPH_URL = "https://graph.facebook.com"
+NEEDED_PERMISSIONS = [
+    "pages_show_list",
+    "pages_manage_posts",
+    "pages_read_engagement",
+    "read_insights",
+    "business_management",
+    "instagram_basic",
+    "instagram_content_publish",
+    "instagram_manage_insights",
+]
+
+
+def meta_token() -> Optional[str]:
+    token = os.getenv("META_SYSTEM_USER_TOKEN", "").strip()
+    return token or None
+
+
+def _graph_get(path: str, params: dict) -> dict:
+    import requests
+
+    response = requests.get(f"{GRAPH_URL}/{path.lstrip('/')}", params=params, timeout=20)
+    data = response.json() if response.content else {}
+    if response.status_code >= 400 or "error" in data:
+        message = (data.get("error") or {}).get("message") or f"HTTP {response.status_code}"
+        raise RuntimeError(message)
+    return data
+
+
+def meta_status(token: Optional[str], graph_get: Callable[[str, dict], dict] = _graph_get) -> dict:
+    """What the posting key can reach. Reads only; never posts. Never returns the token."""
+    if not token:
+        return {"connected": False, "problem": "META_SYSTEM_USER_TOKEN isn't set on the backend yet."}
+    try:
+        me = graph_get("me", {"fields": "id,name", "access_token": token})
+        granted = graph_get("me/permissions", {"access_token": token}).get("data", [])
+        pages = graph_get(
+            "me/accounts",
+            {
+                "fields": "id,name,instagram_business_account{id,username}",
+                "limit": 100,
+                "access_token": token,
+            },
+        ).get("data", [])
+    except Exception as exc:
+        return {"connected": False, "problem": f"Meta refused the key: {exc}"}
+    have = {p.get("permission") for p in granted if p.get("status") == "granted"}
+    return {
+        "connected": True,
+        "system_user": me.get("name"),
+        "missing_permissions": [p for p in NEEDED_PERMISSIONS if p not in have],
+        "pages": [
+            {
+                "id": p.get("id"),
+                "name": p.get("name"),
+                "instagram": (p.get("instagram_business_account") or {}).get("username"),
+            }
+            for p in pages
+        ],
+    }
+
+
 def create_router(
     session_factory: Callable[[], Session],
     time_zone_for_centre: Callable[[Session, str], str],
     list_centres: Callable[[Session], List[dict]],
     storage_factory: Callable[[], Optional[Storage]] = storage_from_env,
     now: Callable[[], datetime] = utcnow,
+    meta_status_factory: Callable[[], dict] = lambda: meta_status(meta_token()),
 ) -> APIRouter:
     """list_centres(db) -> [{"center_code", "center_name"}]."""
     router = APIRouter(prefix="/social")
@@ -943,6 +1013,13 @@ def create_router(
             return post_out(post)
 
     # -- upkeep -----------------------------------------------------------
+
+    @router.get("/meta/status")
+    def meta_connection(request: Request):
+        """Head office: which Pages and Instagram accounts the posting key reaches."""
+        caller = caller_from(request)
+        require_head_office(caller)
+        return meta_status_factory()
 
     @router.post("/maintenance/remove-old-unused")
     def remove_old_unused(request: Request):
