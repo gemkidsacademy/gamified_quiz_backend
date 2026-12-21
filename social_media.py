@@ -1689,3 +1689,16 @@ def purge_unused(db: Session, storage: Storage, now_utc: datetime) -> int:
         upload.removed_at = now_utc
     db.commit()
     return len(old)
+
+
+def run_purge_job(session_factory, storage_factory=None, now=utcnow) -> int:
+    """Daily: delete uploads never used in a post after UNUSED_RETENTION_DAYS.
+    Files used in posts are kept (the media register needs them)."""
+    storage = (storage_factory or storage_from_env)()
+    if storage is None:
+        return 0
+    db = session_factory()
+    try:
+        return purge_unused(db, storage, now())
+    finally:
+        db.close()

@@ -844,3 +844,17 @@ def test_publish_switch_and_job(env, monkeypatch):
     monkeypatch.delenv("META_SYSTEM_USER_TOKEN", raising=False)
     assert sm.run_publish_job(env["Session"], storage_factory=lambda: env["storage"]) == []
     assert env["client"].post("/social/maintenance/publish-due", headers=env["be"]).status_code == 403
+
+
+def test_daily_purge_job_removes_only_old_unused(env):
+    old = upload(env)
+    used = upload(env)
+    post = make_post(env, [used["id"]])
+    approve(env, post["id"])
+    env["client"].post(f"/social/posts/{post['id']}/decide", json={"action": "mark_scheduled"}, headers=env["ho"])
+    later = datetime(2027, 4, 20, 0, 0)  # more than 90 days after the uploads
+    assert sm.run_purge_job(env["Session"], storage_factory=lambda: env["storage"], now=lambda: later) == 1
+    with env["Session"]() as db:
+        assert db.get(sm.SocialUpload, old["id"]).status == sm.REMOVED
+        assert db.get(sm.SocialUpload, used["id"]).status == sm.USED
+    assert sm.run_purge_job(env["Session"], storage_factory=lambda: None) == 0

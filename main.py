@@ -9119,6 +9119,27 @@ def _social_publish_job():
         print(f"[SOCIAL] publish job failed: {exc}")
 
 
+def _social_purge_job():
+    """Delete social uploads never used in a post after 90 days."""
+    try:
+        removed = social_media.run_purge_job(SessionLocal)
+        if removed:
+            print(f"[SOCIAL] removed {removed} unused uploads older than 90 days")
+    except Exception as exc:
+        print(f"[SOCIAL] purge job failed: {exc}")
+
+
+scheduler.add_job(
+    _social_purge_job,
+    trigger="cron",
+    hour=16,
+    minute=17,
+    timezone="UTC",
+    id="social_purge",
+    replace_existing=True,
+)
+
+
 scheduler.add_job(
     _social_publish_job,
     trigger="interval",
