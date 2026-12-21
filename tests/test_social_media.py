@@ -324,7 +324,7 @@ def test_full_week_flow(env):
     r = c.post(f"/social/posts/{post['id']}/review", json={"action": "confirm"}, headers=env["be"])
     assert r.json()["status"] == sm.CENTRE_CONFIRMED
 
-    assert c.post(f"/social/posts/{post['id']}/decide", json={"action": "approve"}, headers=env["be"]).status_code == 403
+    assert c.post(f"/social/posts/{post['id']}/decide", json={"action": "approve"}, headers=env["rh"]).status_code == 404
     r = c.post(f"/social/posts/{post['id']}/decide", json={"action": "approve"}, headers=env["ho"])
     assert r.json()["status"] == sm.APPROVED
     r = c.post(f"/social/posts/{post['id']}/decide", json={"action": "mark_scheduled"}, headers=env["ho"])
@@ -567,13 +567,46 @@ def test_caption_naming_a_child_needs_confirmation(env):
     assert approve(env, post["id"], confirmed=True).status_code == 200
 
 
-def test_head_office_sees_checks_centre_does_not(env):
+def test_head_office_and_centre_see_checks(env):
     make_post(env, [upload(env)["id"]], caption="Great work Thompson team", asset=False)
-    ho = env["client"].get("/social/posts", headers=env["ho"]).json()["posts"][0]
-    rules = sorted(c["rule"] for c in ho["checks"])
-    assert rules == ["child_names", "finished_asset"]
-    be = env["client"].get("/social/posts", headers=env["be"]).json()["posts"][0]
-    assert "checks" not in be
+    for who in ("ho", "be"):
+        post = env["client"].get("/social/posts", headers=env[who]).json()["posts"][0]
+        assert sorted(c["rule"] for c in post["checks"]) == ["child_names", "finished_asset"]
+
+
+def test_centre_admin_approves_and_skips_own_posts(env):
+    c = env["client"]
+    post = make_post(env, [upload(env)["id"]])
+    # Another centre can't even see it.
+    assert c.post(f"/social/posts/{post['id']}/decide", json={"action": "approve"}, headers=env["rh"]).status_code == 404
+    r = c.post(f"/social/posts/{post['id']}/decide", json={"action": "approve"}, headers=env["be"])
+    assert r.status_code == 200 and r.json()["status"] == sm.APPROVED
+    assert r.json()["approved_by"] == "dhiren"
+    # Marking as posted by hand stays with head office.
+    assert c.post(f"/social/posts/{post['id']}/decide", json={"action": "mark_scheduled"}, headers=env["be"]).status_code == 403
+    other = make_post(env, [upload(env)["id"]])
+    assert c.post(f"/social/posts/{other['id']}/decide", json={"action": "skip"}, headers=env["be"]).json()["status"] == sm.SKIPPED
+
+
+def test_centre_admin_follows_the_same_checks(env):
+    c = env["client"]
+    post = make_post(env, [upload(env)["id"]], caption="Well done Ava!", asset=False)
+    r = c.post(f"/social/posts/{post['id']}/decide", json={"action": "approve", "confirmed": True}, headers=env["be"])
+    assert r.status_code == 422  # no finished image yet
+    attach_asset(env, post["id"])
+    r = c.post(f"/social/posts/{post['id']}/decide", json={"action": "approve"}, headers=env["be"])
+    assert r.status_code == 422  # may name a child
+    r = c.post(f"/social/posts/{post['id']}/decide", json={"action": "approve", "confirmed": True}, headers=env["be"])
+    assert r.status_code == 200
+
+
+def test_prices_and_offers_still_need_head_office(env):
+    c = env["client"]
+    post = make_post(env, [upload(env)["id"]])
+    c.patch(f"/social/posts/{post['id']}", json={"needs_head_office": True}, headers=env["ho"])
+    r = c.post(f"/social/posts/{post['id']}/decide", json={"action": "approve"}, headers=env["be"])
+    assert r.status_code == 403 and "head office" in r.json()["detail"]
+    assert c.post(f"/social/posts/{post['id']}/decide", json={"action": "approve"}, headers=env["ho"]).status_code == 200
 
 
 def test_caption_checks_unit():

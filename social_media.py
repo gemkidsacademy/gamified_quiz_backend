@@ -1346,7 +1346,7 @@ def create_router(
             names_cache: dict = {}
             return {
                 "posts": [
-                    post_out(p, storage, checks_for(db, p, names_cache) if caller.sees_all else None)
+                    post_out(p, storage, checks_for(db, p, names_cache))
                     for p in posts
                 ]
             }
@@ -1454,12 +1454,25 @@ def create_router(
 
     @router.post("/posts/{post_id}/decide")
     def head_office_decision(post_id: int, request: Request, data: dict = Body(...)):
-        """Head office approves, skips, or marks the post as scheduled in Meta."""
+        """Approve, skip, or mark the post as posted by hand in Meta.
+
+        Centre admins approve or skip their own centre's posts (Gem, 21 Dec
+        2026). Head office can do the same for every centre. Posts flagged
+        needs_head_office (prices, offers, results) and marking by hand stay
+        with head office."""
         caller = caller_from(request)
-        require_head_office(caller)
+        refuse_agent(caller)
         with db_session() as db:
             post = get_post(db, post_id, caller)
             action = data.get("action")
+            if not caller.head_office:
+                if action == "mark_scheduled":
+                    raise HTTPException(status_code=403, detail="Only head office can do this.")
+                if action == "approve" and post.needs_head_office:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="This post mentions prices, offers or results, so head office approves it.",
+                    )
             comment = (data.get("comment") or "").strip()[:MAX_NOTE_LENGTH] or None
             if comment:
                 post.head_office_comment = comment
