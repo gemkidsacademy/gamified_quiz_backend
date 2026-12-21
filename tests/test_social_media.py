@@ -27,6 +27,9 @@ CENTRES = {
 }
 
 
+CHILD_NAMES = {"BE01": ["Ava Thompson", "Li Wei"]}
+
+
 class FakeStorage(sm.Storage):
     def __init__(self):
         self.files = {}
@@ -68,6 +71,7 @@ def env(monkeypatch):
             list_centres=lambda db: [{"center_code": c, "center_name": c} for c in CENTRES],
             storage_factory=lambda: storage,
             now=lambda: clock["now"],
+            child_names_for_centre=lambda db, code: CHILD_NAMES.get(code, []),
         )
     )
     client = TestClient(app)
@@ -257,21 +261,35 @@ def test_post_time_is_stored_in_centre_time(env):
 # -- approvals and the media register --------------------------------------
 
 
-def make_post(env, upload_ids, center="BE01", brand="RoboThink"):
-    r = env["client"].post(
-        "/social/posts",
-        json={
-            "center_code": center,
-            "brand": brand,
-            "format": "reel",
-            "caption": "Robotics comp day!",
-            "scheduled_local": "2027-01-21T18:30",
-            "upload_ids": upload_ids,
-        },
-        headers=env["ho"],
-    )
+def attach_asset(env, post_id, content_type="image/jpeg", size=2000):
+    c = env["client"]
+    r = c.post(f"/social/posts/{post_id}/asset/start", json={"content_type": content_type}, headers=env["ho"])
+    assert r.status_code == 200, r.text
+    key = r.json()["key"]
+    env["storage"].files[key] = size
+    r = c.post(f"/social/posts/{post_id}/asset/finish", json={"key": key, "content_type": content_type}, headers=env["ho"])
     assert r.status_code == 200, r.text
     return r.json()
+
+
+def make_post(env, upload_ids, center="BE01", brand="RoboThink", caption="Robotics comp day!",
+              when="2027-01-21T18:30", asset=True, platforms=None):
+    body = {
+        "center_code": center,
+        "brand": brand,
+        "format": "reel",
+        "caption": caption,
+        "scheduled_local": when,
+        "upload_ids": upload_ids,
+    }
+    if platforms:
+        body["platforms"] = platforms
+    r = env["client"].post("/social/posts", json=body, headers=env["ho"])
+    assert r.status_code == 200, r.text
+    post = r.json()
+    if asset:
+        post = attach_asset(env, post["id"])
+    return post
 
 
 def test_full_week_flow(env):
@@ -432,3 +450,138 @@ def test_meta_status_is_head_office_only(env):
     assert env["client"].get("/social/meta/status", headers=env["be"]).status_code == 403
     r = env["client"].get("/social/meta/status", headers=env["ho"])
     assert r.status_code == 200
+
+
+# -- content rules (head office, Dec 2026) ---------------------------------
+
+
+def approve(env, post_id, **extra):
+    return env["client"].post(
+        f"/social/posts/{post_id}/decide", json={"action": "approve", **extra}, headers=env["ho"]
+    )
+
+
+def test_post_needs_finished_asset_before_approval(env):
+    post = make_post(env, [upload(env)["id"]], asset=False)
+    r = approve(env, post["id"])
+    assert r.status_code == 422
+    assert "finished image" in r.json()["detail"]["message"]
+    done = attach_asset(env, post["id"])
+    assert done["has_asset"] is True
+    assert done["asset_url"].startswith("https://bucket.test/get/social/BE01/posts/")
+    assert approve(env, post["id"]).status_code == 200
+
+
+def test_centre_cannot_upload_finished_asset(env):
+    post = make_post(env, [upload(env)["id"]], asset=False)
+    r = env["client"].post(f"/social/posts/{post['id']}/asset/start", json={"content_type": "image/jpeg"}, headers=env["be"])
+    assert r.status_code == 403
+
+
+def test_new_asset_needs_new_approval_and_old_file_removed(env):
+    post = make_post(env, [upload(env)["id"]])
+    first_key = None
+    with env["Session"]() as db:
+        first_key = db.get(sm.SocialPost, post["id"]).asset_key
+    assert approve(env, post["id"]).json()["status"] == sm.APPROVED
+    again = attach_asset(env, post["id"])
+    assert again["status"] == sm.CENTRE_CONFIRMED
+    assert first_key in env["storage"].deleted
+
+
+def test_asset_type_and_size_limits(env):
+    post = make_post(env, [upload(env)["id"]], asset=False)
+    c = env["client"]
+    r = c.post(f"/social/posts/{post['id']}/asset/start", json={"content_type": "application/pdf"}, headers=env["ho"])
+    assert r.status_code == 422
+    r = c.post(f"/social/posts/{post['id']}/asset/start", json={"content_type": "image/png"}, headers=env["ho"])
+    key = r.json()["key"]
+    env["storage"].files[key] = sm.MAX_PHOTO_BYTES + 1
+    r = c.post(f"/social/posts/{post['id']}/asset/finish", json={"key": key, "content_type": "image/png"}, headers=env["ho"])
+    assert r.status_code == 422
+    assert key in env["storage"].deleted
+
+
+def test_gem_post_uses_gem_contact_link(env, monkeypatch):
+    monkeypatch.setenv("SOCIAL_ROBOTHINK_LINK", "https://robothink.com.au/free-trial")
+    ok = make_post(env, [upload(env, brand="Gem Kids Academy")["id"]], brand="Gem Kids Academy",
+                   caption="Book a chat: https://gemkidsacademy.com.au/contact")
+    assert approve(env, ok["id"]).status_code == 200
+    wrong = make_post(env, [upload(env, brand="Gem Kids Academy")["id"]], brand="Gem Kids Academy",
+                      caption="Try robotics at robothink.com.au/free-trial")
+    r = approve(env, wrong["id"])
+    assert r.status_code == 422
+    assert "can only link to https://gemkidsacademy.com.au/contact" in r.json()["detail"]["message"]
+
+
+def test_robothink_post_uses_trial_link(env, monkeypatch):
+    post = make_post(env, [upload(env)["id"]], caption="Free trial: https://robothink.com.au/free-trial")
+    r = approve(env, post["id"])
+    assert r.status_code == 422  # link not set up yet
+    assert "isn't set up" in r.json()["detail"]["message"]
+    monkeypatch.setenv("SOCIAL_ROBOTHINK_LINK", "https://robothink.com.au/free-trial")
+    assert approve(env, post["id"]).status_code == 200
+    gem_link = make_post(env, [upload(env)["id"]], caption="See www.gemkidsacademy.com.au/contact")
+    assert approve(env, gem_link["id"]).status_code == 422
+
+
+def test_monthly_caption_link_limit_per_page(env, monkeypatch):
+    monkeypatch.setenv("SOCIAL_MONTHLY_LINK_LIMIT", "2")
+    link = "Enrol: https://gemkidsacademy.com.au/contact"
+    gem = "Gem Kids Academy"
+    for day in ("2027-01-05T18:30", "2027-01-12T18:30"):
+        p = make_post(env, [upload(env, brand=gem)["id"]], brand=gem, caption=link, when=day)
+        assert approve(env, p["id"]).status_code == 200
+    third = make_post(env, [upload(env, brand=gem)["id"]], brand=gem, caption=link, when="2027-01-19T18:30")
+    r = approve(env, third["id"])
+    assert r.status_code == 422
+    assert "put it in the image" in r.json()["detail"]["message"]
+    # Without the link it goes through.
+    env["client"].patch(f"/social/posts/{third['id']}", json={"caption": "Enrol now, link in our bio"}, headers=env["ho"])
+    assert approve(env, third["id"]).status_code == 200
+    # A new month, another Page (Rouse Hill) and Instagram-only posts are counted separately.
+    feb = make_post(env, [upload(env, brand=gem)["id"]], brand=gem, caption=link, when="2027-02-02T18:30")
+    assert approve(env, feb["id"]).status_code == 200
+    rh = make_post(env, [upload(env, who="rh", brand=gem)["id"]], center="RH01", brand=gem, caption=link)
+    assert approve(env, rh["id"]).status_code == 200
+    ig = make_post(env, [upload(env, brand=gem)["id"]], brand=gem, caption=link, when="2027-01-26T18:30",
+                   platforms=["instagram"])
+    assert approve(env, ig["id"]).status_code == 200
+
+
+def test_caption_naming_a_child_needs_confirmation(env):
+    post = make_post(env, [upload(env)["id"]], caption="Well done Ava on building the robot arm!")
+    r = approve(env, post["id"])
+    assert r.status_code == 422
+    assert "Ava" in r.json()["detail"]["message"]
+    # Head office checked: it isn't a child's name here (or they accept it).
+    assert approve(env, post["id"], confirmed=True).status_code == 200
+
+
+def test_head_office_sees_checks_centre_does_not(env):
+    make_post(env, [upload(env)["id"]], caption="Great work Thompson team", asset=False)
+    ho = env["client"].get("/social/posts", headers=env["ho"]).json()["posts"][0]
+    rules = sorted(c["rule"] for c in ho["checks"])
+    assert rules == ["child_names", "finished_asset"]
+    be = env["client"].get("/social/posts", headers=env["be"]).json()["posts"][0]
+    assert "checks" not in be
+
+
+def test_caption_checks_unit():
+    assert sm.links_in("Visit gemkidsacademy.com.au/contact today.") == ["gemkidsacademy.com.au/contact"]
+    assert sm.links_in("No links, just 3.5 hours of fun") == []
+    assert sm.host_of("https://www.GemKidsAcademy.com.au/contact") == "gemkidsacademy.com.au"
+    assert sm.name_words(["Li Wei", "Ava-Rose O'Neil"]) == {"Wei", "Ava", "Rose", "Neil"}
+    # Short names (Li) are skipped to avoid matching ordinary words.
+    assert sm.caption_checks("Li and friends", "Gem Kids Academy", 0, ["Li Wei"]) == []
+
+
+def test_later_columns_added_to_old_table():
+    from sqlalchemy import text, inspect
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE social_posts (id INTEGER PRIMARY KEY, caption TEXT)"))
+    assert sorted(sm.add_missing_columns(engine)) == sorted(sm.LATER_POST_COLUMNS)
+    cols = {c["name"] for c in inspect(engine).get_columns("social_posts")}
+    assert set(sm.LATER_POST_COLUMNS) <= cols
+    assert sm.add_missing_columns(engine) == []
