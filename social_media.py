@@ -17,6 +17,12 @@ Who can do what
 * Head office: admin logins whose username is listed in the Railway
   variable SOCIAL_HEAD_OFFICE_USERNAMES (comma separated). They see every
   centre, draft and edit posts, approve, skip, and mark posts as scheduled.
+* The Sunday drafting agent (Claude) uses its own key, sent in the
+  X-Social-Agent-Key header and matching the Railway variable
+  SOCIAL_AGENT_KEY. It is not a login: it can read every centre's uploads
+  and posts, save draft posts and attach their finished image, and
+  nothing else (no approving, deleting, centre checks or other Gem AI
+  data). Changing the variable cuts it off.
 * Teachers, parents and students cannot use these endpoints.
 
 Because uploads can show children, every endpoint refuses to work
@@ -48,6 +54,7 @@ week.
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
@@ -58,7 +65,8 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Callable, Dict, Iterable, List, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Body, HTTPException, Query, Request
+from fastapi import APIRouter, Body, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import StreamingResponse
 from sqlalchemy import (
     Boolean,
     Column,
@@ -265,6 +273,10 @@ class Storage:
 
     def delete(self, key: str) -> None: ...
 
+    def read_chunks(self, key: str) -> Iterable[bytes]: ...
+
+    def write(self, key: str, fileobj, content_type: str) -> None: ...
+
 
 class BucketStorage(Storage):
     def __init__(self, endpoint, bucket, access_key, secret_key, region="auto", origins=None):
@@ -329,6 +341,13 @@ class BucketStorage(Storage):
     def delete(self, key):
         self.client.delete_object(Bucket=self.bucket, Key=key)
 
+    def read_chunks(self, key):
+        body = self.client.get_object(Bucket=self.bucket, Key=key)["Body"]
+        return body.iter_chunks(chunk_size=1024 * 1024)
+
+    def write(self, key, fileobj, content_type):
+        self.client.upload_fileobj(fileobj, self.bucket, key, ExtraArgs={"ContentType": content_type})
+
 
 def storage_from_env() -> Optional[Storage]:
     values = {
@@ -364,9 +383,14 @@ class Caller:
     username: str
     center_code: Optional[str]
     head_office: bool
+    agent: bool = False
+
+    @property
+    def sees_all(self) -> bool:
+        return self.head_office or self.agent
 
     def can_see(self, center_code: str) -> bool:
-        return self.head_office or (bool(self.center_code) and self.center_code == center_code)
+        return self.sees_all or (bool(self.center_code) and self.center_code == center_code)
 
 
 def head_office_usernames() -> set:
@@ -377,12 +401,28 @@ def head_office_usernames() -> set:
     }
 
 
+AGENT_HEADER = "x-social-agent-key"
+AGENT_NAME = "claude-drafting-agent"
+MIN_AGENT_KEY_LENGTH = 32
+
+
+def agent_key() -> Optional[str]:
+    key = (os.getenv("SOCIAL_AGENT_KEY") or "").strip()
+    return key if len(key) >= MIN_AGENT_KEY_LENGTH else None
+
+
 def caller_from(request: Request) -> Caller:
     if not auth._secret():
         raise HTTPException(
             status_code=503,
             detail="Social media uploads are switched off until Gem AI login checks are on.",
         )
+    sent_key = request.headers.get(AGENT_HEADER)
+    if sent_key is not None:
+        key = agent_key()
+        if not key or not hmac.compare_digest(sent_key.strip().encode(), key.encode()):
+            raise HTTPException(status_code=401, detail="Drafting key not recognised.")
+        return Caller(username=AGENT_NAME, center_code=None, head_office=False, agent=True)
     claims = auth.decode_token(auth._token_from_scope(request.scope))
     if not claims:
         raise HTTPException(status_code=401, detail="Please log in again.")
@@ -401,9 +441,20 @@ def require_head_office(caller: Caller) -> None:
         raise HTTPException(status_code=403, detail="Only head office can do this.")
 
 
+def require_drafter(caller: Caller) -> None:
+    """Head office, or the drafting agent."""
+    if not caller.sees_all:
+        raise HTTPException(status_code=403, detail="Only head office can do this.")
+
+
+def refuse_agent(caller: Caller) -> None:
+    if caller.agent:
+        raise HTTPException(status_code=403, detail="The drafting agent can't do this.")
+
+
 def pick_centre(caller: Caller, requested: Optional[str]) -> str:
     """Centre admins always get their own centre; head office must name one."""
-    if caller.head_office:
+    if caller.sees_all:
         if not requested:
             raise HTTPException(status_code=400, detail="Choose a centre.")
         return requested
@@ -863,7 +914,7 @@ def create_router(
         caller = caller_from(request)
         with db_session() as db:
             centres = list_centres(db)
-            if caller.head_office and not center_code:
+            if caller.sees_all and not center_code:
                 return {
                     "head_office": True,
                     "centres": centres,
@@ -882,8 +933,8 @@ def create_router(
                 .all()
             )
             return {
-                "head_office": caller.head_office,
-                "centres": centres if caller.head_office else [c for c in centres if c.get("center_code") == code],
+                "head_office": caller.sees_all,
+                "centres": centres if caller.sees_all else [c for c in centres if c.get("center_code") == code],
                 "center_code": code,
                 "time_zone": tz_name,
                 "brands": BRANDS,
@@ -1001,6 +1052,7 @@ def create_router(
         Taking down a used file also pulls it from posts not yet published
         by Meta (they go back to draft)."""
         caller = caller_from(request)
+        refuse_agent(caller)
         storage = need_storage()
         with db_session() as db:
             upload = get_upload(db, upload_id, caller)
@@ -1040,7 +1092,7 @@ def create_router(
         caller = caller_from(request)
         with db_session() as db:
             q = db.query(SocialPost)
-            if caller.head_office and not center_code:
+            if caller.sees_all and not center_code:
                 pass
             else:
                 q = q.filter(SocialPost.center_code == pick_centre(caller, center_code))
@@ -1054,7 +1106,7 @@ def create_router(
             names_cache: dict = {}
             return {
                 "posts": [
-                    post_out(p, storage, checks_for(db, p, names_cache) if caller.head_office else None)
+                    post_out(p, storage, checks_for(db, p, names_cache) if caller.sees_all else None)
                     for p in posts
                 ]
             }
@@ -1098,9 +1150,9 @@ def create_router(
 
     @router.post("/posts")
     def create_post(request: Request, data: dict = Body(...)):
-        """Head office (or the Claude agent using a head office login) drafts a post."""
+        """Head office, or the Sunday drafting agent, drafts a post."""
         caller = caller_from(request)
-        require_head_office(caller)
+        require_drafter(caller)
         with db_session() as db:
             code = data.get("center_code")
             if not code or code not in {c.get("center_code") for c in list_centres(db)}:
@@ -1114,13 +1166,17 @@ def create_router(
 
     @router.patch("/posts/{post_id}")
     def edit_post(post_id: int, request: Request, data: dict = Body(...)):
-        """Head office edits a post. Any edit sends it back to the centre to check."""
+        """Head office edits a post. Any edit sends it back to the centre to check.
+        The drafting agent may only rework posts that are still drafts or
+        that the centre asked to change."""
         caller = caller_from(request)
-        require_head_office(caller)
+        require_drafter(caller)
         with db_session() as db:
             post = get_post(db, post_id, caller)
             if post.status == SCHEDULED:
                 raise HTTPException(status_code=409, detail="This post is already scheduled.")
+            if caller.agent and post.status not in {DRAFT, CHANGES_REQUESTED}:
+                raise HTTPException(status_code=403, detail="The drafting agent can only change drafts.")
             apply_post_fields(db, post, data, creating=False)
             post.status = DRAFT
             post.approved_by = None
@@ -1133,6 +1189,7 @@ def create_router(
     def centre_review(post_id: int, request: Request, data: dict = Body(...)):
         """The centre confirms local facts, or asks for changes with a comment."""
         caller = caller_from(request)
+        refuse_agent(caller)
         with db_session() as db:
             post = get_post(db, post_id, caller)
             if post.status in {SCHEDULED, SKIPPED}:
@@ -1216,11 +1273,35 @@ def create_router(
 
     # -- finished asset ---------------------------------------------------
 
+    def agent_may_change(caller, post) -> None:
+        if caller.agent and post.status not in {DRAFT, CHANGES_REQUESTED}:
+            raise HTTPException(status_code=403, detail="The drafting agent can only change drafts.")
+
+    def save_asset(db, post, key, size, content_type, storage):
+        old = post.asset_key
+        post.asset_key = key
+        post.asset_pending_key = None
+        post.asset_size_bytes = size
+        if content_type in PHOTO_TYPES or content_type in VIDEO_TYPES:
+            post.asset_content_type = content_type
+        # A new file means a new approval.
+        if post.status == APPROVED:
+            post.status = CENTRE_CONFIRMED
+            post.approved_by = None
+            post.approved_at = None
+        post.updated_at = now()
+        db.commit()
+        if old and old != key:
+            try:
+                storage.delete(old)
+            except Exception:
+                pass
+
     @router.post("/posts/{post_id}/asset/start")
     def start_asset(post_id: int, request: Request, data: dict = Body(...)):
         """Head office (or the drafting agent) uploads the finished image or video."""
         caller = caller_from(request)
-        require_head_office(caller)
+        require_drafter(caller)
         storage = need_storage()
         content_type = (data.get("content_type") or "").lower()
         ext = PHOTO_TYPES.get(content_type) or VIDEO_TYPES.get(content_type)
@@ -1230,6 +1311,7 @@ def create_router(
             post = get_post(db, post_id, caller)
             if post.status == SCHEDULED:
                 raise HTTPException(status_code=409, detail="This post is already scheduled.")
+            agent_may_change(caller, post)
             key = f"social/{post.center_code}/posts/{post.id}/{uuid.uuid4().hex}.{ext}"
             post.asset_pending_key = key
             post.asset_content_type = content_type if not post.asset_key else post.asset_content_type
@@ -1245,10 +1327,11 @@ def create_router(
     @router.post("/posts/{post_id}/asset/finish")
     def finish_asset(post_id: int, request: Request, data: dict = Body(...)):
         caller = caller_from(request)
-        require_head_office(caller)
+        require_drafter(caller)
         storage = need_storage()
         with db_session() as db:
             post = get_post(db, post_id, caller)
+            agent_may_change(caller, post)
             key = data.get("key")
             if not key or key != post.asset_pending_key:
                 raise HTTPException(status_code=409, detail="Start the upload again.")
@@ -1263,33 +1346,64 @@ def create_router(
                 post.asset_pending_key = None
                 db.commit()
                 raise HTTPException(status_code=422, detail="That file is too big.")
-            old = post.asset_key
-            post.asset_key = key
-            post.asset_pending_key = None
-            post.asset_size_bytes = size
-            if content_type in PHOTO_TYPES or content_type in VIDEO_TYPES:
-                post.asset_content_type = content_type
-            # A new file means a new approval.
-            if post.status == APPROVED:
-                post.status = CENTRE_CONFIRMED
-                post.approved_by = None
-                post.approved_at = None
-            post.updated_at = now()
-            db.commit()
-            if old and old != key:
-                try:
-                    storage.delete(old)
-                except Exception:
-                    pass
+            save_asset(db, post, key, size, content_type, storage)
+            return post_out(post, storage, checks_for(db, post))
+
+    # The drafting agent runs where the bucket's own address may be blocked,
+    # so it can also fetch uploads and send finished files through Gem AI.
+
+    @router.get("/uploads/{upload_id}/file")
+    def upload_file(upload_id: int, request: Request):
+        """Head office or the drafting agent: the uploaded file itself."""
+        caller = caller_from(request)
+        require_drafter(caller)
+        storage = need_storage()
+        with db_session() as db:
+            upload = get_upload(db, upload_id, caller)
+            if upload.status not in {RECEIVED, USED}:
+                raise HTTPException(status_code=409, detail="This file can't be used.")
+            key, content_type = upload.object_key, upload.content_type
+        return StreamingResponse(storage.read_chunks(key), media_type=content_type)
+
+    @router.post("/posts/{post_id}/asset/file")
+    def upload_asset_file(
+        post_id: int,
+        request: Request,
+        file: UploadFile = File(...),
+        content_type: str = Form(""),
+    ):
+        """Head office or the drafting agent sends the finished file through Gem AI."""
+        caller = caller_from(request)
+        require_drafter(caller)
+        storage = need_storage()
+        content_type = (content_type or file.content_type or "").lower()
+        ext = PHOTO_TYPES.get(content_type) or VIDEO_TYPES.get(content_type)
+        if not ext:
+            raise HTTPException(status_code=422, detail="Use a JPG, PNG, WebP, MP4, MOV or WebM file.")
+        file.file.seek(0, os.SEEK_END)
+        size = file.file.tell()
+        file.file.seek(0)
+        limit = MAX_VIDEO_BYTES if content_type in VIDEO_TYPES else MAX_PHOTO_BYTES
+        if size == 0 or size > limit:
+            raise HTTPException(status_code=422, detail="That file is empty or too big.")
+        with db_session() as db:
+            post = get_post(db, post_id, caller)
+            if post.status == SCHEDULED:
+                raise HTTPException(status_code=409, detail="This post is already scheduled.")
+            agent_may_change(caller, post)
+            key = f"social/{post.center_code}/posts/{post.id}/{uuid.uuid4().hex}.{ext}"
+            storage.write(key, file.file, content_type)
+            save_asset(db, post, key, size, content_type, storage)
             return post_out(post, storage, checks_for(db, post))
 
     # -- upkeep -----------------------------------------------------------
 
     @router.get("/meta/status")
     def meta_connection(request: Request):
-        """Head office: which Pages and Instagram accounts the posting key reaches."""
+        """Head office (and the drafting agent): which Pages and Instagram
+        accounts the posting key reaches. Never returns the key."""
         caller = caller_from(request)
-        require_head_office(caller)
+        require_drafter(caller)
         return meta_status_factory()
 
     @router.post("/maintenance/remove-old-unused")

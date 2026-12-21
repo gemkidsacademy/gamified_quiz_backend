@@ -34,6 +34,7 @@ class FakeStorage(sm.Storage):
     def __init__(self):
         self.files = {}
         self.deleted = []
+        self.contents = {}
 
     def upload_link(self, key, content_type):
         return f"https://bucket.test/put/{key}"
@@ -47,6 +48,14 @@ class FakeStorage(sm.Storage):
     def delete(self, key):
         self.deleted.append(key)
         self.files.pop(key, None)
+
+    def read_chunks(self, key):
+        return [self.contents.get(key, b"file-bytes")]
+
+    def write(self, key, fileobj, content_type):
+        data = fileobj.read()
+        self.files[key] = len(data)
+        self.contents[key] = data
 
 
 @pytest.fixture
@@ -585,3 +594,94 @@ def test_later_columns_added_to_old_table():
     cols = {c["name"] for c in inspect(engine).get_columns("social_posts")}
     assert set(sm.LATER_POST_COLUMNS) <= cols
     assert sm.add_missing_columns(engine) == []
+
+
+# -- the Sunday drafting agent's key ---------------------------------------
+
+AGENT_KEY = "k" * 40
+
+
+@pytest.fixture
+def agent(env, monkeypatch):
+    monkeypatch.setenv("SOCIAL_AGENT_KEY", AGENT_KEY)
+    return {"X-Social-Agent-Key": AGENT_KEY}
+
+
+def test_agent_key_must_match_and_be_long(env, monkeypatch):
+    c = env["client"]
+    assert c.get("/social/posts", headers={"X-Social-Agent-Key": AGENT_KEY}).status_code == 401  # not set
+    monkeypatch.setenv("SOCIAL_AGENT_KEY", "short")
+    assert c.get("/social/posts", headers={"X-Social-Agent-Key": "short"}).status_code == 401
+    monkeypatch.setenv("SOCIAL_AGENT_KEY", AGENT_KEY)
+    assert c.get("/social/posts", headers={"X-Social-Agent-Key": "x" * 40}).status_code == 401
+    assert c.get("/social/posts", headers={"X-Social-Agent-Key": AGENT_KEY}).status_code == 200
+
+
+def test_agent_drafts_posts_for_any_centre(env, agent):
+    c = env["client"]
+    up = upload(env)
+    assert c.get("/social/uploads?center_code=BE01", headers=agent).json()["uploads"][0]["id"] == up["id"]
+    r = c.get(f"/social/uploads/{up['id']}/file", headers=agent)
+    assert r.status_code == 200 and r.content == b"file-bytes"
+    r = c.post(
+        "/social/posts",
+        json={"center_code": "BE01", "brand": "RoboThink", "caption": "Comp day", "scheduled_local": "2027-01-21T18:30",
+              "upload_ids": [up["id"]]},
+        headers=agent,
+    )
+    assert r.status_code == 200, r.text
+    post = r.json()
+    r = c.post(
+        f"/social/posts/{post['id']}/asset/file",
+        files={"file": ("post.png", b"\x89PNG-finished", "image/png")},
+        data={"content_type": "image/png"},
+        headers=agent,
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["has_asset"] is True
+    assert [ch["rule"] for ch in r.json()["checks"]] == []
+    with env["Session"]() as db:
+        saved = db.get(sm.SocialPost, post["id"])
+        assert saved.created_by == sm.AGENT_NAME
+        assert env["storage"].contents[saved.asset_key] == b"\x89PNG-finished"
+    r = c.patch(f"/social/posts/{post['id']}", json={"caption": "Comp day, Saturday"}, headers=agent)
+    assert r.status_code == 200
+
+
+def test_agent_cannot_approve_delete_or_confirm(env, agent):
+    c = env["client"]
+    up = upload(env)
+    post = make_post(env, [up["id"]])
+    for action in ("approve", "skip", "mark_scheduled"):
+        assert c.post(f"/social/posts/{post['id']}/decide", json={"action": action}, headers=agent).status_code == 403
+    assert c.post(f"/social/posts/{post['id']}/review", json={"action": "confirm"}, headers=agent).status_code == 403
+    assert c.delete(f"/social/uploads/{up['id']}", headers=agent).status_code == 403
+    assert c.post("/social/maintenance/remove-old-unused", headers=agent).status_code == 403
+
+
+def test_agent_only_changes_drafts(env, agent):
+    c = env["client"]
+    post = make_post(env, [upload(env)["id"]])
+    c.post(f"/social/posts/{post['id']}/review", json={"action": "confirm"}, headers=env["be"])
+    r = c.patch(f"/social/posts/{post['id']}", json={"caption": "sneaky"}, headers=agent)
+    assert r.status_code == 403
+    r = c.post(f"/social/posts/{post['id']}/asset/start", json={"content_type": "image/png"}, headers=agent)
+    assert r.status_code == 403
+    # After the centre asks for changes, the agent may rework it.
+    c.post(f"/social/posts/{post['id']}/review", json={"action": "request_changes", "comment": "Wrong day"}, headers=env["be"])
+    assert c.patch(f"/social/posts/{post['id']}", json={"caption": "Right day"}, headers=agent).status_code == 200
+
+
+def test_centres_cannot_use_agent_file_routes(env):
+    c = env["client"]
+    up = upload(env)
+    assert c.get(f"/social/uploads/{up['id']}/file", headers=env["be"]).status_code == 403
+    post = make_post(env, [up["id"]], asset=False)
+    r = c.post(f"/social/posts/{post['id']}/asset/file", files={"file": ("a.png", b"x", "image/png")},
+               data={"content_type": "image/png"}, headers=env["be"])
+    assert r.status_code == 403
+
+
+def test_held_upload_file_not_served(env, agent):
+    held = upload(env, shows_children=True, consent=False)
+    assert env["client"].get(f"/social/uploads/{held['id']}/file", headers=agent).status_code == 409

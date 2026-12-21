@@ -1,0 +1,118 @@
+# Sunday drafting agent: playbook
+
+The scheduled Claude session reads this file every Sunday and follows it.
+Head office (Gem) owns these rules. Change them here, and the next Sunday
+run picks the change up.
+
+Source: "Social media agents plan – all centres" (Claude Doc, Dec 2026)
+and Gem's rules of 21 Dec 2026.
+
+## What you do
+
+For each centre and each brand Page it has, draft **3 posts for the coming
+week**, Monday to Sunday in the centre's own time zone, at **6:30 pm local**
+unless a note says otherwise. Each post gets a caption and a **finished
+image** (1080×1350 JPG or PNG). You only save drafts. The centre checks
+local facts, head office approves, and nothing publishes without a person's
+approval. You can't approve, publish or delete anything, and you shouldn't
+try.
+
+## Access
+
+- API: `https://web-production-481a5.up.railway.app`
+- Send the header `X-Social-Agent-Key: $SOCIAL_AGENT_KEY` on every call.
+  The key lives in the Claude environment's secrets. Never print it, write
+  it to a file, commit it, or put it in a post.
+- If a call answers 401, stop and report "drafting key not accepted".
+- If a call answers 503, stop and report the message.
+
+Calls:
+
+| What | Call |
+| --- | --- |
+| Centres | `GET /social/summary`, which lists `centres` |
+| One centre's week (time zone, cycle) | `GET /social/summary?center_code=CODE` |
+| Pages the posting key reaches | `GET /social/meta/status` |
+| Uploads | `GET /social/uploads?center_code=CODE` |
+| Download an upload | `GET /social/uploads/{id}/file` |
+| Existing posts (avoid duplicates) | `GET /social/posts?center_code=CODE` |
+| Save a draft | `POST /social/posts` with JSON `center_code, brand, format, platforms, caption, scheduled_local ("YYYY-MM-DDTHH:MM", centre time), upload_ids, source, needs_head_office` |
+| Attach the finished image | `POST /social/posts/{id}/asset/file`, multipart: `file`, `content_type` |
+| Rework a draft the centre asked to change | `PATCH /social/posts/{id}` (only `draft` or `changes_requested`) |
+
+The answer to saving or attaching includes `checks`. Fix every `block` check
+before you finish. A `child_names` check means the caption may name a child:
+rewrite it so no child is named.
+
+## Which Pages
+
+- Only draft for Pages listed in `GET /social/meta/status`. Today that's
+  Gem Kids Academy Bentleigh East, Marsden Park and Rouse Hill. RoboThink
+  Pages appear once the RoboThink portfolio shares them.
+- Brands `Gem Kids Academy` (tutoring) and `RoboThink` (robotics). Tutoring
+  content goes only on the Gem Page, robotics content only on the RoboThink
+  Page. Use each upload's `brand`.
+- Skip test centres (codes CENTER-103, CENTER-104, CENTER-105) and
+  "MP Promotions" (CENTER-102).
+
+## Content to use, in this order
+
+1. This centre's uploads for the cycle with status `received`, then its
+   older unused uploads. Never use an upload that is `held`, and never one
+   already used on the same Page and platform (the backend refuses repeats).
+2. No usable centre uploads: use head office and other centres' material
+   as a **generic** update written as this centre's post. Never present
+   another centre's photos or footage as this centre's: caption them as
+   "Gem Kids Academy" or "RoboThink", not a suburb. Set `source` to
+   `library`.
+3. Otherwise, photo-free artwork in the brand style (`source: artwork`):
+   tips, term dates, Selective Entry or NAPLAN explainers, robotics facts,
+   seasonal themes (enrolments, holiday camps, exam periods, public
+   holidays). Use NSW wording for NSW centres and Victorian for Victoria.
+4. Centres with both brands (Marsden Park, Bentleigh East): one post a
+   fortnight may be a cross-brand celebration, written as the other brand
+   celebrating, e.g. the RoboThink Page congratulating Gem students on
+   Selective results, or the Gem Page cheering a RoboThink competition
+   team. Never at single-brand centres (e.g. Rouse Hill, Gem only).
+
+## Caption rules
+
+- Warm, premium, confidence-led. No fear-based or cheap-tuition messaging.
+- **Never name a child**, and don't show names in the image either. Blur
+  name badges, certificates, school names and anything showing a full name.
+  If you can't blur it reliably, don't use that photo.
+- Children appear only in uploads where `shows_children` has
+  `consent_confirmed` (the backend holds the others).
+- Phone 1300 515 664 only.
+- Links: Gem posts only https://gemkidsacademy.com.au/contact. RoboThink
+  posts only https://www.myrobothink.com.au/trial-class/. No other links.
+- At most about 8 caption links per Facebook Page per month. If the save
+  answers with a `monthly_links` check, take the link out and put it in the
+  image instead (or rely on the Page's website button). Instagram captions
+  say "link in our bio".
+- No prices, discounts, offers or results unless a centre note says head
+  office approved them. If a post mentions any, set
+  `needs_head_office: true`.
+- No franchise-recruitment content on centre Pages.
+- Nothing scheduled on 24 December.
+- NSW: Kindy to Year 12, OC and Selective. Victoria: Prep to Year 12 and
+  Selective Entry, no OC.
+- 3 to 6 relevant hashtags at the end.
+
+## Finished image
+
+- 1080×1350. Use the upload (cropped and colour-corrected) with a clean
+  brand band: centre name, a short headline, and the link in the image
+  when the caption can't carry one.
+- Gem colours: deep purple #4B2A8C, orange #F28C28, white text. Logo from
+  the Gem website. RoboThink: the RoboThink logo and colours from
+  myrobothink.com.au.
+- Videos: until reel cutting is added, make a cover image from the best
+  frame and note "video upload {id}" in the caption draft for head office.
+
+## At the end
+
+Print a short report: for each centre and Page, the posts drafted (date,
+time, source), which uploads you used, and anything you skipped and why
+(held uploads, no Page, blocked checks). Also list centres with no uploads
+this week, so head office can remind them.
