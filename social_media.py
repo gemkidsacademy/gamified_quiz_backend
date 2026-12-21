@@ -124,7 +124,11 @@ DRAFT = "draft"
 CHANGES_REQUESTED = "changes_requested"
 CENTRE_CONFIRMED = "centre_confirmed"
 APPROVED = "approved"
-SCHEDULED = "scheduled"
+SCHEDULED = "scheduled"  # head office scheduled it by hand in Meta Business Suite
+PUBLISHING = "publishing"  # Gem AI is sending it to Meta right now
+PUBLISHED = "published"  # Gem AI published it through the Meta app
+PUBLISH_FAILED = "publish_failed"  # Meta refused; head office can approve again to retry
+LOCKED = {SCHEDULED, PUBLISHING, PUBLISHED}
 SKIPPED = "skipped"
 
 
@@ -189,6 +193,9 @@ class SocialPost(SocialBase):
     asset_content_type = Column(String(100), nullable=True)
     asset_size_bytes = Column(Integer, nullable=True)
     asset_pending_key = Column(String(300), nullable=True)  # link handed out, not finished
+    meta_result = Column(Text, nullable=True)  # JSON {"facebook": id, "instagram": id}
+    publish_error = Column(Text, nullable=True)
+    published_at = Column(DateTime, nullable=True)  # UTC
     created_at = Column(DateTime, nullable=False, default=utcnow)
     updated_at = Column(DateTime, nullable=False, default=utcnow)
 
@@ -267,7 +274,7 @@ class Storage:
 
     def upload_link(self, key: str, content_type: str) -> str: ...
 
-    def view_link(self, key: str) -> str: ...
+    def view_link(self, key: str, ttl: int = LINK_TTL_SECONDS) -> str: ...
 
     def size_of(self, key: str) -> Optional[int]: ...
 
@@ -325,11 +332,11 @@ class BucketStorage(Storage):
             ExpiresIn=LINK_TTL_SECONDS,
         )
 
-    def view_link(self, key):
+    def view_link(self, key, ttl=LINK_TTL_SECONDS):
         return self.client.generate_presigned_url(
             "get_object",
             Params={"Bucket": self.bucket, "Key": key},
-            ExpiresIn=LINK_TTL_SECONDS,
+            ExpiresIn=ttl,
         )
 
     def size_of(self, key):
@@ -576,6 +583,8 @@ def post_out(p: SocialPost, storage: Optional["Storage"] = None, checks: Optiona
         "head_office_comment": p.head_office_comment,
         "approved_by": p.approved_by,
         "has_asset": bool(p.asset_key),
+        "publish_error": p.publish_error,
+        "published_at": p.published_at.isoformat() + "Z" if p.published_at else None,
         "asset_content_type": p.asset_content_type,
     }
     if storage is not None and p.asset_key:
@@ -592,6 +601,9 @@ LATER_POST_COLUMNS = {
     "asset_content_type": "VARCHAR(100)",
     "asset_size_bytes": "INTEGER",
     "asset_pending_key": "VARCHAR(300)",
+    "meta_result": "TEXT",
+    "publish_error": "TEXT",
+    "published_at": "TIMESTAMP",
 }
 
 
@@ -791,6 +803,229 @@ def meta_status(token: Optional[str], graph_get: Callable[[str, dict], dict] = _
     }
 
 
+# ---------------------------------------------------------------------------
+# Publishing approved posts (Facebook and Instagram)
+# ---------------------------------------------------------------------------
+# Off unless the Railway variable SOCIAL_AUTO_PUBLISH is "on". When on, a
+# job every few minutes publishes posts that head office approved, once
+# their time (centre time) has come, to the centre's own Page for that
+# brand. Only approved posts with a finished file are ever sent.
+
+BRAND_PAGE_WORDS = {"Gem Kids Academy": ["gem kids academy"], "RoboThink": ["robothink", "robo think"]}
+LINK_IN_BIO = "Link in our bio."
+
+
+def auto_publish_on() -> bool:
+    return (os.getenv("SOCIAL_AUTO_PUBLISH") or "").strip().lower() in {"on", "1", "true", "yes"}
+
+
+def page_for(pages: List[dict], brand: str, centre_name: str) -> Optional[dict]:
+    """The Page whose name has the brand and the centre's suburb in it,
+    e.g. "Gem Kids Academy Rouse Hill" for Gem at "Rouse hill". Exactly one
+    match or nothing, so a post never goes to a guessed Page."""
+    words = BRAND_PAGE_WORDS.get(brand, [])
+    suburb = (centre_name or "").strip().lower()
+    if not suburb or not words:
+        return None
+    found = [
+        p for p in pages
+        if suburb in (p.get("name") or "").lower() and any(w in (p.get("name") or "").lower() for w in words)
+    ]
+    return found[0] if len(found) == 1 else None
+
+
+def instagram_caption(caption: str) -> str:
+    """Instagram doesn't make caption links clickable: take them out and
+    point to the bio instead."""
+    links = links_in(caption)
+    if not links:
+        return caption
+    text = caption
+    for link in links:
+        text = text.replace(link, "")
+    text = re.sub(r"[ \t]+([.,!?])", r"\1", text)
+    text = re.sub(r":\s*(\n|$)", r"\1", text)
+    text = re.sub(r"[ \t]{2,}", " ", text).strip()
+    if LINK_IN_BIO.lower() not in text.lower():
+        text = text.rstrip() + "\n\n" + LINK_IN_BIO
+    return text
+
+
+def _graph_post(path: str, params: dict) -> dict:
+    import requests
+
+    response = requests.post(f"{GRAPH_URL}/{path.lstrip('/')}", data=params, timeout=60)
+    data = response.json() if response.content else {}
+    if response.status_code >= 400 or "error" in data:
+        message = (data.get("error") or {}).get("message") or f"HTTP {response.status_code}"
+        raise RuntimeError(message)
+    return data
+
+
+class MetaPublisher:
+    """Publishes one post to a Page and its Instagram account."""
+
+    def __init__(self, token: str, graph_get=_graph_get, graph_post=_graph_post, sleep=None):
+        import time as _time
+
+        self.token = token
+        self.get = graph_get
+        self.post = graph_post
+        self.sleep = sleep or _time.sleep
+        self._pages = None
+
+    def pages(self) -> List[dict]:
+        if self._pages is None:
+            self._pages = [
+                {
+                    "id": p.get("id"),
+                    "name": p.get("name"),
+                    "page_token": p.get("access_token"),
+                    "instagram_id": (p.get("instagram_business_account") or {}).get("id"),
+                }
+                for p in self.get(
+                    "me/accounts",
+                    {"fields": "id,name,access_token,instagram_business_account{id}", "limit": 100, "access_token": self.token},
+                ).get("data", [])
+            ]
+        return self._pages
+
+    def facebook(self, page: dict, caption: str, file_url: str, is_video: bool) -> str:
+        if is_video:
+            data = self.post(f"{page['id']}/videos", {"file_url": file_url, "description": caption, "access_token": page["page_token"]})
+        else:
+            data = self.post(f"{page['id']}/photos", {"url": file_url, "caption": caption, "access_token": page["page_token"]})
+        return str(data.get("post_id") or data.get("id"))
+
+    def instagram(self, page: dict, caption: str, file_url: str, is_video: bool) -> str:
+        if not page.get("instagram_id"):
+            raise RuntimeError(f"{page['name']} has no linked Instagram account.")
+        params = {"caption": caption, "access_token": page["page_token"]}
+        if is_video:
+            params.update({"media_type": "REELS", "video_url": file_url})
+        else:
+            params["image_url"] = file_url
+        container = self.post(f"{page['instagram_id']}/media", params)["id"]
+        for _ in range(30):  # Meta processes the file first (videos take longer)
+            state = self.get(container, {"fields": "status_code", "access_token": page["page_token"]}).get("status_code")
+            if state in (None, "FINISHED"):
+                break
+            if state in ("ERROR", "EXPIRED"):
+                raise RuntimeError(f"Instagram couldn't process the file ({state}).")
+            self.sleep(10)
+        else:
+            raise RuntimeError("Instagram took too long to process the file.")
+        data = self.post(f"{page['instagram_id']}/media_publish", {"creation_id": container, "access_token": page["page_token"]})
+        return str(data.get("id"))
+
+
+def record_media_use(db: Session, post: "SocialPost", platforms: Iterable[str], when: datetime) -> None:
+    for upload_id in upload_ids_of(post):
+        upload = db.query(SocialUpload).filter(SocialUpload.id == upload_id).first()
+        if upload:
+            upload.status = USED
+        for platform in platforms:
+            db.add(
+                SocialMediaUse(
+                    upload_id=upload_id,
+                    post_id=post.id,
+                    center_code=post.center_code,
+                    brand=post.brand,
+                    platform=platform,
+                    used_at=when,
+                )
+            )
+
+
+def publish_due(
+    db: Session,
+    storage: "Storage",
+    publisher: MetaPublisher,
+    now_utc: datetime,
+    centre_names: Dict[str, str],
+    limit: int = 10,
+) -> List[dict]:
+    """Publish approved posts whose time has come. Safe to run from several
+    processes: each post is claimed with one UPDATE before it is sent."""
+    from sqlalchemy import update
+
+    results = []
+    due = (
+        db.query(SocialPost.id)
+        .filter(
+            SocialPost.status == APPROVED,
+            SocialPost.scheduled_utc <= now_utc,
+            SocialPost.asset_key.isnot(None),
+        )
+        .order_by(SocialPost.scheduled_utc)
+        .limit(limit)
+        .all()
+    )
+    for (post_id,) in due:
+        claimed = db.execute(
+            update(SocialPost)
+            .where(SocialPost.id == post_id, SocialPost.status == APPROVED)
+            .values(status=PUBLISHING, updated_at=now_utc)
+        ).rowcount
+        db.commit()
+        if claimed != 1:
+            continue
+        post = db.get(SocialPost, post_id)
+        done = json.loads(post.meta_result or "{}")
+        errors = []
+        try:
+            page = page_for(publisher.pages(), post.brand, centre_names.get(post.center_code, ""))
+            if not page:
+                raise RuntimeError(
+                    f"No single {post.brand} Page found for {centre_names.get(post.center_code, post.center_code)}."
+                )
+            is_video = (post.asset_content_type or "").startswith("video/")
+            file_url = storage.view_link(post.asset_key, 3600)
+            for platform in [x for x in post.platforms.split(",") if x]:
+                if platform in done:
+                    continue  # already published on an earlier try
+                try:
+                    if platform == "facebook":
+                        done[platform] = publisher.facebook(page, post.caption, file_url, is_video)
+                    elif platform == "instagram":
+                        done[platform] = publisher.instagram(page, instagram_caption(post.caption), file_url, is_video)
+                except Exception as exc:
+                    errors.append(f"{platform}: {exc}")
+        except Exception as exc:
+            errors.append(str(exc))
+        new_platforms = [p for p in done if p not in json.loads(post.meta_result or "{}")]
+        post.meta_result = json.dumps(done)
+        if new_platforms:
+            record_media_use(db, post, new_platforms, now_utc)
+        if errors:
+            post.status = PUBLISH_FAILED
+            post.publish_error = "; ".join(errors)[:2000]
+        else:
+            post.status = PUBLISHED
+            post.publish_error = None
+            post.published_at = now_utc
+        post.updated_at = now_utc
+        db.commit()
+        results.append({"post_id": post.id, "status": post.status, "meta": done, "error": post.publish_error})
+    return results
+
+
+def run_publish_job(session_factory, storage_factory=None, list_centres=None, now=utcnow) -> List[dict]:
+    """Called by the backend's scheduler. Does nothing unless switched on."""
+    if not auto_publish_on():
+        return []
+    token = meta_token()
+    storage = (storage_factory or storage_from_env)()
+    if not token or storage is None:
+        return []
+    db = session_factory()
+    try:
+        names = {c["center_code"]: c.get("center_name") or "" for c in (list_centres(db) if list_centres else [])}
+        return publish_due(db, storage, MetaPublisher(token), now(), names)
+    finally:
+        db.close()
+
+
 def create_router(
     session_factory: Callable[[], Session],
     time_zone_for_centre: Callable[[Session, str], str],
@@ -799,6 +1034,7 @@ def create_router(
     now: Callable[[], datetime] = utcnow,
     meta_status_factory: Callable[[], dict] = lambda: meta_status(meta_token()),
     child_names_for_centre: Callable[[Session, str], List[str]] = lambda db, code: [],
+    publish_job: Optional[Callable[[], List[dict]]] = None,
 ) -> APIRouter:
     """list_centres(db) -> [{"center_code", "center_name"}].
     child_names_for_centre(db, code) -> the centre's students' names, so
@@ -880,7 +1116,7 @@ def create_router(
             .filter(
                 SocialPost.center_code == post.center_code,
                 SocialPost.brand == post.brand,
-                SocialPost.status.in_([APPROVED, SCHEDULED]),
+                SocialPost.status.in_([APPROVED, SCHEDULED, PUBLISHING, PUBLISHED]),
                 SocialPost.id != post.id,
             )
             .all()
@@ -1067,11 +1303,15 @@ def create_router(
             upload.status = REMOVED
             upload.removed_at = now()
             affected = []
+            live = []
             for post in db.query(SocialPost).filter(
                 SocialPost.center_code == upload.center_code,
                 SocialPost.status != SKIPPED,
             ):
                 ids = upload_ids_of(post)
+                if upload.id in ids and post.status in {PUBLISHING, PUBLISHED}:
+                    live.append(post.id)  # already on Facebook/Instagram: remove it there
+                    continue
                 if upload.id in ids:
                     post.upload_ids = json.dumps([i for i in ids if i != upload.id])
                     post.status = DRAFT
@@ -1079,7 +1319,7 @@ def create_router(
                     post.updated_at = now()
                     affected.append(post.id)
             db.commit()
-            return {"removed": True, "posts_returned_to_draft": affected}
+            return {"removed": True, "posts_returned_to_draft": affected, "published_posts_to_remove_in_meta": live}
 
     # -- posts ------------------------------------------------------------
 
@@ -1173,7 +1413,7 @@ def create_router(
         require_drafter(caller)
         with db_session() as db:
             post = get_post(db, post_id, caller)
-            if post.status == SCHEDULED:
+            if post.status in LOCKED:
                 raise HTTPException(status_code=409, detail="This post is already scheduled.")
             if caller.agent and post.status not in {DRAFT, CHANGES_REQUESTED}:
                 raise HTTPException(status_code=403, detail="The drafting agent can only change drafts.")
@@ -1192,7 +1432,7 @@ def create_router(
         refuse_agent(caller)
         with db_session() as db:
             post = get_post(db, post_id, caller)
-            if post.status in {SCHEDULED, SKIPPED}:
+            if post.status in LOCKED | {SKIPPED}:
                 raise HTTPException(status_code=409, detail="This post can't be changed now.")
             action = data.get("action")
             comment = (data.get("comment") or "").strip()[:MAX_NOTE_LENGTH] or None
@@ -1224,7 +1464,7 @@ def create_router(
             if comment:
                 post.head_office_comment = comment
             if action == "approve":
-                if post.status in {SCHEDULED, SKIPPED}:
+                if post.status in LOCKED | {SKIPPED}:
                     raise HTTPException(status_code=409, detail="This post can't be approved now.")
                 check_post_media(db, post.center_code, upload_ids_of(post))
                 check_repeats(db, post)
@@ -1238,10 +1478,11 @@ def create_router(
                         detail={"message": " ".join(c["message"] for c in blocking), "checks": problems},
                     )
                 post.status = APPROVED
+                post.publish_error = None
                 post.approved_by = caller.username
                 post.approved_at = now()
             elif action == "skip":
-                if post.status == SCHEDULED:
+                if post.status in LOCKED:
                     raise HTTPException(status_code=409, detail="This post is already scheduled.")
                 post.status = SKIPPED
             elif action == "mark_scheduled":
@@ -1250,21 +1491,7 @@ def create_router(
                 check_repeats(db, post)
                 post.status = SCHEDULED
                 post.scheduled_by = caller.username
-                for upload_id in upload_ids_of(post):
-                    upload = db.query(SocialUpload).filter(SocialUpload.id == upload_id).first()
-                    if upload:
-                        upload.status = USED
-                    for platform in post.platforms.split(","):
-                        db.add(
-                            SocialMediaUse(
-                                upload_id=upload_id,
-                                post_id=post.id,
-                                center_code=post.center_code,
-                                brand=post.brand,
-                                platform=platform,
-                                used_at=now(),
-                            )
-                        )
+                record_media_use(db, post, post.platforms.split(","), now())
             else:
                 raise HTTPException(status_code=422, detail="Action must be approve, skip or mark_scheduled.")
             post.updated_at = now()
@@ -1309,7 +1536,7 @@ def create_router(
             raise HTTPException(status_code=422, detail="Use a JPG, PNG, WebP, MP4, MOV or WebM file.")
         with db_session() as db:
             post = get_post(db, post_id, caller)
-            if post.status == SCHEDULED:
+            if post.status in LOCKED:
                 raise HTTPException(status_code=409, detail="This post is already scheduled.")
             agent_may_change(caller, post)
             key = f"social/{post.center_code}/posts/{post.id}/{uuid.uuid4().hex}.{ext}"
@@ -1388,7 +1615,7 @@ def create_router(
             raise HTTPException(status_code=422, detail="That file is empty or too big.")
         with db_session() as db:
             post = get_post(db, post_id, caller)
-            if post.status == SCHEDULED:
+            if post.status in LOCKED:
                 raise HTTPException(status_code=409, detail="This post is already scheduled.")
             agent_may_change(caller, post)
             key = f"social/{post.center_code}/posts/{post.id}/{uuid.uuid4().hex}.{ext}"
@@ -1405,6 +1632,17 @@ def create_router(
         caller = caller_from(request)
         require_drafter(caller)
         return meta_status_factory()
+
+    @router.post("/maintenance/publish-due")
+    def publish_now(request: Request):
+        """Head office: publish approved posts whose time has come, now
+        instead of at the next scheduled check."""
+        caller = caller_from(request)
+        require_head_office(caller)
+        if not auto_publish_on():
+            raise HTTPException(status_code=409, detail="Publishing is switched off (SOCIAL_AUTO_PUBLISH).")
+        job = publish_job or (lambda: run_publish_job(session_factory, storage_factory, list_centres, now))
+        return {"results": job()}
 
     @router.post("/maintenance/remove-old-unused")
     def remove_old_unused(request: Request):
