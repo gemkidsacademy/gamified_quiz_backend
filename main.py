@@ -9107,6 +9107,25 @@ app.include_router(
         child_names_for_centre=_social_child_names,
     )
 )
+
+
+def _social_publish_job():
+    """Publish approved social posts that are due (off unless SOCIAL_AUTO_PUBLISH=on)."""
+    try:
+        results = social_media.run_publish_job(SessionLocal, list_centres=_social_centres)
+        for r in results:
+            print(f"[SOCIAL] post {r['post_id']}: {r['status']} {r.get('error') or ''}")
+    except Exception as exc:
+        print(f"[SOCIAL] publish job failed: {exc}")
+
+
+scheduler.add_job(
+    _social_publish_job,
+    trigger="interval",
+    minutes=5,
+    id="social_publish",
+    replace_existing=True,
+)
 # ---------------------------
 # In-memory OTP storage
 # ---------------------------

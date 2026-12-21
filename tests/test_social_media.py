@@ -39,7 +39,7 @@ class FakeStorage(sm.Storage):
     def upload_link(self, key, content_type):
         return f"https://bucket.test/put/{key}"
 
-    def view_link(self, key):
+    def view_link(self, key, ttl=900):
         return f"https://bucket.test/get/{key}"
 
     def size_of(self, key):
@@ -685,3 +685,129 @@ def test_centres_cannot_use_agent_file_routes(env):
 def test_held_upload_file_not_served(env, agent):
     held = upload(env, shows_children=True, consent=False)
     assert env["client"].get(f"/social/uploads/{held['id']}/file", headers=agent).status_code == 409
+
+
+# -- publishing approved posts to Facebook and Instagram -------------------
+
+
+class FakeGraph:
+    PAGES = [
+        {"id": "P-BE", "name": "Gem Kids Academy Bentleigh East", "access_token": "pt-be",
+         "instagram_business_account": {"id": "IG-BE"}},
+        {"id": "P-RH", "name": "Gem Kids Academy Rouse Hill", "access_token": "pt-rh",
+         "instagram_business_account": {"id": "IG-RH"}},
+        {"id": "P-RBE", "name": "RoboThink Bentleigh East", "access_token": "pt-rbe"},
+    ]
+
+    def __init__(self, fail=None):
+        self.posts = []
+        self.fail = fail or set()
+
+    def get(self, path, params):
+        if path == "me/accounts":
+            return {"data": self.PAGES}
+        return {"status_code": "FINISHED"}
+
+    def post(self, path, params):
+        self.posts.append((path, dict(params)))
+        if any(f in path for f in self.fail):
+            raise RuntimeError("Meta said no")
+        if path.endswith("/media"):
+            return {"id": "container-1"}
+        if path.endswith("/photos"):
+            return {"id": "photo-1", "post_id": "P_post-1"}
+        return {"id": "ig-media-1"}
+
+
+NAMES = {"BE01": "Bentleigh East", "RH01": "Rouse hill"}
+
+
+def approved_post(env, **kw):
+    post = make_post(env, [upload(env, brand=kw.get("brand", "Gem Kids Academy"))["id"]], **kw)
+    assert approve(env, post["id"]).status_code == 200
+    return post
+
+
+def run(env, graph, at):
+    with env["Session"]() as db:
+        return sm.publish_due(db, env["storage"], sm.MetaPublisher("tok", graph.get, graph.post, sleep=lambda s: None), at, NAMES)
+
+
+def test_page_for_matches_brand_and_suburb_only():
+    pages = FakeGraph.PAGES
+    assert sm.page_for(pages, "Gem Kids Academy", "Rouse hill")["id"] == "P-RH"
+    assert sm.page_for(pages, "RoboThink", "Bentleigh East")["id"] == "P-RBE"
+    assert sm.page_for(pages, "RoboThink", "Rouse hill") is None
+    assert sm.page_for(pages, "Gem Kids Academy", "") is None
+
+
+def test_instagram_caption_moves_link_to_bio():
+    text = sm.instagram_caption("Book a free assessment: https://gemkidsacademy.com.au/contact or call 1300 515 664.")
+    assert "http" not in text and "gemkidsacademy.com.au" not in text
+    assert text.endswith("Link in our bio.")
+    assert sm.instagram_caption("No link here") == "No link here"
+
+
+def test_publishes_only_when_due_and_approved(env):
+    graph = FakeGraph()
+    gem = "Gem Kids Academy"
+    post = approved_post(env, brand=gem, caption="Enrol: https://gemkidsacademy.com.au/contact", when="2027-01-21T18:30")
+    draft = make_post(env, [upload(env, brand=gem)["id"]], brand=gem, when="2027-01-21T18:30")
+    # 18:29 in Melbourne (UTC+11) is 07:29 UTC: not yet.
+    assert run(env, graph, datetime(2027, 1, 21, 7, 29)) == []
+    results = run(env, graph, datetime(2027, 1, 21, 7, 31))
+    assert [r["post_id"] for r in results] == [post["id"]]
+    assert results[0]["status"] == sm.PUBLISHED
+    paths = [p for p, _ in graph.posts]
+    assert paths == ["P-BE/photos", "IG-BE/media", "IG-BE/media_publish"]
+    fb, ig = graph.posts[0][1], graph.posts[1][1]
+    assert "https://gemkidsacademy.com.au/contact" in fb["caption"] and fb["access_token"] == "pt-be"
+    assert "http" not in ig["caption"] and ig["image_url"].startswith("https://bucket.test/get/")
+    with env["Session"]() as db:
+        assert db.get(sm.SocialPost, draft["id"]).status == sm.DRAFT
+        assert sorted(u.platform for u in db.query(sm.SocialMediaUse).filter_by(post_id=post["id"])) == ["facebook", "instagram"]
+    # Running again publishes nothing twice.
+    assert run(env, graph, datetime(2027, 1, 22, 0, 0)) == []
+    assert len(graph.posts) == 3
+
+
+def test_failed_platform_is_retried_without_double_posting(env):
+    gem = "Gem Kids Academy"
+    post = approved_post(env, brand=gem)
+    results = run(env, FakeGraph(fail={"IG-BE/media"}), datetime(2027, 1, 22, 0, 0))
+    assert results[0]["status"] == sm.PUBLISH_FAILED and "instagram" in results[0]["error"]
+    listed = env["client"].get("/social/posts", headers=env["ho"]).json()["posts"][0]
+    assert listed["status"] == sm.PUBLISH_FAILED and "Meta said no" in listed["publish_error"]
+    # Head office approves again to retry: only Instagram is sent this time.
+    assert approve(env, post["id"]).status_code == 200
+    graph = FakeGraph()
+    assert run(env, graph, datetime(2027, 1, 22, 0, 10))[0]["status"] == sm.PUBLISHED
+    assert [p for p, _ in graph.posts] == ["IG-BE/media", "IG-BE/media_publish"]
+
+
+def test_no_matching_page_fails_safely(env):
+    post = approved_post(env, brand="RoboThink", center="BE01")
+    graph = FakeGraph()
+    graph.PAGES = [p for p in FakeGraph.PAGES if p["id"] != "P-RBE"]
+    results = run(env, graph, datetime(2027, 1, 22, 0, 0))
+    assert results[0]["status"] == sm.PUBLISH_FAILED and "No single RoboThink Page" in results[0]["error"]
+    assert graph.posts == []
+
+
+def test_published_post_is_locked(env):
+    post = approved_post(env, brand="Gem Kids Academy")
+    run(env, FakeGraph(), datetime(2027, 1, 22, 0, 0))
+    c = env["client"]
+    assert c.patch(f"/social/posts/{post['id']}", json={"caption": "x"}, headers=env["ho"]).status_code == 409
+    assert c.post(f"/social/posts/{post['id']}/decide", json={"action": "skip"}, headers=env["ho"]).status_code == 409
+
+
+def test_publish_switch_and_job(env, monkeypatch):
+    monkeypatch.delenv("SOCIAL_AUTO_PUBLISH", raising=False)
+    assert sm.run_publish_job(env["Session"]) == []
+    r = env["client"].post("/social/maintenance/publish-due", headers=env["ho"])
+    assert r.status_code == 409
+    monkeypatch.setenv("SOCIAL_AUTO_PUBLISH", "on")
+    monkeypatch.delenv("META_SYSTEM_USER_TOKEN", raising=False)
+    assert sm.run_publish_job(env["Session"], storage_factory=lambda: env["storage"]) == []
+    assert env["client"].post("/social/maintenance/publish-due", headers=env["be"]).status_code == 403
