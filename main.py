@@ -9120,11 +9120,11 @@ def _social_publish_job():
 
 
 def _social_purge_job():
-    """Delete social uploads never used in a post after 90 days."""
+    """Delete social media files older than 90 days, used or not."""
     try:
-        removed = social_media.run_purge_job(SessionLocal)
-        if removed:
-            print(f"[SOCIAL] removed {removed} unused uploads older than 90 days")
+        result = social_media.run_purge_job(SessionLocal)
+        if any(result.values()):
+            print(f"[SOCIAL] 90-day clean-up: {result}")
     except Exception as exc:
         print(f"[SOCIAL] purge job failed: {exc}")
 
