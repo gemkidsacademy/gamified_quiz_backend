@@ -907,3 +907,39 @@ def test_agent_can_plan_but_not_swap(env, agent):
     assert c.post(f"/social/posts/{post['id']}/swap", json={"with": other["id"]}, headers=agent).status_code == 403
     r = c.post("/social/posts", json={"center_code": "BE01", "brand": "RoboThink", "caption": "Spare", "scheduled_local": "2027-01-28T18:30", "reserve": True}, headers=agent)
     assert r.json()["reserve"] is True
+
+
+def test_no_approval_while_changes_are_asked_for(env):
+    c = env["client"]
+    post = make_post(env, [upload(env)["id"]])
+    r = c.post(f"/social/posts/{post['id']}/review", json={"action": "request_changes", "comment": "Wrong date"}, headers=env["ho"])
+    assert r.json()["status"] == sm.CHANGES_REQUESTED
+    for who in ("ho", "be"):
+        r = c.post(f"/social/posts/{post['id']}/decide", json={"action": "approve"}, headers=env[who])
+        assert r.status_code == 409 and "reworked" in r.json()["detail"]
+    # Once the post is reworked it can be approved again.
+    r = c.patch(f"/social/posts/{post['id']}", json={"caption": "Robotics comp day on Saturday!"}, headers=env["ho"])
+    assert r.json()["status"] == sm.DRAFT
+    assert approve(env, post["id"]).status_code == 200
+
+
+def test_late_approval_moves_to_next_free_evening(env):
+    gem = "Gem Kids Academy"
+    late = make_post(env, [upload(env, brand=gem)["id"]], brand=gem, when="2027-01-18T18:30")
+    make_post(env, [upload(env, brand=gem)["id"]], brand=gem, when="2027-01-19T18:30")
+    # A RoboThink post the same evening doesn't block a Gem post.
+    make_post(env, [upload(env)["id"]], when="2027-01-20T18:30")
+    env["clock"]["now"] = datetime(2027, 1, 19, 3, 0)  # Tue 19 Jan, 2 pm in Melbourne
+    r = approve(env, late["id"])
+    assert r.status_code == 200, r.text
+    assert r.json()["scheduled_local"] == "2027-01-20T18:30"
+    assert r.json()["rescheduled_from"] == "2027-01-18T18:30"
+    # Not sent straight away; it goes out at the new time.
+    assert run(env, FakeGraph(), datetime(2027, 1, 19, 4, 0)) == []
+    assert [x["post_id"] for x in run(env, FakeGraph(), datetime(2027, 1, 20, 8, 0))] == [late["id"]]
+
+
+def test_approval_in_time_keeps_its_slot(env):
+    post = make_post(env, [upload(env)["id"]], when="2027-01-21T18:30")
+    r = approve(env, post["id"])
+    assert r.json()["scheduled_local"] == "2027-01-21T18:30" and "rescheduled_from" not in r.json()

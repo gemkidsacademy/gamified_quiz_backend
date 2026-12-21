@@ -127,6 +127,27 @@ Next Sunday, use leftover spares first (step 1).
 - Videos: until reel cutting is added, make a cover image from the best
   frame and note "video upload {id}" in the caption draft for head office.
 
+## Change requests (every day)
+
+A centre or head office can ask for changes on any day, so a short
+**daily rework run** (Monday to Saturday mornings; the Sunday run does it
+too) reads this section and does only this:
+
+1. For every centre, `GET /social/posts?center_code=CODE` and pick the posts
+   with status `changes_requested`.
+2. Read `centre_comment` and `head_office_comment`, and rework the post with
+   `PATCH /social/posts/{id}` (caption, platforms, uploads, or a new
+   `scheduled_local` if the comment asks for another day). Make a new
+   finished image when the comment is about the picture. The post goes back
+   to `draft` for the person to check again.
+3. Keep the post's time unless asked. If its time has already passed, leave
+   it: when it's approved, Gem AI moves it to the next free 6:30 pm evening
+   for that centre and brand, so it never goes out late in a rush.
+4. Report which posts you reworked. If there were none, say "No change
+   requests" and stop.
+
+Approve stays greyed out while a post waits for changes.
+
 ## At the end
 
 Print a short report: for each centre and Page, the posts drafted (date,

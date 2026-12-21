@@ -943,6 +943,33 @@ def record_media_use(db: Session, post: "SocialPost", platforms: Iterable[str], 
             )
 
 
+def next_free_slot(db: Session, post: "SocialPost", now_utc: datetime, days: int = 14) -> str:
+    """The next 6:30 pm (centre time) still ahead, on a day with no other
+    post of the same brand at that centre. Returns 'YYYY-MM-DDTHH:MM'."""
+    tz = zone(post.time_zone)
+    local_now = now_utc.replace(tzinfo=timezone.utc).astimezone(tz)
+    taken = {
+        (p.scheduled_local or "")[:10]
+        for p in db.query(SocialPost).filter(
+            SocialPost.center_code == post.center_code,
+            SocialPost.brand == post.brand,
+            SocialPost.id != post.id,
+            SocialPost.is_reserve.is_(False),
+            SocialPost.status != SKIPPED,
+        )
+    }
+    day = local_now.date()
+    first = None
+    for _ in range(days):
+        slot = datetime.combine(day, DEFAULT_POST_TIME, tzinfo=tz)
+        if slot > local_now:
+            first = first or slot
+            if day.isoformat() not in taken:
+                return slot.strftime("%Y-%m-%dT%H:%M")
+        day += timedelta(days=1)
+    return first.strftime("%Y-%m-%dT%H:%M")
+
+
 def publish_due(
     db: Session,
     storage: "Storage",
@@ -1489,6 +1516,11 @@ def create_router(
             if action == "approve":
                 if post.status in LOCKED | {SKIPPED}:
                     raise HTTPException(status_code=409, detail="This post can't be approved now.")
+                if post.status == CHANGES_REQUESTED:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Changes were asked for. Approve it once Claude has reworked the post.",
+                    )
                 check_post_media(db, post.center_code, upload_ids_of(post))
                 check_repeats(db, post)
                 problems = checks_for(db, post)
@@ -1504,6 +1536,12 @@ def create_router(
                 post.publish_error = None
                 post.approved_by = caller.username
                 post.approved_at = now()
+                moved_from = None
+                if not post.is_reserve and post.scheduled_utc <= now():
+                    # Approved after its time: don't post it late in a rush,
+                    # move it to the next free evening slot instead.
+                    moved_from = post.scheduled_local
+                    set_time(db, post, next_free_slot(db, post, now()))
             elif action == "skip":
                 if post.status in LOCKED:
                     raise HTTPException(status_code=409, detail="This post is already scheduled.")
@@ -1519,7 +1557,10 @@ def create_router(
                 raise HTTPException(status_code=422, detail="Action must be approve, skip or mark_scheduled.")
             post.updated_at = now()
             db.commit()
-            return post_out(post)
+            out = post_out(post)
+            if action == "approve" and moved_from:
+                out["rescheduled_from"] = moved_from
+            return out
 
     # -- spare posts: this week or later --------------------------------
 
