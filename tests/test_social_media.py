@@ -996,3 +996,25 @@ def test_fingerprint_unit():
             raise OSError("gone")
 
     assert sm.fingerprint(Broken(), "k") is None
+
+
+def test_centre_picks_a_special_day(env):
+    c = env["client"]
+    gem = "Gem Kids Academy"
+    post = make_post(env, [upload(env, brand=gem)["id"]], brand=gem, when="2027-01-19T18:30")
+    other = make_post(env, [upload(env, brand=gem)["id"]], brand=gem, when="2027-01-26T18:30")
+    approve(env, post["id"])
+    # The centre moves it to a special day and time; approval stays.
+    r = c.post(f"/social/posts/{post['id']}/plan", json={"scheduled_local": "2027-01-26T09:00"}, headers=env["be"])
+    assert r.status_code == 200, r.text
+    assert r.json()["scheduled_local"] == "2027-01-26T09:00" and r.json()["status"] == sm.APPROVED
+    assert [x["id"] for x in r.json()["same_day"]] == [other["id"]]
+    # It goes out on that day, not before.
+    assert run(env, FakeGraph(), datetime(2027, 1, 19, 8, 0)) == []
+    assert [x["post_id"] for x in run(env, FakeGraph(), datetime(2027, 1, 25, 22, 30))] == [post["id"]]
+
+
+def test_cannot_pick_a_time_already_past(env):
+    post = make_post(env, [upload(env)["id"]])
+    r = env["client"].post(f"/social/posts/{post['id']}/plan", json={"scheduled_local": "2027-01-10T18:30"}, headers=env["be"])
+    assert r.status_code == 422 and "still ahead" in r.json()["detail"]

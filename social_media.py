@@ -1665,11 +1665,28 @@ def create_router(
             post = plannable(db, post_id, caller)
             if "scheduled_local" in data:
                 set_time(db, post, data.get("scheduled_local") or "")
+                if post.scheduled_utc <= now():
+                    raise HTTPException(status_code=422, detail="Pick a day and time that's still ahead.")
             if "reserve" in data:
                 post.is_reserve = truthy(data.get("reserve"))
             post.updated_at = now()
             db.commit()
-            return post_out(post, storage_factory(), checks_for(db, post))
+            out = post_out(post, storage_factory(), checks_for(db, post))
+            # A day can hold more than one post; say so, so the person can
+            # move the other one if they want a special day to themselves.
+            day = (post.scheduled_local or "")[:10]
+            out["same_day"] = [
+                {"id": o.id, "scheduled_local": o.scheduled_local}
+                for o in db.query(SocialPost).filter(
+                    SocialPost.center_code == post.center_code,
+                    SocialPost.brand == post.brand,
+                    SocialPost.id != post.id,
+                    SocialPost.is_reserve.is_(False),
+                    SocialPost.status != SKIPPED,
+                )
+                if (o.scheduled_local or "")[:10] == day
+            ] if not post.is_reserve else []
+            return out
 
     @router.post("/posts/{post_id}/swap")
     def swap_posts(post_id: int, request: Request, data: dict = Body(...)):
