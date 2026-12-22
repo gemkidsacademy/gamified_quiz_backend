@@ -950,6 +950,16 @@ def record_media_use(db: Session, post: "SocialPost", platforms: Iterable[str], 
             )
 
 
+def formatted_local(value: Optional[str]) -> str:
+    """'2027-01-19T18:30' -> 'Tue 19 Jan 6:30 pm'."""
+    try:
+        d = datetime.strptime(value or "", "%Y-%m-%dT%H:%M")
+    except ValueError:
+        return value or ""
+    hour = d.hour % 12 or 12
+    return f"{d.strftime('%a')} {d.day} {d.strftime('%b')} {hour}:{d.minute:02d} {'am' if d.hour < 12 else 'pm'}"
+
+
 def fingerprint(storage: "Storage", key: str) -> Optional[str]:
     """SHA-256 of a stored file, or None if it can't be read."""
     try:
@@ -1392,6 +1402,40 @@ def create_router(
             uploads = q.order_by(SocialUpload.id.desc()).limit(500).all()
             return {"uploads": [upload_out(u, storage, tz_name) for u in uploads]}
 
+    def remove_skipped_uploads(db, post: SocialPost) -> dict:
+        """Skip can also take the post's uploads out of the pool (Gem, 22 Dec
+        2026), so a dropped picture never comes back in a later draft. An
+        upload is kept when another post (any centre, not skipped) still
+        uses it, when it was already published, or when it belongs to
+        another centre."""
+        removed, kept = [], []
+        ids = upload_ids_of(post)
+        if not ids:
+            return {"uploads_removed": removed, "uploads_kept": kept}
+        others = db.query(SocialPost).filter(SocialPost.id != post.id, SocialPost.status != SKIPPED).all()
+        storage = storage_factory()
+        for upload in db.query(SocialUpload).filter(SocialUpload.id.in_(ids)):
+            if upload.status == REMOVED:
+                continue
+            sharing = [o for o in others if upload.id in upload_ids_of(o)]
+            if upload.center_code != post.center_code:
+                kept.append({"id": upload.id, "reason": "It belongs to another centre."})
+            elif upload.status == USED:
+                kept.append({"id": upload.id, "reason": "It has already been published."})
+            elif sharing:
+                when = ", ".join(sorted(formatted_local(o.scheduled_local) for o in sharing))
+                kept.append({"id": upload.id, "reason": f"Another post still uses it ({when})."})
+            else:
+                if storage:
+                    try:
+                        storage.delete(upload.object_key)
+                    except Exception as exc:  # the file may already be gone
+                        print(f"[SOCIAL] could not delete {upload.object_key}: {exc}")
+                upload.status = REMOVED
+                upload.removed_at = now()
+                removed.append(upload.id)
+        return {"uploads_removed": removed, "uploads_kept": kept}
+
     @router.delete("/uploads/{upload_id}")
     def delete_upload(upload_id: int, request: Request):
         """Centre admins may delete unused uploads; head office may take down any.
@@ -1589,6 +1633,8 @@ def create_router(
             comment = (data.get("comment") or "").strip()[:MAX_NOTE_LENGTH] or None
             if comment:
                 post.head_office_comment = comment
+            skip_report = None
+            moved_from = None
             if action == "approve":
                 if post.status in LOCKED | {SKIPPED}:
                     raise HTTPException(status_code=409, detail="This post can't be approved now.")
@@ -1622,6 +1668,8 @@ def create_router(
                 if post.status in LOCKED:
                     raise HTTPException(status_code=409, detail="This post is already scheduled.")
                 post.status = SKIPPED
+                if truthy(data.get("remove_uploads")):
+                    skip_report = remove_skipped_uploads(db, post)
             elif action == "mark_scheduled":
                 if post.status != APPROVED:
                     raise HTTPException(status_code=409, detail="Only approved posts can be scheduled.")
@@ -1634,6 +1682,8 @@ def create_router(
             post.updated_at = now()
             db.commit()
             out = post_out(post)
+            if skip_report is not None:
+                out.update(skip_report)
             if action == "approve" and moved_from:
                 out["rescheduled_from"] = moved_from
             return out

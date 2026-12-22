@@ -1027,3 +1027,48 @@ def test_picked_day_must_come_before_the_90_day_clean_up(env):
     assert r.status_code == 422 and "Pick a day up to Sun 4 Apr 2027" in r.json()["detail"]
     r = c.post(f"/social/posts/{post['id']}/plan", json={"scheduled_local": "2027-04-04T09:00"}, headers=env["be"])
     assert r.status_code == 200, r.text
+
+
+def skip(env, post_id, who="be", **extra):
+    return env["client"].post(f"/social/posts/{post_id}/decide", json={"action": "skip", **extra}, headers=env[who])
+
+
+def upload_status(env, upload_id):
+    with env["Session"]() as db:
+        return db.get(sm.SocialUpload, upload_id).status
+
+
+def test_skip_can_remove_the_upload_from_the_pool(env):
+    up = upload(env)
+    post = make_post(env, [up["id"]])
+    r = skip(env, post["id"], remove_uploads=True)
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == sm.SKIPPED and r.json()["uploads_removed"] == [up["id"]]
+    assert upload_status(env, up["id"]) == sm.REMOVED
+    assert any(k.endswith(".jpg") or "uploads" in k for k in env["storage"].deleted)
+
+
+def test_skip_without_the_tick_keeps_the_upload(env):
+    up = upload(env)
+    post = make_post(env, [up["id"]])
+    r = skip(env, post["id"])
+    assert "uploads_removed" not in r.json()
+    assert upload_status(env, up["id"]) == sm.RECEIVED
+
+
+def test_skip_keeps_an_upload_another_post_still_uses(env):
+    up = upload(env)
+    first = make_post(env, [up["id"]], when="2027-01-19T18:30")
+    make_post(env, [up["id"]], when="2027-01-20T18:30")
+    r = skip(env, first["id"], remove_uploads=True)
+    assert r.json()["uploads_removed"] == []
+    assert "Another post still uses it (Wed 20 Jan 6:30 pm)" in r.json()["uploads_kept"][0]["reason"]
+    assert upload_status(env, up["id"]) == sm.RECEIVED
+
+
+def test_skip_never_removes_another_centres_upload(env):
+    up = upload(env)  # Bentleigh East's photo, used in a Rouse Hill library post
+    post = make_post(env, [up["id"]], center="RH01", brand="Gem Kids Academy")
+    r = skip(env, post["id"], who="ho", remove_uploads=True)
+    assert r.json()["uploads_removed"] == [] and "another centre" in r.json()["uploads_kept"][0]["reason"]
+    assert upload_status(env, up["id"]) == sm.RECEIVED
