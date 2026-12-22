@@ -1,0 +1,24 @@
+name: Live website checks
+
+# Gem's rule for live checks (22 Dec 2026): run after a merge to main,
+# every 5 days, and on demand, not on every pull request.
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 20 */5 * *"
+  workflow_dispatch:
+
+jobs:
+  live-website:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install pytest requests fastapi==0.119.0 PyJWT==2.13.0 python-multipart==0.0.9 httpx==0.28.1 SQLAlchemy==2.0.44 boto3==1.45.5 tzdata
+      # Checks that the website still accepts the Achievement fields Gem AI writes.
+      - run: pytest tests/test_student_wins.py -v -k live
+        env:
+          RUN_LIVE_TESTS: "1"
