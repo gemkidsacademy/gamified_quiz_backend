@@ -42,7 +42,11 @@ Calls:
 
 The answer to saving or attaching includes `checks`. Fix every `block` check
 before you finish. A `child_names` check means the caption may name a child:
-rewrite it so no child is named.
+rewrite it so no child is named. A `repeat_upload` check is fine when you
+split one upload into different finished images (for example two posts from
+a 4-tile picture): each finished image must show a different part. Never
+attach the same finished image to two posts for the same Page; that is
+blocked once the first is published.
 
 ## Which Pages
 

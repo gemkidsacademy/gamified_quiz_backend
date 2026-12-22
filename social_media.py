@@ -54,6 +54,7 @@ week.
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
@@ -194,6 +195,10 @@ class SocialPost(SocialBase):
     asset_content_type = Column(String(100), nullable=True)
     asset_size_bytes = Column(Integer, nullable=True)
     asset_pending_key = Column(String(300), nullable=True)  # link handed out, not finished
+    # Fingerprint of the finished file: the same image never goes on the
+    # same Page and platform twice, but two different images cut from one
+    # upload may (Gem, 22 Dec 2026).
+    asset_sha256 = Column(String(64), nullable=True)
     # A spare post: drafted when uploads allow more than 3 posts a week. It
     # never publishes until a centre or head office moves it into a week.
     is_reserve = Column(Boolean, nullable=False, default=False)
@@ -606,6 +611,7 @@ LATER_POST_COLUMNS = {
     "asset_content_type": "VARCHAR(100)",
     "asset_size_bytes": "INTEGER",
     "asset_pending_key": "VARCHAR(300)",
+    "asset_sha256": "VARCHAR(64)",
     "meta_result": "TEXT",
     "publish_error": "TEXT",
     "published_at": "TIMESTAMP",
@@ -943,6 +949,17 @@ def record_media_use(db: Session, post: "SocialPost", platforms: Iterable[str], 
             )
 
 
+def fingerprint(storage: "Storage", key: str) -> Optional[str]:
+    """SHA-256 of a stored file, or None if it can't be read."""
+    try:
+        digest = hashlib.sha256()
+        for chunk in storage.read_chunks(key):
+            digest.update(chunk)
+        return digest.hexdigest()
+    except Exception:
+        return None
+
+
 def next_free_slot(db: Session, post: "SocialPost", now_utc: datetime, days: int = 14) -> str:
     """The next 6:30 pm (centre time) still ahead, on a day with no other
     post of the same brand at that centre. Returns 'YYYY-MM-DDTHH:MM'."""
@@ -1118,8 +1135,55 @@ def create_router(
                 raise HTTPException(status_code=422, detail=f"Upload {i} shows children without consent.")
         return ids
 
+    def published_twins(db, post: SocialPost) -> List[SocialMediaUse]:
+        """Register entries of other posts on this Page and platform that
+        carried the same finished image."""
+        if not post.asset_sha256:
+            return []
+        platforms = [x for x in post.platforms.split(",") if x]
+        return (
+            db.query(SocialMediaUse)
+            .join(SocialPost, SocialPost.id == SocialMediaUse.post_id)
+            .filter(
+                SocialPost.asset_sha256 == post.asset_sha256,
+                SocialMediaUse.center_code == post.center_code,
+                SocialMediaUse.brand == post.brand,
+                SocialMediaUse.platform.in_(platforms),
+                SocialMediaUse.post_id != post.id,
+            )
+            .all()
+        )
+
+    def upload_twins(db, post: SocialPost) -> List[SocialPost]:
+        """Other live posts on this Page and platform made from the same upload."""
+        mine = set(upload_ids_of(post))
+        platforms = {x for x in post.platforms.split(",") if x}
+        if not mine:
+            return []
+        others = db.query(SocialPost).filter(
+            SocialPost.center_code == post.center_code,
+            SocialPost.brand == post.brand,
+            SocialPost.id != post.id,
+            SocialPost.status != SKIPPED,
+        )
+        return [
+            o for o in others
+            if mine & set(upload_ids_of(o)) and platforms & {x for x in (o.platforms or "").split(",") if x}
+        ]
+
     def check_repeats(db, post: SocialPost) -> None:
-        """No file twice on the same Page (centre + brand) and platform."""
+        """The same finished image never twice on the same Page (centre +
+        brand) and platform. Different images cut from one upload are fine
+        once a person confirms (see checks_for)."""
+        twins = published_twins(db, post)
+        if twins:
+            raise HTTPException(
+                status_code=409,
+                detail=f"This image was already posted on {twins[0].platform} for this Page.",
+            )
+        if post.asset_sha256:
+            return
+        # No fingerprint (older posts): fall back to the upload itself.
         platforms = [x for x in post.platforms.split(",") if x]
         for upload_id in upload_ids_of(post):
             used = (
@@ -1170,6 +1234,17 @@ def create_router(
             if names_cache is not None:
                 names_cache[post.center_code] = names
         problems = caption_checks(post.caption, post.brand, links_used(db, post), names)
+        twins = upload_twins(db, post) if post.asset_sha256 else []
+        if twins:
+            when = ", ".join(sorted(o.scheduled_local.replace("T", " ") for o in twins))
+            problems.append({
+                "rule": "repeat_upload",
+                "level": CONFIRM,
+                "message": (
+                    f"Made from the same upload as another post on this Page ({when}). "
+                    "Confirm the finished images show different parts."
+                ),
+            })
         if not post.asset_key:
             problems.append({
                 "rule": "finished_asset",
@@ -1625,6 +1700,7 @@ def create_router(
     def save_asset(db, post, key, size, content_type, storage):
         old = post.asset_key
         post.asset_key = key
+        post.asset_sha256 = fingerprint(storage, key)
         post.asset_pending_key = None
         post.asset_size_bytes = size
         if content_type in PHOTO_TYPES or content_type in VIDEO_TYPES:

@@ -943,3 +943,56 @@ def test_approval_in_time_keeps_its_slot(env):
     post = make_post(env, [upload(env)["id"]], when="2027-01-21T18:30")
     r = approve(env, post["id"])
     assert r.json()["scheduled_local"] == "2027-01-21T18:30" and "rescheduled_from" not in r.json()
+
+
+def attach_bytes(env, post_id, data):
+    c = env["client"]
+    r = c.post(f"/social/posts/{post_id}/asset/start", json={"content_type": "image/jpeg"}, headers=env["ho"])
+    key = r.json()["key"]
+    env["storage"].files[key] = len(data)
+    env["storage"].contents[key] = data
+    r = c.post(f"/social/posts/{post_id}/asset/finish", json={"key": key, "content_type": "image/jpeg"}, headers=env["ho"])
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_two_images_cut_from_one_upload_need_a_tick_not_a_block(env):
+    c = env["client"]
+    up = upload(env)
+    first = make_post(env, [up["id"]], when="2027-01-19T18:30", asset=False)
+    second = make_post(env, [up["id"]], when="2027-01-20T18:30", asset=False)
+    attach_bytes(env, first["id"], b"top half")
+    attach_bytes(env, second["id"], b"bottom half")
+    # Both show the tick-box while drafts.
+    posts = {p["id"]: p for p in c.get("/social/posts?center_code=BE01", headers=env["ho"]).json()["posts"]}
+    assert "repeat_upload" in [x["rule"] for x in posts[second["id"]]["checks"]]
+    assert approve(env, first["id"], confirmed=True).status_code == 200
+    # The first goes out; the second can still be approved once confirmed.
+    run(env, FakeGraph(), datetime(2027, 1, 19, 8, 0))
+    r = approve(env, second["id"])
+    assert r.status_code == 422 and "different parts" in r.text
+    assert approve(env, second["id"], confirmed=True).status_code == 200
+
+
+def test_same_finished_image_is_still_blocked(env):
+    up1, up2 = upload(env), upload(env)
+    first = make_post(env, [up1["id"]], when="2027-01-19T18:30", asset=False)
+    second = make_post(env, [up2["id"]], when="2027-01-20T18:30", asset=False)
+    attach_bytes(env, first["id"], b"same picture")
+    attach_bytes(env, second["id"], b"same picture")
+    approve(env, first["id"])
+    run(env, FakeGraph(), datetime(2027, 1, 19, 8, 0))
+    r = approve(env, second["id"], confirmed=True)
+    assert r.status_code == 409 and "already posted" in r.json()["detail"]
+
+
+def test_fingerprint_unit():
+    s = FakeStorage()
+    s.contents["k"] = b"abc"
+    assert sm.fingerprint(s, "k") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    class Broken(FakeStorage):
+        def read_chunks(self, key):
+            raise OSError("gone")
+
+    assert sm.fingerprint(Broken(), "k") is None
