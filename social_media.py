@@ -108,6 +108,7 @@ MAX_CAPTION_LENGTH = 2200  # Instagram's caption limit
 LINK_TTL_SECONDS = 15 * 60
 RETENTION_DAYS = 90  # Gem (21 Dec 2026): anything older is out of context, used or not
 UNUSED_RETENTION_DAYS = RETENTION_DAYS
+PICK_DAY_MARGIN_DAYS = 7  # a picked day must be this long before the 90-day clean-up
 
 UPLOAD_DEADLINE_WEEKDAY = 5  # Saturday (Monday = 0)
 UPLOAD_DEADLINE_TIME = time(20, 0)
@@ -1667,6 +1668,16 @@ def create_router(
                 set_time(db, post, data.get("scheduled_local") or "")
                 if post.scheduled_utc <= now():
                     raise HTTPException(status_code=422, detail="Pick a day and time that's still ahead.")
+                # The 90-day rule clears a post and its image 90 days after it
+                # was drafted, so it must go out a week before that.
+                latest = post.created_at + timedelta(days=RETENTION_DAYS - PICK_DAY_MARGIN_DAYS)
+                if post.scheduled_utc > latest:
+                    last_local = latest.replace(tzinfo=timezone.utc).astimezone(zone(post.time_zone))
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Pick a day up to {last_local.strftime('%a %d %b %Y').replace(' 0', ' ')}. "
+                        "Posts are cleared 90 days after they're drafted.",
+                    )
             if "reserve" in data:
                 post.is_reserve = truthy(data.get("reserve"))
             post.updated_at = now()

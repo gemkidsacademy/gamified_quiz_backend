@@ -1018,3 +1018,12 @@ def test_cannot_pick_a_time_already_past(env):
     post = make_post(env, [upload(env)["id"]])
     r = env["client"].post(f"/social/posts/{post['id']}/plan", json={"scheduled_local": "2027-01-10T18:30"}, headers=env["be"])
     assert r.status_code == 422 and "still ahead" in r.json()["detail"]
+
+
+def test_picked_day_must_come_before_the_90_day_clean_up(env):
+    post = make_post(env, [upload(env)["id"]])  # drafted Mon 11 Jan 2027
+    c = env["client"]
+    r = c.post(f"/social/posts/{post['id']}/plan", json={"scheduled_local": "2027-04-20T18:30"}, headers=env["be"])
+    assert r.status_code == 422 and "Pick a day up to Sun 4 Apr 2027" in r.json()["detail"]
+    r = c.post(f"/social/posts/{post['id']}/plan", json={"scheduled_local": "2027-04-04T09:00"}, headers=env["be"])
+    assert r.status_code == 200, r.text
