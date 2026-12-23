@@ -7,9 +7,11 @@ datetime.now() return the *server's* time, so any rule that depends on
 "today" or "now" at a centre must use these helpers with that centre's
 timezone instead.
 """
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from sqlalchemy import DateTime, cast, func
 
 DEFAULT_TIMEZONE = "Australia/Sydney"
 
@@ -33,6 +35,34 @@ def local_now(tz_name: Optional[str]) -> datetime:
 def local_today(tz_name: Optional[str]) -> date:
     """Today's date in tz_name."""
     return local_now(tz_name).date()
+
+
+def to_local(moment: datetime, tz_name: Optional[str]) -> datetime:
+    """A stored timestamp as an aware datetime in tz_name. Timestamps without
+    a timezone are UTC, because that is how the server writes them."""
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(resolve_timezone(tz_name))
+
+
+def local_date(moment: datetime, tz_name: Optional[str]) -> date:
+    """The calendar date in tz_name of a stored timestamp. Use this instead
+    of moment.date(), which gives the UTC date."""
+    return to_local(moment, tz_name).date()
+
+
+def sql_local_date(column, tz_name: Optional[str]):
+    """SQL version of local_date, for queries. Use this instead of
+    func.date(column), which gives the UTC date.
+
+    The cast makes PostgreSQL read a column without a timezone as UTC (the
+    database's own timezone) and leaves a timestamptz column unchanged."""
+    return func.date(
+        func.timezone(
+            resolve_timezone(tz_name).key,
+            cast(column, DateTime(timezone=True)),
+        )
+    )
 
 
 def interview_has_started(

@@ -17,3 +17,28 @@ jobs:
       # Only what the tested modules need, not the whole of requirements.txt.
       - run: pip install pytest requests fastapi==0.119.0 PyJWT==2.13.0 python-multipart==0.0.9 httpx==0.28.1 SQLAlchemy==2.0.44 boto3==1.45.5 tzdata
       - run: pytest tests -v
+
+  # The same app the server runs, against a real PostgreSQL database.
+  centre-dates:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      # Same system packages as the Dockerfile.
+      - run: sudo apt-get update && sudo apt-get install -y libpango-1.0-0 libpangoft2-1.0-0 libcairo2 libgdk-pixbuf-2.0-0 shared-mime-info
+      - run: pip install -r requirements.txt pytest
+      - run: pytest tests/test_center_dates_api.py -v
+        env:
+          TEST_DATABASE_URL: postgresql://postgres@localhost:5432/postgres
