@@ -5,7 +5,6 @@ from apscheduler.triggers.cron import CronTrigger
 from passlib.context import CryptContext     
 import uvicorn       
 import os
-from twilio.rest import Client
 import time
 from datetime import datetime, timedelta, time as datetime_time
 from zoneinfo import ZoneInfo
@@ -381,14 +380,6 @@ print(
 )
 print("=============================================\n")
 
-#-------------------------------- for Twilio
-                          
-account_sid = os.getenv("TWILIO_ACCOUNT_SID")
-auth_token = os.getenv("TWILIO_AUTH_TOKEN")
-twilio_number = os.getenv("TWILIO_PHONE_NUMBER")
-
-
-client_twilio = Client(account_sid, auth_token)
 # Temporary in-memory OTP storage
 otp_store = {}
 user_vectorstores_initialized = {} 
@@ -2674,9 +2665,9 @@ class GuestOTPRequest(BaseModel):
 
     full_name: str
 
-    contact_method: str      # "email" or "whatsapp"
+    contact_method: str      # always "email"
 
-    contact: str             # email address or phone number
+    contact: str             # email address
 
     category: str
 
@@ -10155,14 +10146,6 @@ def extract_docx_text(file_bytes):
 
 from zoneinfo import ZoneInfo
 from zoneinfo import ZoneInfo
-def send_otp_sms(phone_number: str, otp: int):
-    message = client_twilio.messages.create(
-        body=f"Your OTP code is {otp}",
-        from_=twilio_number,
-        to=phone_number
-    )
-    print(f"Sent OTP, SID: {message.sid}")
-
 def sync_oc_homework_profile_report_record(
     db,
     student,
@@ -21081,103 +21064,6 @@ def get_gamified_categories(
             row.category
             for row in categories
         ]
-    }
-
-@app.post("/guest/send-whatsapp-otp")
-def guest_send_whatsapp_otp(
-    request: GuestOTPRequest,
-    db: Session = Depends(get_db)
-):
-
-    contact = request.contact.strip()
-
-    print(f"[DEBUG] Guest WhatsApp OTP request: {contact}")
-
-    # ------------------------------------
-    # Validate Request
-    # ------------------------------------
-
-    if not contact:
-        raise HTTPException(
-            status_code=400,
-            detail="WhatsApp number is required"
-        )
-
-    if not request.full_name.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Full name is required"
-        )
-
-    if not request.category.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Category is required"
-        )
-
-    if not request.class_year.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Class year is required"
-        )
-
-    # ------------------------------------
-    # Generate OTP
-    # ------------------------------------
-
-    otp = generate_otp()
-
-    print("[DEBUG] Generated guest OTP")
-
-    # ------------------------------------
-    # Store OTP
-    # ------------------------------------
-
-    otp_store[contact] = {
-
-        "otp": otp,
-
-        "expiry": time.time() + 300,
-
-        "contact_method": "whatsapp",
-
-        "contact": contact,
-
-        "full_name": request.full_name,
-
-        "category": request.category,
-
-        "class_year": request.class_year,
-
-    }
-
-    print(f"[DEBUG] Stored OTP for {contact}")
-
-    # ------------------------------------
-    # Send WhatsApp OTP
-    # ------------------------------------
-
-    try:
-
-        print(f"[DEBUG] Sending WhatsApp OTP to {contact}")
-
-        send_whatsapp_otp(contact, otp)
-
-        print(f"[INFO] WhatsApp OTP sent successfully to {contact}")
-
-    except Exception as e:
-
-        print(f"[ERROR] Failed sending WhatsApp OTP: {e}")
-
-        raise HTTPException(
-            status_code=500,
-            detail=f"Error sending WhatsApp OTP: {e}"
-        )
-
-    return {
-
-        "message": "OTP sent successfully"
-
     }
 
 @app.get("/guest/login-options")
@@ -133538,10 +133424,13 @@ def guest_send_otp(
     db: Session = Depends(get_db)
 ):
 
-    contact = request.contact.strip()
+    if request.contact_method != "email":
+        raise HTTPException(
+            status_code=400,
+            detail="Please use an email address to sign up"
+        )
 
-    if request.contact_method == "email":
-        contact = contact.lower()
+    contact = request.contact.strip().lower()
 
     print(f"[DEBUG] Guest OTP request: {contact}")
 
@@ -133604,18 +133493,12 @@ def guest_send_otp(
 
     try:
 
-        if request.contact_method == "email":
-
-            send_otp_email(contact, otp)
-
-        else:
-
-            send_otp_sms(contact, otp)
+        send_otp_email(contact, otp)
 
     except Exception as e:
 
             print("\n==========================")
-            print("TWILIO ERROR")
+            print("GUEST OTP EMAIL ERROR")
             print("==========================")
             print(f"Contact : {contact}")
             print(f"Method  : {request.contact_method}")
