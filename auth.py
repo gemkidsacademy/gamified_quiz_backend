@@ -55,7 +55,6 @@ PUBLIC_PATHS = {
     # Guest sign-up on the Gem AI portal
     "/guest/login-options",
     "/guest/send-otp",
-    "/guest/send-whatsapp-otp",
     "/guest/verify-otp",
 }
 
