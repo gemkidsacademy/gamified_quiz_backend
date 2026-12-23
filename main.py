@@ -19,6 +19,7 @@ from academy_time import (
     sql_local_date,
     to_local,
 )
+import exam_explanations
 import naplan_marking
 from writing_marking import (
     JSON_FORMAT as WRITING_JSON_FORMAT,
@@ -5421,26 +5422,28 @@ class StudentHomeworkResponseOCMathematicalReasoning(Base):
     
     homework_exam = relationship("HomeworkExamOCMathematicalReasoning")
 
-class ExplainReadingRequest(BaseModel):
-    question_text: str
-    options: Optional[Dict[str, str]] = {}
-    correct_answer: Any
+class ExplainExamQuestionRequest(BaseModel):
+    student_id: Optional[str] = None
+    program: Optional[str] = None      # selective, oc or naplan
+    subject: Optional[str] = None
+    # The question as the review page has it, whatever its type.
+    question: Dict[str, Any]
     passage: Optional[Any] = None
-class ExplainNaplanReadingRequest(BaseModel):
-    question_text: str
-    
-    options: Optional[Dict[str, str]] = Field(default_factory=dict)
 
-    # supports: "B", ["B"], {"0": "B"}
-    correct_answer: Union[str, List[str], Dict[str, str]]
 
-    # flexible but still structured
-    passage: Optional[Dict[str, Any]] = None 
+# What exam pages opened before the endpoint above send.
+class ExplainReadingRequest(BaseModel):
+    question_text: Optional[str] = None
+    options: Optional[Any] = None
+    correct_answer: Optional[Any] = None
+    passage: Optional[Any] = None
+
+
 class ExplainQuestionRequest(BaseModel):
-    question: list
-    options: dict
-    correct_answer: str
- 
+    question: Optional[list] = None
+    options: Optional[Any] = None
+    correct_answer: Optional[Any] = None
+
 #for naplan reading
 class StudentExamResultsReading(Base):
     __tablename__ = "student_exam_results_reading"
@@ -47378,375 +47381,65 @@ def get_questions(
 
     return result
  
+@app.post("/api/ai/explain-question")
+def explain_exam_question(
+    req: ExplainExamQuestionRequest,
+    db: Session = Depends(get_db)
+):
+    student = None
+    if req.student_id:
+        student = (
+            db.query(Student)
+            .filter(
+                func.lower(Student.student_id)
+                == func.lower(req.student_id.strip())
+            )
+            .first()
+        )
+    year = re.search(r"\d+", str(student.student_year or "")) if student else None
+    year = f"Year {year.group()}" if year else None
+    # Don't hold a database connection while the AI writes.
+    db.close()
+
+    try:
+        return {"explanation": exam_explanations.explain(client, req.dict(), year)}
+    except Exception as e:
+        print("❌ AI explanation error:", repr(e))
+        raise HTTPException(
+            status_code=502,
+            detail="The explanation could not be written. Please try again."
+        )
+
+
+def explain_for_older_page(request: dict):
+    try:
+        return {"explanation": exam_explanations.explain(client, request)}
+    except Exception as e:
+        print("❌ AI explanation error:", repr(e))
+        return {"explanation": "Failed to generate explanation."}
+
+
 @app.post("/api/ai/explain-question-selective-reading")
-def explain_question_reading(req: ExplainReadingRequest):
-
-    print("\n================ AI SELECTIVE READING EXPLANATION =================")
-
-    try:
-        print("📥 Question text:", req.question_text)
-        print("📥 Options:", req.options)
-        print("📥 Correct answer:", req.correct_answer)
-        print("📥 Passage:", req.passage)
-
-        # -------------------------------
-        # Extract question text
-        # -------------------------------
-        question_text = req.question_text or ""
-
-        # -------------------------------
-        # Extract passage text
-        # -------------------------------
-        passage_text = ""
-
-        if req.passage and isinstance(req.passage, dict):
-
-            if req.passage.get("title"):
-                passage_text += f"{req.passage['title']}\n"
-
-            if req.passage.get("content"):
-                passage_text += req.passage["content"] + "\n"
-
-            if req.passage.get("paragraphs"):
-                for _, p in req.passage["paragraphs"].items():
-                    passage_text += p + " "
-
-            if req.passage.get("extracts"):
-                for _, ex in req.passage["extracts"].items():
-                    passage_text += ex + " "
-
-        # -------------------------------
-        # Format options
-        # -------------------------------
-        options_text = "\n".join(
-            [f"{k}: {v}" for k, v in (req.options or {}).items()]
-        )
-
-        # -------------------------------
-        # Prompt
-        # -------------------------------
-        prompt = f"""
-You are an expert tutor for Selective School reading comprehension exams.
-
-Your goal is to help the student understand how to find the correct answer using the passage.
-
-Passage:
-{passage_text}
-
-Question:
-{question_text}
-
-Options:
-{options_text}
-
-Correct Answer: {req.correct_answer}
-
-Instructions:
-1. Identify what the question is testing (main idea, inference, tone, detail, etc.).
-2. Point to the relevant part of the passage.
-3. Explain step-by-step how that part leads to the correct answer.
-4. Briefly explain why the other options are incorrect.
-5. Use simple, student-friendly language.
-6. Keep explanation concise (100–130 words).
-7. Use **bold headings**.
-
-Structure:
-
-**What this question is testing**
-...
-
-**Where to look in the passage**
-...
-
-**Why the correct answer is right**
-...
-
-**Why the other options are incorrect**
-...
-"""
-
-        # -------------------------------
-        # OpenAI call
-        # -------------------------------
-        response = client.chat.completions.create(
-            model="gpt-4.1-mini",
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.2
-        )
-
-        explanation = response.choices[0].message.content
-
-        return {
-            "explanation": explanation
-        }
-
-    except Exception as e:
-        print("❌ ERROR:", str(e))
-
-        return {
-            "explanation": "Failed to generate explanation.",
-            "error": str(e)
-        }
 @app.post("/api/ai/explain-question-naplan-reading")
-def explain_question_reading(req: ExplainNaplanReadingRequest):
+def explain_question_reading(req: ExplainReadingRequest):
+    return explain_for_older_page({
+        "subject": "Reading",
+        "question": req.dict(),
+        "passage": req.passage
+    })
 
-    print("\n================ AI SELECTIVE READING EXPLANATION =================")
 
-    try:
-        print("📥 Question text:", req.question_text)
-        print("📥 Options:", req.options)
-        print("📥 Correct answer:", req.correct_answer)
-        print("📥 Passage:", req.passage)
-
-        # -------------------------------
-        # Normalize correct answer
-        # -------------------------------
-        def normalize_correct_answer_safe_naplan_reading(correct_answer):
-            if correct_answer is None:
-                return []
-
-            if isinstance(correct_answer, list):
-                return correct_answer
-
-            if isinstance(correct_answer, dict):
-                return list(correct_answer.values())
-
-            if isinstance(correct_answer, str):
-                try:
-                    parsed = json.loads(correct_answer.replace("'", '"'))
-                    if isinstance(parsed, list):
-                        return parsed
-                    return [str(parsed)]
-                except:
-                    return [correct_answer]
-
-            return [str(correct_answer)]
-
-        correct_keys = normalize_correct_answer_safe_naplan_reading(req.correct_answer)
-
-        # Map to labels (A → actual text)
-        option_map = req.options or {}
-
-        correct_labels = [
-            f"{k}: {option_map.get(k, k)}"
-            for k in correct_keys
-        ]
-
-        correct_answer_text = ", ".join(correct_labels) if correct_labels else "—"
-
-        # -------------------------------
-        # Extract question text
-        # -------------------------------
-        question_text = req.question_text or ""
-
-        # -------------------------------
-        # Extract passage text (FIXED)
-        # -------------------------------
-        passage_text = ""
-
-        if req.passage and isinstance(req.passage, dict):
-
-            # Case: extracts is a LIST (your current case)
-            extracts = req.passage.get("extracts")
-
-            if isinstance(extracts, list):
-                for ex in extracts:
-                    title = ex.get("title", "")
-                    content = ex.get("content", "")
-
-                    if title:
-                        passage_text += f"{title}\n"
-
-                    if content:
-                        passage_text += content + "\n"
-
-            # Case: extracts as dict (fallback safety)
-            elif isinstance(extracts, dict):
-                for _, ex in extracts.items():
-                    passage_text += str(ex) + "\n"
-
-        # -------------------------------
-        # Format options
-        # -------------------------------
-        options_text = "\n".join(
-            [f"{k}: {v}" for k, v in option_map.items()]
-        )
-
-        # -------------------------------
-        # Prompt
-        # -------------------------------
-        prompt = f"""
-You are an expert tutor for Selective School reading comprehension exams.
-
-Your goal is to help the student understand how to find the correct answer using the passage.
-
-Passage:
-{passage_text}
-
-Question:
-{question_text}
-
-Options:
-{options_text}
-
-Correct Answer: {correct_answer_text}
-
-Instructions:
-1. Identify what the question is testing (main idea, inference, tone, detail, etc.).
-2. Point to the relevant part of the passage.
-3. Explain step-by-step how that part leads to the correct answer.
-4. Briefly explain why the other options are incorrect.
-5. Use simple, student-friendly language.
-6. Keep explanation concise (100–130 words).
-7. Use **bold headings**.
-
-Structure:
-
-**What this question is testing**
-...
-
-**Where to look in the passage**
-...
-
-**Why the correct answer is right**
-...
-
-**Why the other options are incorrect**
-...
-"""
-
-        # -------------------------------
-        # OpenAI call
-        # -------------------------------
-        response = client.chat.completions.create(
-            model="gpt-4.1-mini",
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.2
-        )
-
-        explanation = response.choices[0].message.content
-
-        return {
-            "explanation": explanation
-        }
-
-    except Exception as e:
-        print("❌ ERROR:", str(e))
-
-        return {
-            "explanation": "Failed to generate explanation.",
-            "error": str(e)
-        }     
 @app.post("/api/ai/explain-question-TS")
 def explain_question_ts(req: ExplainQuestionRequest):
-
-    print("\n================ AI EXPLANATION REQUEST ================")
-
-    try:
-        # -------------------------------
-        # Log incoming payload
-        # -------------------------------
-        print("📥 Raw request object:", req)
-        print("📥 Question blocks:", req.question)
-        print("📥 Options:", req.options)
-        print("📥 Correct answer:", req.correct_answer)
-
-        # -------------------------------
-        # Extract question text
-        # -------------------------------
-        question_text = " ".join(
-            block.get("content", "")
-            for block in req.question
-            if block.get("type") == "text"
-        )
-
-        print("🧠 Extracted question_text:", question_text)
-
-        # -------------------------------
-        # Format options
-        # -------------------------------
-        options_text = "\n".join(
-            [f"{k}: {v}" for k, v in req.options.items()]
-        )
-
-        print("🧠 Formatted options_text:")
-        print(options_text)
-
-        # -------------------------------
-        # Build prompt
-        # -------------------------------
-        prompt = f"""
-You are an expert tutor for NSW Selective Thinking Skills exams.
-
-Your job is to explain the reasoning clearly so that a student understands
-how to solve the problem, not just which answer is correct.
-
-Question:
-{question_text}
-
-Options:
-{options_text}
-
-Correct Answer: {req.correct_answer}
-
-Instructions:
-1. First identify the key pattern, rule, or reasoning used in the question.
-2. Explain step-by-step how the pattern or logic leads to the correct answer.
-3. Then briefly explain why each of the other options is incorrect.
-4. Focus on explaining the reasoning pattern that students should notice.
-5. Use simple and clear language suitable for students preparing for the Selective test.
-6. Format section headings using **bold text**.
-7. Keep the explanation concise (about 100–130 words).
-Structure the explanation like this:
-
-**Reasoning / Pattern**
-Explain the rule or logic used.
-
-**Why the correct answer works**
-Explain how option {req.correct_answer} follows the rule.
-
-**Why the other options are incorrect**
-Briefly explain why each remaining option does not fit the pattern.
-"""
-
-        print("📤 Prompt sent to AI:")
-        print(prompt)
-
-        # -------------------------------
-        # Call OpenAI
-        # -------------------------------
-        print("🚀 Calling OpenAI model...")
-
-        response = client.chat.completions.create(
-            model="gpt-4.1-mini",
-            messages=[
-                {"role": "user", "content": prompt}
-            ],
-            temperature=0.2
-        )
-
-        print("✅ OpenAI response received")
-
-        explanation = response.choices[0].message.content
-
-        print("🧾 AI Explanation:")
-        print(explanation)
-
-        print("========================================================\n")
-
-        return {
-            "explanation": explanation
+    return explain_for_older_page({
+        "question": {
+            "question_blocks": req.question,
+            "options": req.options,
+            "correct_answer": req.correct_answer
         }
+    })
 
-    except Exception as e:
-        print("❌ AI explanation error:", str(e))
 
-        return {
-            "explanation": "Failed to generate explanation.",
-            "error": str(e)
-        }
-      
- 
 @app.get("/naplan/numeracy/class-years")
 def get_naplan_numeracy_class_years(db: Session = Depends(get_db)):
     years = (
@@ -55196,18 +54889,6 @@ def get_homework_review_mathematical_reasoning(
 
     homework_attempt_id = attempt.id
     print(f"✅ Using homework_attempt_id: {homework_attempt_id}")
-
-    # ==================================================
-    # 2️⃣ Validate ownership
-    # ==================================================
-    if attempt.student_id != internal_student_id:
-        print("❌ Ownership mismatch")
-        raise HTTPException(
-            status_code=404,
-            detail="Homework attempt not found for this student"
-        )
-
-    print("✅ Homework attempt verified")
 
     # ==================================================
     # 3️⃣ Fetch responses
@@ -75015,6 +74696,29 @@ def get_reading_report(
         "exam_id": session.exam_id,
         "answer_count": answer_count
     }
+@app.get("/api/student/homework-report-by-session")
+def get_homework_reading_report_by_session(
+    session_id: int = Query(..., description="Homework reading session ID"),
+    db: Session = Depends(get_db)
+):
+    session = (
+        db.query(StudentHomeworkReading)
+        .filter(StudentHomeworkReading.id == session_id)
+        .first()
+    )
+
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    if not session.finished:
+        raise HTTPException(status_code=400, detail="Homework not finished yet")
+
+    if not session.report_json:
+        raise HTTPException(status_code=404, detail="Report not available")
+
+    return session.report_json
+
+
 @app.get("/api/student/homework-report/reading")
 def get_homework_report_by_exam_id(
     student_id: str = Query(...),
@@ -79566,7 +79270,7 @@ def get_homework_mathematical_reasoning_report(
     not_attempted = total_questions - attempted
 
     accuracy_percent = round((correct /total_questions ) * 100, 2) if attempted else 0
-    score_percent = round((correct / attempted) * 100, 2) if total_questions else 0
+    score_percent = round((correct / attempted) * 100, 2) if attempted else 0
 
     overall = {
         "total_questions": total_questions,
@@ -116938,6 +116642,7 @@ def finish_naplan_numeracy_homework_exam(
 @app.get("/api/student/exam-review/naplan-reading")
 def get_naplan_reading_review(
     student_id: str,
+    exam_id: Optional[int] = None,
     db: Session = Depends(get_db)
 ):
     print("\n================ NAPLAN READING REVIEW =================")
@@ -116960,12 +116665,19 @@ def get_naplan_reading_review(
     # --------------------------------------------------
     # 2. Get latest completed attempt
     # --------------------------------------------------
-    attempt = (
+    query = (
         db.query(StudentExamNaplanReading)
         .filter(
             StudentExamNaplanReading.student_id == student.id,
             StudentExamNaplanReading.completed_at.isnot(None)
         )
+    )
+
+    if exam_id is not None:
+        query = query.filter(StudentExamNaplanReading.exam_id == exam_id)
+
+    attempt = (
+        query
         .order_by(
             StudentExamNaplanReading.completed_at.desc()
         )
