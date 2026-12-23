@@ -19,6 +19,7 @@ from academy_time import (
     sql_local_date,
     to_local,
 )
+import naplan_marking
 from writing_marking import (
     JSON_FORMAT as WRITING_JSON_FORMAT,
     MarkingError,
@@ -50711,7 +50712,7 @@ def build_question_blocks(q, db):
                     }
                     for i, img in enumerate(option_images)
                 ],
-                "maxSelections": len(q.correct_answer or [])
+                "maxSelections": naplan_marking.count_correct_choices(q.correct_answer)
             })
 
         return blocks
@@ -91509,8 +91510,10 @@ def start_naplan_language_conventions_exam(
             "is_resumed":
                 True,
 
-            "questions":
+            "questions": naplan_marking.add_select_counts(
                 normalized_questions,
+                exam.questions
+            ),
 
             "remaining_time":
                 remaining
@@ -91649,8 +91652,10 @@ def start_naplan_language_conventions_exam(
         "is_resumed":
             False,
 
-        "questions":
+        "questions": naplan_marking.add_select_counts(
             normalized_questions,
+            exam.questions
+        ),
 
         "remaining_time":
             (
@@ -91995,7 +92000,10 @@ def start_naplan_language_conventions_homework(
 
             "questions":
                 jsonable_encoder(
-                    normalized_questions
+                    naplan_marking.add_select_counts(
+                        normalized_questions,
+                        exam.questions
+                    )
                 ),
 
             "remaining_time":
@@ -92171,7 +92179,10 @@ def start_naplan_language_conventions_homework(
 
         "questions":
             jsonable_encoder(
-                normalized_questions
+                naplan_marking.add_select_counts(
+                    normalized_questions,
+                    exam.questions
+                )
             ),
 
         "remaining_time":
@@ -109951,8 +109962,10 @@ def start_naplan_reading_exam(
             "answers":
                 answers,
 
-            "questions":
+            "questions": naplan_marking.add_select_counts(
                 normalized_questions,
+                exam.questions
+            ),
 
             "remaining_time":
                 remaining
@@ -110102,8 +110115,10 @@ def start_naplan_reading_exam(
         "answers":
             {},
 
-        "questions":
+        "questions": naplan_marking.add_select_counts(
             normalized_questions,
+            exam.questions
+        ),
 
         "remaining_time":
             (
@@ -110541,8 +110556,10 @@ def start_naplan_reading_homework_exam(
             "answers":
                 answers,
 
-            "questions":
+            "questions": naplan_marking.add_select_counts(
                 normalized_questions,
+                exam.questions
+            ),
 
             "remaining_time":
                 remaining
@@ -110699,8 +110716,10 @@ def start_naplan_reading_homework_exam(
         "answers":
             {},
 
-        "questions":
+        "questions": naplan_marking.add_select_counts(
             normalized_questions,
+            exam.questions
+        ),
 
         "remaining_time":
             (
@@ -111167,7 +111186,10 @@ def start_naplan_numeracy_homework_exam(
 
             "questions":
                 jsonable_encoder(
-                    normalized_questions
+                    naplan_marking.add_select_counts(
+                        normalized_questions,
+                        exam.questions
+                    )
                 ),
 
             "remaining_time":
@@ -111274,7 +111296,10 @@ def start_naplan_numeracy_homework_exam(
 
         "questions":
             jsonable_encoder(
-                normalized_questions
+                naplan_marking.add_select_counts(
+                    normalized_questions,
+                    exam.questions
+                )
             ),
 
         "remaining_time":
@@ -111634,7 +111659,10 @@ def start_naplan_numeracy_exam(
 
             "questions":
                 jsonable_encoder(
-                    normalized_questions
+                    naplan_marking.add_select_counts(
+                        normalized_questions,
+                        exam.questions
+                    )
                 ),
 
             "remaining_time":
@@ -111739,7 +111767,10 @@ def start_naplan_numeracy_exam(
 
         "questions":
             jsonable_encoder(
-                normalized_questions
+                naplan_marking.add_select_counts(
+                    normalized_questions,
+                    exam.questions
+                )
             ),
 
         "remaining_time":
@@ -115095,38 +115126,6 @@ def student_year_to_int_2(raw_value):
     return year
 
 
-def normalize_naplan_evaluation_answer_value(answer):
-    """
-    Normalize answers for NAPLAN evaluation.
-
-    Keeps MCQ answers as letters (A/B/C/etc)
-    Normalizes text answers for comparison
-    Supports drag-drop and multi-select
-    """
-
-    if answer is None:
-        return None
-
-    # drag-drop answers like {"value": "..."}
-    if isinstance(answer, dict):
-        return str(answer.get("value", "")).strip().lower()
-
-    # multi-select answers
-    if isinstance(answer, list):
-        return sorted([str(a).strip().upper() for a in answer])
-
-    # string answers
-    if isinstance(answer, str):
-        val = answer.strip()
-
-        # keep MCQ letters uppercase
-        if len(val) == 1 and val.upper() in ["A","B","C","D","E","F","G"]:
-            return val.upper()
-
-        return val.lower()
-
-    return answer
-
 def copy_to_admin_snapshot_naplan_language_conventions(db, attempt_id, student_year):
     print("📸 Creating ADMIN SNAPSHOT for attempt:", attempt_id)
 
@@ -115333,175 +115332,11 @@ def finish_naplan_language_conventions_homework_exam(
     for q in questions:
 
         q_id = str(q.get("id"))
-        question_type = q.get("question_type")
-
-        correct_answer = q.get(
-            "correct_answer"
-        )
-
-        options = q.get("options")
-
-        if (
-            isinstance(
-                correct_answer,
-                str
-            )
-            and options
-            and correct_answer in options
-        ):
-            correct_answer = options[
-                correct_answer
-            ]
-
         topic = q.get("topic")
 
-        student_answer = answers.get(q_id)
-
-        if question_type == 8:
-
-            student_pairs = extract_student_matching_pairs(
-                student_answer
-            )
-
-            is_correct = matching_answers_equal(
-                student_pairs,
-                correct_answer
-            )
-
-            selected_option = json.dumps(student_pairs)
-
-            normalized_correct = correct_answer
-
-        elif question_type == 9:
-
-            selected_option = json.dumps(student_answer)
-
-            normalized_correct = correct_answer
-
-            is_correct = (
-                isinstance(student_answer, list)
-                and isinstance(correct_answer, list)
-                and student_answer == correct_answer
-            )
-
-        elif question_type == 10:
-
-            selected_option = str(student_answer)
-
-            normalized_correct = correct_answer
-
-            is_correct = (
-                str(student_answer).strip()
-                ==
-                str(correct_answer).strip()
-            )
-
-        else:
-
-            normalized_correct = correct_answer
-
-            if student_answer in (
-                None,
-                "",
-                [],
-                {}
-            ):
-                selected_option = None
-                is_correct = False
-
-            else:
-
-                selected_option = (
-                    json.dumps(student_answer)
-                    if isinstance(student_answer, list)
-                    else str(student_answer)
-                )
-
-                if (
-                    isinstance(normalized_correct, str)
-                    and "value" in normalized_correct
-                ):
-                    try:
-                        normalized_correct = (
-                            json.loads(
-                                normalized_correct.replace("'", '"')
-                            )["value"]
-                        )
-                    except:
-                        pass
-
-                if (
-                    isinstance(normalized_correct, dict)
-                    and "value" in normalized_correct
-                ):
-                    normalized_correct = normalized_correct["value"]
-
-                normalized_student = (
-                    normalize_naplan_evaluation_answer_value(
-                        student_answer
-                    )
-                )
-
-                normalized_correct = (
-                    normalize_naplan_evaluation_answer_value(
-                        normalized_correct
-                    )
-                )
-
-                if isinstance(normalized_correct, str):
-
-                    try:
-
-                        parsed = json.loads(
-                            normalized_correct.replace("'", '"')
-                        )
-
-                        if isinstance(parsed, list):
-                            normalized_correct = parsed
-
-                    except:
-
-                        if (
-                            normalized_correct.isalpha()
-                            and normalized_correct.isupper()
-                        ):
-                            normalized_correct = list(
-                                normalized_correct
-                            )
-
-                if isinstance(normalized_correct, list):
-                    normalized_correct = [
-                        str(x).upper()
-                        for x in normalized_correct
-                    ]
-
-                if isinstance(normalized_student, list):
-                    normalized_student = [
-                        str(x).upper()
-                        for x in normalized_student
-                    ]
-
-                if isinstance(normalized_correct, list):
-
-                    if isinstance(normalized_student, list):
-
-                        is_correct = (
-                            sorted(normalized_correct)
-                            ==
-                            sorted(normalized_student)
-                        )
-
-                    else:
-
-                        is_correct = False
-
-                else:
-
-                    is_correct = (
-                        normalized_student
-                        ==
-                        normalized_correct
-                    )
+        is_correct, selected_option, correct_option = naplan_marking.mark_answer(
+            naplan_marking.LANGUAGE_CONVENTIONS, q, answers.get(q_id)
+        )
 
         if is_correct:
             correct_count += 1
@@ -115517,9 +115352,7 @@ def finish_naplan_language_conventions_homework_exam(
                 q_id=int(q_id),
                 topic=topic,
                 selected_option=selected_option,
-                correct_option=str(
-                    correct_answer
-                ),
+                correct_option=correct_option,
                 is_correct=is_correct
             )
         )
@@ -115532,7 +115365,7 @@ def finish_naplan_language_conventions_homework_exam(
                 q_id=int(q_id),
                 topic=topic,
                 selected_option=selected_option,
-                correct_option=str(correct_answer),
+                correct_option=correct_option,
                 is_correct=is_correct,
                 attempt_completed_at=None,
             )
@@ -115562,6 +115395,9 @@ def finish_naplan_language_conventions_homework_exam(
             timezone.utc
         )
     )
+
+    # The session does not save pending rows before a query by itself.
+    db.flush()
 
     admin_responses = (
         db.query(
@@ -115799,121 +115635,12 @@ def finish_naplan_language_conventions_exam(
     for q in questions:
 
         q_id = str(q.get("id"))
-        question_type = q.get("question_type")
-        correct_answer = q.get("correct_answer")
-        options = q.get("options")
-
-        # Convert option key (A,B,C) → value
-        if isinstance(correct_answer, str) and options and correct_answer in options:
-            correct_answer = options[correct_answer]
         topic = q.get("topic")
-    
-        student_answer = answers.get(q_id)
 
-        if question_type == 8:
+        is_correct, selected_option, correct_option = naplan_marking.mark_answer(
+            naplan_marking.LANGUAGE_CONVENTIONS, q, answers.get(q_id)
+        )
 
-            student_pairs = extract_student_matching_pairs(
-                student_answer
-            )
-
-            is_correct = matching_answers_equal(
-                student_pairs,
-                correct_answer
-            )
-
-            selected_option = json.dumps(student_pairs)
-
-            normalized_correct = correct_answer
-
-        elif question_type == 9:
-
-            selected_option = json.dumps(student_answer)
-
-            normalized_correct = correct_answer
-
-            is_correct = (
-                isinstance(student_answer, list)
-                and isinstance(correct_answer, list)
-                and student_answer == correct_answer
-            )
-
-        elif question_type == 10:
-
-            selected_option = str(student_answer)
-
-            normalized_correct = correct_answer
-
-            is_correct = (
-                str(student_answer).strip()
-                == str(correct_answer).strip()
-            )
-
-        else:    
-            # define early so debug log always works
-            normalized_correct = correct_answer
-        
-            # 1️⃣ Normalize unanswered
-            if student_answer in (None, "", [], {}):
-                selected_option = None
-                is_correct = False
-        
-            else:
-                selected_option = (
-                    json.dumps(student_answer)
-                    if isinstance(student_answer, list)
-                    else str(student_answer)
-                )
-        
-                # 2️⃣ Normalize correct_answer
-                if isinstance(normalized_correct, str) and "value" in normalized_correct:
-                    try:
-                        normalized_correct = json.loads(
-                            normalized_correct.replace("'", '"')
-                        )["value"]
-                    except:
-                        pass
-        
-                if isinstance(normalized_correct, dict) and "value" in normalized_correct:
-                    normalized_correct = normalized_correct["value"]
-
-                # ⭐ Normalize both answers using evaluation helper
-                normalized_student = normalize_naplan_evaluation_answer_value(student_answer)
-                normalized_correct = normalize_naplan_evaluation_answer_value(normalized_correct)
-                # Convert "BD" → ["B","D"] for multi-select questions
-                if isinstance(normalized_correct, str):
-                    try:
-                        parsed = json.loads(normalized_correct.replace("'", '"'))
-                        if isinstance(parsed, list):
-                            normalized_correct = parsed
-                    except:
-                        # fallback for cases like "BD"
-                        if normalized_correct.isalpha() and normalized_correct.isupper():
-                            normalized_correct = list(normalized_correct)
-                # Normalize case for multi-select answers
-                if isinstance(normalized_correct, list):
-                    normalized_correct = [str(x).upper() for x in normalized_correct]
-
-                if isinstance(normalized_student, list):
-                    normalized_student = [str(x).upper() for x in normalized_student]
-
-                # 3️⃣ Compare answers
-                if isinstance(normalized_correct, list):
-                    if isinstance(normalized_student, list):
-                        is_correct = sorted(normalized_correct) == sorted(normalized_student)
-                    else:
-                        is_correct = False
-                else:
-                    is_correct = normalized_student == normalized_correct
-            print(
-                "🔍 EVAL DEBUG |",
-                "q_id =", q_id,
-                "| student_answer =", student_answer,
-                "| correct_answer_raw =", correct_answer,
-                "| normalized_correct =", normalized_correct,
-                "| is_correct =", is_correct
-            )
-
-        # 3️⃣ Count
         if is_correct:
             correct_count += 1
         else:
@@ -115929,7 +115656,7 @@ def finish_naplan_language_conventions_exam(
                 q_id=int(q_id),
                 topic=topic,
                 selected_option=selected_option,
-                correct_option=str(normalized_correct),
+                correct_option=correct_option,
                 is_correct=is_correct
             )
         )
@@ -115971,23 +115698,6 @@ def finish_naplan_language_conventions_exam(
         "exam_attempt_id": attempt.id,
         "accuracy_percent": accuracy
     }
-
-def normalize_student_answer(answer):
-    if answer is None:
-        return None
-
-    # If already list
-    if isinstance(answer, list):
-        return answer
-
-    # If JSON string list
-    if isinstance(answer, str) and answer.startswith("["):
-        try:
-            return json.loads(answer)
-        except:
-            return answer
-
-    return answer
 
 def copy_to_admin_snapshot_naplan_reading(
     db: Session,
@@ -116122,41 +115832,6 @@ def finish_naplan_reading_exam(
         )
 
     questions = exam.questions or []
-    # --------------------------------------------------
-    # TYPE 8 answer regrouping
-    # --------------------------------------------------
-
-    # --------------------------------------------------
-    # TYPE 8 answer regrouping
-    # --------------------------------------------------
-
-    grouped_answers = {}
-
-    for raw_qid, value in answers.items():
-
-        # ----------------------------------------
-        # Internal Type 8 question
-        # ----------------------------------------
-
-        if "_" in raw_qid:
-
-            parent_id, idx = raw_qid.rsplit("_", 1)
-
-            if parent_id not in grouped_answers:
-                grouped_answers[parent_id] = []
-
-            grouped_answers[parent_id].append(value)
-
-        # ----------------------------------------
-        # Normal questions
-        # ----------------------------------------
-
-        else:
-
-            grouped_answers[raw_qid] = value
-
-    print("🧠 GROUPED ANSWERS:")
-    print(grouped_answers)
     print(
         "🧠 DEBUG:",
         "exam_id =", exam.id,
@@ -116183,75 +115858,13 @@ def finish_naplan_reading_exam(
     # 6️⃣ Evaluate answers
     # --------------------------------------------------
     for q in questions:
-        q_id = str(q.get("question_id") or q.get("id"))
-        bundle = q.get("exam_bundle") or {}
-    
-        correct_answer = (
-            q.get("correct_answer")
-            or bundle.get("correct_answer")
-        )
-    
-        # fallback for word_select questions
-        if correct_answer is None:
-            for block in bundle.get("question_blocks", []):
-                if block.get("type") == "word_select":
-                    correct_answers = block.get("correct_answers") or []
-                    if correct_answers:
-                        correct_answer = correct_answers[0]
-                        break
-    
+        q_id = naplan_marking.reading_question_id(q)
         topic = q.get("topic")
-    
-        student_answer = grouped_answers.get(q_id)
 
-        # 1️⃣ Normalize unanswered
-        student_answer = normalize_student_answer(student_answer)
-        print(
-            "DEBUG:",
-            q_id,
-            "raw_student:", answers.get(q_id),
-            "normalized_student:", student_answer,
-            "correct:", correct_answer
+        is_correct, selected_option, correct_option = (
+            naplan_marking.mark_reading_answer(q, answers)
         )
 
-        # unanswered
-        if student_answer in (None, "", [], {}):
-            selected_option = None
-            is_correct = False
-        else:
-            selected_option = str(student_answer)
-        
-            # multi select / true false
-            if isinstance(correct_answer, list):
-
-                # single-answer list like ['C']
-                if len(correct_answer) == 1 and not isinstance(student_answer, list):
-                    is_correct = str(student_answer).strip() == str(correct_answer[0]).strip()
-            
-                # multi-select / true-false
-                elif isinstance(student_answer, list):
-
-                    safe_correct = [str(x).strip() for x in (correct_answer or []) if x not in (None, "")]
-                    safe_student = [str(x).strip() for x in (student_answer or []) if x not in (None, "")]
-                
-                    # Detect ordered True/False sequences
-                    tf_values = {"True", "False"}
-                
-                    if set(safe_correct).issubset(tf_values):
-                        # order matters
-                        is_correct = safe_student == safe_correct
-                    else:
-                        # multi-select where order doesn't matter
-                        is_correct = sorted(safe_student) == sorted(safe_correct)
-            
-                else:
-                    is_correct = False
-            else:
-                is_correct = (
-                    str(student_answer).strip()
-                    == str(correct_answer).strip()
-                )
-        # 3️⃣ Count
         if is_correct:
             correct_count += 1
         else:
@@ -116266,7 +115879,7 @@ def finish_naplan_reading_exam(
                 q_id=q_id,
                 topic=topic,
                 selected_option=selected_option,
-                correct_option=str(correct_answer),
+                correct_option=correct_option,
                 is_correct=is_correct
             )
         )
@@ -116476,37 +116089,6 @@ def finish_naplan_reading_homework_exam(
     questions = (
         exam.questions or []
     )
-    # --------------------------------------------------
-    # TYPE 8 answer regrouping
-    # --------------------------------------------------
-
-    grouped_answers = {}
-
-    for raw_qid, value in answers.items():
-
-        # ----------------------------------------
-        # Internal Type 8 question
-        # ----------------------------------------
-
-        if "_" in raw_qid:
-
-            parent_id, idx = raw_qid.rsplit("_", 1)
-
-            if parent_id not in grouped_answers:
-                grouped_answers[parent_id] = []
-
-            grouped_answers[parent_id].append(value)
-
-        # ----------------------------------------
-        # Normal questions
-        # ----------------------------------------
-
-        else:
-
-            grouped_answers[raw_qid] = value
-
-    print("🧠 GROUPED HOMEWORK ANSWERS:")
-    print(grouped_answers)
     print(
         "🧠 DEBUG:",
         "exam_id =", exam.id,
@@ -116545,163 +116127,12 @@ def finish_naplan_reading_homework_exam(
     # --------------------------------------------------
     for q in questions:
 
-        q_id = str(
-            q.get("question_id")
-            or q.get("id")
-            or q.get("passage_id")
-        )
-
-        bundle = (
-            q.get("exam_bundle")
-            or {}
-        )
-
-        correct_answer = (
-            q.get("correct_answer")
-            or bundle.get(
-                "correct_answer"
-            )
-        )
-
-        # fallback word_select
-        if correct_answer is None:
-
-            for block in bundle.get(
-                "question_blocks",
-                []
-            ):
-                if (
-                    block.get("type")
-                    == "word_select"
-                ):
-                    arr = (
-                        block.get(
-                            "correct_answers"
-                        )
-                        or []
-                    )
-
-                    if arr:
-                        correct_answer = arr[0]
-                        break
-
+        q_id = naplan_marking.reading_question_id(q)
         topic = q.get("topic")
 
-        student_answer = grouped_answers.get(
-            q_id
+        is_correct, selected_option, correct_option = (
+            naplan_marking.mark_reading_answer(q, answers)
         )
-
-        student_answer = (
-            normalize_student_answer(
-                student_answer
-            )
-        )
-
-        if student_answer in (
-            None,
-            "",
-            [],
-            {}
-        ):
-            selected_option = None
-            is_correct = False
-
-        else:
-            selected_option = str(
-                student_answer
-            )
-
-            if isinstance(
-                correct_answer,
-                list
-            ):
-
-                if (
-                    len(correct_answer)
-                    == 1
-                    and not isinstance(
-                        student_answer,
-                        list
-                    )
-                ):
-                    is_correct = (
-                        str(
-                            student_answer
-                        ).strip()
-                        ==
-                        str(
-                            correct_answer[0]
-                        ).strip()
-                    )
-
-                elif isinstance(
-                    student_answer,
-                    list
-                ):
-
-                    safe_correct = [
-                        str(x).strip()
-                        for x in (
-                            correct_answer
-                            or []
-                        )
-                        if x not in (
-                            None,
-                            ""
-                        )
-                    ]
-
-                    safe_student = [
-                        str(x).strip()
-                        for x in (
-                            student_answer
-                            or []
-                        )
-                        if x not in (
-                            None,
-                            ""
-                        )
-                    ]
-
-                    tf_values = {
-                        "True",
-                        "False"
-                    }
-
-                    if set(
-                        safe_correct
-                    ).issubset(
-                        tf_values
-                    ):
-                        is_correct = (
-                            safe_student
-                            ==
-                            safe_correct
-                        )
-                    else:
-                        is_correct = (
-                            sorted(
-                                safe_student
-                            )
-                            ==
-                            sorted(
-                                safe_correct
-                            )
-                        )
-
-                else:
-                    is_correct = False
-
-            else:
-                is_correct = (
-                    str(
-                        student_answer
-                    ).strip()
-                    ==
-                    str(
-                        correct_answer
-                    ).strip()
-                )
 
         if is_correct:
             correct_count += 1
@@ -116717,9 +116148,7 @@ def finish_naplan_reading_homework_exam(
                 q_id=q_id,
                 topic=topic,
                 selected_option=selected_option,
-                correct_option=str(
-                    correct_answer
-                ),
+                correct_option=correct_option,
                 is_correct=is_correct
             )
         )
@@ -116732,7 +116161,7 @@ def finish_naplan_reading_homework_exam(
                 q_id=q_id,
                 topic=topic,
                 selected_option=selected_option,
-                correct_option=str(correct_answer),
+                correct_option=correct_option,
                 is_correct=is_correct,
                 attempt_completed_at=None,
             )
@@ -116745,44 +116174,8 @@ def finish_naplan_reading_homework_exam(
     # 7️⃣ Calculate real total questions
     # --------------------------------------------------
 
-    total_questions = 0
-
-    for q in questions:
-
-        if q.get("question_type") == 8:
-
-            try:
-
-                extract_block = next(
-                    (
-                        block
-                        for block in q["exam_bundle"]["question_blocks"]
-                        if block.get("type") == "extract_matching"
-                    ),
-                    None
-                )
-
-                if extract_block:
-
-                    total_questions += len(
-                        extract_block.get("questions", [])
-                    )
-
-                else:
-
-                    total_questions += 1
-
-            except Exception:
-
-                total_questions += 1
-
-        else:
-
-            total_questions += 1
-
-    # --------------------------------------------------
-    # Accuracy
-    # --------------------------------------------------
+    # An extract question is one mark, as in the exam.
+    total_questions = len(questions)
 
     accuracy = round(
         (
@@ -116929,118 +116322,6 @@ def snapshot_naplan_numeracy_responses_for_admin(db: Session, attempt):
 
     print("✅ Snapshot complete")
 
-def extract_student_matching_pairs(student_answer):
-    """
-    Supports both matching formats.
-
-    PAIRING input:
-    {
-        "pair-1-left": "akira",
-        "pair-1-right": "dane",
-        ...
-    }
-
-    FIXED_LEFT input:
-    [
-        {"left":"mass","right":"kilograms"},
-        {"left":"length","right":"metres"}
-    ]
-    """
-
-    # -----------------------------
-    # FIXED_LEFT
-    # -----------------------------
-    if isinstance(student_answer, list):
-
-        pairs = []
-
-        for pair in student_answer:
-
-            if (
-                isinstance(pair, dict)
-                and pair.get("left")
-                and pair.get("right")
-            ):
-                pairs.append({
-                    "left": pair["left"],
-                    "right": pair["right"]
-                })
-
-        return pairs
-
-    # -----------------------------
-    # PAIRING
-    # -----------------------------
-    if not isinstance(student_answer, dict):
-        return []
-
-    pairs = []
-
-    pair_numbers = sorted({
-        key.split("-")[1]
-        for key in student_answer.keys()
-        if key.startswith("pair-")
-    })
-
-    for number in pair_numbers:
-
-        left = student_answer.get(f"pair-{number}-left")
-        right = student_answer.get(f"pair-{number}-right")
-
-        if left and right:
-            pairs.append({
-                "left": left,
-                "right": right
-            })
-
-    return pairs
-
-def matching_answers_equal(student_pairs, correct_pairs):
-    """
-    Compares two matching-answer lists.
-
-    Order of pairs does NOT matter.
-
-    Order inside each pair does NOT matter.
-
-    Example:
-
-    student:
-    [
-        {"left":"dane","right":"akira"},
-        {"left":"baden","right":"sean"}
-    ]
-
-    correct:
-    [
-        {"left":"akira","right":"dane"},
-        {"left":"sean","right":"baden"}
-    ]
-
-    Returns:
-        True
-    """
-
-    def normalize(pair):
-        return tuple(
-            sorted([
-                str(pair["left"]).strip(),
-                str(pair["right"]).strip()
-            ])
-        )
-
-    student_set = {
-        normalize(pair)
-        for pair in student_pairs
-    }
-
-    correct_set = {
-        normalize(pair)
-        for pair in correct_pairs
-    }
-
-    return student_set == correct_set
- 
 @app.post("/api/student/finish-exam/naplan-numeracy")
 def finish_naplan_numeracy_exam(payload: dict, db: Session = Depends(get_db)):
 
@@ -117157,66 +116438,10 @@ def finish_naplan_numeracy_exam(payload: dict, db: Session = Depends(get_db)):
 
         q_id = str(q.get("id"))
         topic = q.get("topic")
-        correct_answer = q.get("correct_answer")
-        student_answer = answers.get(q_id)
-        question_type = q.get("question_type")
-        if question_type == 8:
 
-            student_pairs = extract_student_matching_pairs(student_answer)
-
-            is_correct = matching_answers_equal(
-                student_pairs,
-                correct_answer
-            )
-
-            selected_option = json.dumps(student_pairs)
-
-            normalized_correct = correct_answer
-
-        else:
-
-
-            # normalize numeric
-            if isinstance(student_answer, str) and student_answer.isdigit():
-                student_answer = int(student_answer)
-
-            normalized_correct = correct_answer
-
-            if student_answer in (None, "", [], {}):
-                selected_option = None
-                is_correct = False
-
-            else:
-
-                selected_option = (
-                    json.dumps(student_answer)
-                    if isinstance(student_answer, list)
-                    else str(student_answer)
-                )
-
-                if isinstance(correct_answer, dict):
-                    normalized_correct = correct_answer.get("value")
-
-                if isinstance(normalized_correct, str) and normalized_correct.isdigit():
-                    normalized_correct = int(normalized_correct)
-
-                options = q.get("options")
-
-                if (
-                    q.get("question_type") == 5
-                    and options
-                    and isinstance(normalized_correct, str)
-                    and normalized_correct in options
-                ):
-                    normalized_correct = options[normalized_correct]
-
-                if isinstance(normalized_correct, list):
-                    if isinstance(student_answer, list):
-                        is_correct = sorted(map(str, normalized_correct)) == sorted(map(str, student_answer))
-                    else:
-                        is_correct = False
-                else:
-                    is_correct = str(student_answer).strip() == str(normalized_correct).strip()
+        is_correct, selected_option, correct_option = naplan_marking.mark_answer(
+            naplan_marking.NUMERACY, q, answers.get(q_id)
+        )
 
         if is_correct:
             correct_count += 1
@@ -117232,7 +116457,7 @@ def finish_naplan_numeracy_exam(payload: dict, db: Session = Depends(get_db)):
                 q_id=int(q_id),
                 topic=topic,
                 selected_option=selected_option,
-                correct_option=str(normalized_correct),
+                correct_option=correct_option,
                 is_correct=is_correct
             )
         )
@@ -117588,92 +116813,10 @@ def finish_naplan_numeracy_homework_exam(
 
         q_id = str(q.get("id"))
         topic = q.get("topic")
-        correct_answer = q.get("correct_answer")
-        student_answer = answers.get(q_id)
-        question_type = q.get("question_type")
 
-        if question_type == 8:
-
-            student_pairs = extract_student_matching_pairs(
-                student_answer
-            )
-
-            is_correct = matching_answers_equal(
-                student_pairs,
-                correct_answer
-            )
-
-            selected_option = json.dumps(student_pairs)
-
-            normalized_correct = correct_answer
-
-        else:
-
-            if (
-                isinstance(student_answer, str)
-                and student_answer.isdigit()
-            ):
-                student_answer = int(student_answer)
-
-            normalized_correct = correct_answer
-
-            if student_answer in (None, "", [], {}):
-                selected_option = None
-                is_correct = False
-
-            else:
-
-                selected_option = (
-                    json.dumps(student_answer)
-                    if isinstance(student_answer, list)
-                    else str(student_answer)
-                )
-
-                if isinstance(correct_answer, dict):
-                    normalized_correct = (
-                        correct_answer.get("value")
-                    )
-
-                if (
-                    isinstance(normalized_correct, str)
-                    and normalized_correct.isdigit()
-                ):
-                    normalized_correct = int(
-                        normalized_correct
-                    )
-
-                options = q.get("options")
-
-                if (
-                    question_type == 5
-                    and options
-                    and isinstance(normalized_correct, str)
-                    and normalized_correct in options
-                ):
-                    normalized_correct = options[
-                        normalized_correct
-                    ]
-
-                if isinstance(normalized_correct, list):
-
-                    if isinstance(student_answer, list):
-
-                        is_correct = sorted(
-                            map(str, normalized_correct)
-                        ) == sorted(
-                            map(str, student_answer)
-                        )
-
-                    else:
-
-                        is_correct = False
-
-                else:
-
-                    is_correct = (
-                        str(student_answer).strip()
-                        == str(normalized_correct).strip()
-                    )
+        is_correct, selected_option, correct_option = naplan_marking.mark_answer(
+            naplan_marking.NUMERACY, q, answers.get(q_id)
+        )
 
         if is_correct:
             correct_count += 1
@@ -117689,7 +116832,7 @@ def finish_naplan_numeracy_homework_exam(
                 q_id=int(q_id),
                 topic=topic,
                 selected_option=selected_option,
-                correct_option=str(normalized_correct),
+                correct_option=correct_option,
                 is_correct=is_correct
             )
         )
@@ -117703,7 +116846,7 @@ def finish_naplan_numeracy_homework_exam(
                 q_id=int(q_id),
                 topic=topic,
                 selected_option=selected_option,
-                correct_option=str(normalized_correct),
+                correct_option=correct_option,
                 is_correct=is_correct,
                 attempt_completed_at=None,
             )
@@ -117726,6 +116869,9 @@ def finish_naplan_numeracy_homework_exam(
         timezone.utc
     )
 
+    # The session does not save pending rows before a query by itself.
+    db.flush()
+
     admin_responses = (
         db.query(
             AdminHomeworkExamResponseNaplanNumeracy
@@ -117739,6 +116885,11 @@ def finish_naplan_numeracy_homework_exam(
 
     for admin_response in admin_responses:
         admin_response.attempt_completed_at = attempt.completed_at
+
+    not_attempted = sum(
+        1 for r in admin_responses if r.selected_option is None
+    )
+
     existing_admin_report = (
         db.query(
             AdminHomeworkExamReportsNaplanNumeracy
@@ -117764,12 +116915,9 @@ def finish_naplan_numeracy_homework_exam(
             homework_attempt_id=attempt.id,
             total_questions=total_questions,
             correct=correct_count,
-            wrong=wrong_count,
-            attempted=correct_count + wrong_count,
-            not_attempted=max(
-                0,
-                total_questions - (correct_count + wrong_count)
-            ),
+            wrong=wrong_count - not_attempted,
+            attempted=total_questions - not_attempted,
+            not_attempted=not_attempted,
             accuracy=accuracy,
             score_percent=accuracy,
             completed_at=attempt.completed_at,
@@ -117915,109 +117063,20 @@ def get_naplan_reading_review(
     )
 
     
-    student_answers = {}
+    questions_by_id = {
+        naplan_marking.reading_question_id(q): q
+        for q in normalized_questions
+    }
 
-    for r in responses:
-        print(
-            "DB ROW →",
-            "q_id:", r.q_id,
-            "| selected_option:", r.selected_option,
-            "| is_correct:", r.is_correct
+    student_answers = {
+        str(r.q_id): naplan_marking.reading_review_answer(
+            questions_by_id.get(str(r.q_id)),
+            r.selected_option,
+            r.is_correct
         )
-    
-        qid = str(r.q_id)
-    
-        raw = r.selected_option
-    
-        if raw is None:
-            value = None
-    
-        elif isinstance(raw, str):
-    
-            cleaned = raw.replace("'", '"')
-    
-            try:
-                value = json.loads(cleaned)
-            except Exception:
-                value = raw
-    
-        else:
-            value = raw
-    
-        # --------------------------------------------------
-        # TYPE 8 grouped answers
-        # --------------------------------------------------
+        for r in responses
+    }
 
-        if isinstance(value, list):
-
-            question_obj = next(
-                (
-                    q for q in normalized_questions
-                    if str(q.get("question_id")) == qid
-                ),
-                None
-            )
-
-            correctness_list = []
-
-            try:
-
-                extract_block = next(
-                    (
-                        b
-                        for b in question_obj["exam_bundle"]["question_blocks"]
-                        if b.get("type") == "extract_matching"
-                    ),
-                    None
-                )
-
-                internal_questions = (
-                    extract_block.get("questions", [])
-                    if extract_block
-                    else []
-                )
-
-                for idx, ans in enumerate(value):
-
-                    correct_ans = None
-
-                    if idx < len(internal_questions):
-
-                        internal_correct = (
-                            internal_questions[idx]
-                            .get("correct", [])
-                        )
-
-                        if internal_correct:
-                            correct_ans = internal_correct[0]
-
-                    correctness_list.append(
-                        ans == correct_ans
-                    )
-
-            except Exception:
-
-                correctness_list = [
-                    False for _ in value
-                ]
-
-            student_answers[qid] = {
-                "answer": value,
-                "is_correct": correctness_list
-            }
-
-        # --------------------------------------------------
-        # NORMAL QUESTION TYPES
-        # --------------------------------------------------
-
-        else:
-
-            student_answers[qid] = {
-                "answer": value,
-                "is_correct": r.is_correct
-            }
-    print("\n------------- FINAL student_answers -------------")
-    print(json.dumps(student_answers, indent=2))
     # --------------------------------------------------
     # 6. Return review payload
     # --------------------------------------------------
@@ -118226,42 +117285,19 @@ def get_naplan_reading_homework_review(
         .all()
     )
 
-    student_answers = {}
+    questions_by_id = {
+        naplan_marking.reading_question_id(q): q
+        for q in normalized_questions
+    }
 
-    for r in responses:
-
-        qid = str(r.q_id)
-
-        raw = r.selected_option
-
-        if raw is None:
-            value = None
-
-        elif isinstance(
-            raw,
-            str
-        ):
-            cleaned = raw.replace(
-                "'",
-                '"'
-            )
-
-            try:
-                value = json.loads(
-                    cleaned
-                )
-            except Exception:
-                value = raw
-
-        else:
-            value = raw
-
-        student_answers[qid] = {
-            "answer":
-                value,
-            "is_correct":
-                r.is_correct
-        }
+    student_answers = {
+        str(r.q_id): naplan_marking.reading_review_answer(
+            questions_by_id.get(str(r.q_id)),
+            r.selected_option,
+            r.is_correct
+        )
+        for r in responses
+    }
 
     # --------------------------------------------------
     # 6. Return review payload
@@ -118434,78 +117470,13 @@ def get_naplan_language_conventions_homework_review(
         .all()
     )
 
-    student_answers = {}
-    response_map = {}
-    question_type_map = {
-        str(q["id"]): q.get("question_type")
-        for q in normalized_questions
-    }
-
-    import ast
-
-    for r in responses:
-
-        qid = str(r.q_id)
-
-        question_type = question_type_map.get(qid)
-
-        # --------------------------------------------------
-        # Student answer
-        # Keep existing behaviour
-        # --------------------------------------------------
-        try:
-            student_answers[qid] = json.loads(r.selected_option)
-        except Exception:
-            student_answers[qid] = r.selected_option
-
-        # --------------------------------------------------
-        # Correct answer
-        # Parse JSON only for new interactive question types
-        # --------------------------------------------------
-        value = r.correct_option
-
-        if question_type in [8, 9, 10]:
-
-            if isinstance(value, str):
-
-                try:
-                    value = json.loads(value)
-
-                except Exception:
-
-                    try:
-                        value = ast.literal_eval(value)
-                    except Exception:
-                        pass
-
-        response_map[qid] = {
-            "correct_answer": value,
-            "is_correct": r.is_correct
-        }
+    student_answers = naplan_marking.add_review_answers(
+        normalized_questions,
+        responses
+    )
 
     # --------------------------------------------------
-    # 6. Inject answers
-    # --------------------------------------------------
-    for q in normalized_questions:
-
-        qid = str(q.get("id"))
-
-        if qid in response_map:
-
-            q["correct_answer"] = (
-                response_map[qid][
-                    "correct_answer"
-                ]
-            )
-
-            q["is_correct"] = (
-                response_map[qid][
-                    "is_correct"
-                ]
-            )
-
-    # --------------------------------------------------
-    # 7. Return payload
+    # 6. Return review payload
     # --------------------------------------------------
     return {
         "questions":
@@ -118671,80 +117642,13 @@ def get_naplan_language_conventions_review(
         .all()
     )
 
-    student_answers = {}
-    response_map = {}
-
-    # Build lookup so we know each question's type
-    question_type_map = {
-        str(q["id"]): q.get("question_type")
-        for q in normalized_questions
-    }
-
-    import ast
-
-    for r in responses:
-
-        qid = str(r.q_id)
-
-        question_type = question_type_map.get(qid)
-
-        # --------------------------------------------------
-        # Student answer
-        # Keep existing behaviour
-        # --------------------------------------------------
-        try:
-            student_answers[qid] = json.loads(r.selected_option)
-        except Exception:
-            student_answers[qid] = r.selected_option
-
-        # --------------------------------------------------
-        # Correct answer
-        # Parse JSON only for new interactive question types
-        # --------------------------------------------------
-        value = r.correct_option
-
-        if question_type in [8, 9, 10]:
-
-            if isinstance(value, str):
-
-                try:
-                    value = json.loads(value)
-
-                except Exception:
-
-                    try:
-                        value = ast.literal_eval(value)
-                    except Exception:
-                        pass
-
-        response_map[qid] = {
-            "correct_answer": value,
-            "is_correct": r.is_correct
-        }
+    student_answers = naplan_marking.add_review_answers(
+        normalized_questions,
+        responses
+    )
 
     # --------------------------------------------------
-    # 6. Inject answers into questions
-    # --------------------------------------------------
-    for q in normalized_questions:
-
-        qid = str(q.get("id"))
-
-        if qid in response_map:
-
-            q["correct_answer"] = (
-                response_map[qid][
-                    "correct_answer"
-                ]
-            )
-
-            q["is_correct"] = (
-                response_map[qid][
-                    "is_correct"
-                ]
-            )
-
-    # --------------------------------------------------
-    # 7. Return payload
+    # 6. Return review payload
     # --------------------------------------------------
     return {
         "questions":
@@ -118855,71 +117759,11 @@ def get_naplan_numeracy_review(
         .all()
     )
 
-    student_answers = {}
+    student_answers = naplan_marking.add_review_answers(
+        normalized_questions,
+        responses
+    )
 
-    response_map = {}
-    
-    # Build lookup so we know each question's type
-    question_type_map = {
-        str(q["id"]): q.get("question_type")
-        for q in normalized_questions
-    }
-
-    for r in responses:
-
-        qid = str(r.q_id)
-
-        question_type = question_type_map.get(qid)
-
-        # --------------------------------------------------
-        # Student answer
-        # Keep existing behaviour for ALL question types
-        # --------------------------------------------------
-        try:
-            student_answers[qid] = json.loads(r.selected_option)
-        except Exception:
-            student_answers[qid] = r.selected_option
-
-        # --------------------------------------------------
-        # Correct answer
-        # Only parse JSON for new interactive question types
-        # --------------------------------------------------
-        import ast
-
-        if question_type in [8, 9, 10]:
-
-            value = r.correct_option
-
-            if isinstance(value, str):
-
-                # Try valid JSON first
-                try:
-                    value = json.loads(value)
-
-                except Exception:
-
-                    # Fallback for Python-style strings
-                    try:
-                        value = ast.literal_eval(value)
-                    except Exception:
-                        pass
-
-            response_map[qid] = value
-
-        else:
-            response_map[qid] = r.correct_option
-    
-    
-    # Inject correct_answer into questions
-    for q in normalized_questions:
-        qid = str(q.get("id"))
-        if qid in response_map:
-            q["correct_answer"] = response_map[qid]
-    print("\n===== NUMERACY REVIEW NORMALIZED QUESTIONS =====")
-    for q in normalized_questions:
-        if q.get("question_type") == 6:
-            print("\n----- TYPE 6 QUESTION -----")
-            print(json.dumps(q, indent=2, default=str))
     # --------------------------------------------------
     # 6. Return review payload
     # --------------------------------------------------
@@ -119055,76 +117899,13 @@ def get_naplan_numeracy_homework_review(
         .all()
     )
 
-    student_answers = {}
-    response_map = {}
-
-    # Build lookup so we know each question's type
-    question_type_map = {
-        str(q["id"]): q.get("question_type")
-        for q in normalized_questions
-    }
-
-    for r in responses:
-
-        qid = str(r.q_id)
-
-        question_type = question_type_map.get(qid)
-
-        # --------------------------------------------------
-        # Student answer
-        # --------------------------------------------------
-        if question_type in [8, 9, 10]:
-
-            value = r.selected_option
-
-            if isinstance(value, str):
-
-                try:
-                    value = json.loads(value)
-
-                except Exception:
-
-                    try:
-                        value = ast.literal_eval(value)
-                    except Exception:
-                        pass
-
-            student_answers[qid] = value
-
-        else:
-
-            try:
-                student_answers[qid] = json.loads(r.selected_option)
-            except Exception:
-                student_answers[qid] = r.selected_option
-
-        # --------------------------------------------------
-        # Correct answer
-        # --------------------------------------------------
-        if question_type in [8, 9, 10]:
-
-            value = r.correct_option
-
-            if isinstance(value, str):
-
-                try:
-                    value = json.loads(value)
-
-                except Exception:
-
-                    try:
-                        value = ast.literal_eval(value)
-                    except Exception:
-                        pass
-
-            response_map[qid] = value
-
-        else:
-
-            response_map[qid] = r.correct_option
+    student_answers = naplan_marking.add_review_answers(
+        normalized_questions,
+        responses
+    )
 
     # --------------------------------------------------
-    # 7. Return payload
+    # 6. Return review payload
     # --------------------------------------------------
     return {
         "questions": normalized_questions,
