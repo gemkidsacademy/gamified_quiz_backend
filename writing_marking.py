@@ -1,0 +1,118 @@
+"""Turns the AI marker's reply into a writing evaluation the reports can use.
+
+The AI does not always follow the requested format, so a reply is checked, and
+asked for again if it cannot be used. The readiness band is worked out from the
+score here rather than taken from the AI's wording.
+"""
+import json
+
+MAX_WRITING_SCORE = 25
+MAX_CATEGORY_SCORE = 5
+
+CATEGORIES = {
+    "audience_purpose_form": "Audience, Purpose and Form",
+    "ideas_content": "Ideas and Content",
+    "structure_organisation": "Structure and Organisation",
+    "language_vocabulary": "Language and Vocabulary",
+    "grammar_spelling_punctuation": "Grammar, Spelling and Punctuation",
+}
+
+JSON_FORMAT = """
+REQUIRED JSON RESPONSE FORMAT:
+{
+  "overall_score": integer from 0 to 25,
+  "categories": {
+""" + ",\n".join(
+    f'    "{key}": {{"score": integer from 0 to 5, '
+    '"strengths": [2 to 3 short strings], "improvements": [2 to 3 short strings]}'
+    for key in CATEGORIES
+) + """
+  },
+  "teacher_feedback": "3 to 4 sentences"
+}
+"""
+
+
+class MarkingError(Exception):
+    """The AI gave no usable marks."""
+
+
+def writing_percent(score):
+    """Writing is stored as a mark out of 25; other subjects as a percentage."""
+    return round(score / MAX_WRITING_SCORE * 100, 2)
+
+
+def readiness_band(score, exam_name):
+    if score >= 22:
+        return f"Strong {exam_name} standard – very competitive"
+    if score >= 18:
+        return f"On track for {exam_name} with minor improvements"
+    if score >= 14:
+        return f"Developing – {exam_name} readiness needs strengthening"
+    if score >= 10:
+        return f"Below {exam_name} standard – significant improvement needed"
+    return f"Well below {exam_name} standard at this stage"
+
+
+def _score(value, maximum, name):
+    try:
+        score = int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        raise MarkingError(f"{name} is not a number")
+    if isinstance(value, bool) or not 0 <= score <= maximum:
+        raise MarkingError(f"{name} is out of range")
+    return score
+
+
+def _comments(value, name):
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        raise MarkingError(f"{name} is not a list")
+    return [str(item) for item in value]
+
+
+def parse_evaluation(reply, exam_name):
+    """Reads the AI's reply, with or without text around the JSON."""
+    reply = reply or ""
+    start, end = reply.find("{"), reply.rfind("}")
+    if start < 0 or end < start:
+        raise MarkingError("no JSON in the reply")
+    try:
+        raw = json.loads(reply[start:end + 1])
+    except ValueError as error:
+        raise MarkingError("the JSON cannot be read") from error
+
+    given = raw.get("categories")
+    if not isinstance(given, dict):
+        raise MarkingError("categories are missing")
+
+    categories = {}
+    for key, label in CATEGORIES.items():
+        item = given.get(key, given.get(label))
+        if not isinstance(item, dict):
+            raise MarkingError(f"{key} is missing")
+        categories[key] = {
+            "score": _score(item.get("score"), MAX_CATEGORY_SCORE, key),
+            "strengths": _comments(item.get("strengths"), key),
+            "improvements": _comments(item.get("improvements"), key),
+        }
+
+    score = _score(raw.get("overall_score"), MAX_WRITING_SCORE, "overall_score")
+    return {
+        "overall_score": score,
+        "selective_readiness_band": readiness_band(score, exam_name),
+        "categories": categories,
+        "teacher_feedback": str(raw.get("teacher_feedback") or ""),
+    }
+
+
+def mark_writing(ask, exam_name, attempts=3):
+    """Calls ask() for the AI's reply until one can be used."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return parse_evaluation(ask(), exam_name)
+        except Exception as error:
+            print(f"❌ Writing marking try {attempt} failed: {type(error).__name__}")
+            last_error = error
+    raise MarkingError("the AI gave no usable marks") from last_error
