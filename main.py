@@ -19,6 +19,12 @@ from academy_time import (
     sql_local_date,
     to_local,
 )
+from writing_marking import (
+    JSON_FORMAT as WRITING_JSON_FORMAT,
+    MarkingError,
+    mark_writing,
+    writing_percent as get_writing_percent,
+)
 
 
 def get_center_time_zone(db, center_code):
@@ -64292,7 +64298,7 @@ def get_homework_writing_report(
     if not attempt.report_json:
         raise HTTPException(
             status_code=404,
-            detail="Homework evaluation not ready yet"
+            detail=WRITING_NOT_MARKED
         )
 
     evaluation = attempt.report_json
@@ -64336,6 +64342,9 @@ def get_oc_writing_result(
 
     if not student:
         raise HTTPException(404, "Student not found")
+
+    if get_unmarked_writing(db, student, StudentExamWriting, StudentWritingSnapshot):
+        raise HTTPException(404, WRITING_NOT_MARKED)
 
     # 2. Get the latest OC writing report
     admin_report = (
@@ -64394,6 +64403,9 @@ def get_writing_result(
 
     if not student:
         raise HTTPException(404, "Student not found")
+
+    if get_unmarked_writing(db, student, StudentExamWriting, StudentWritingSnapshot):
+        raise HTTPException(404, WRITING_NOT_MARKED)
 
     # --------------------------------------------------
     # 2️⃣ Get latest admin report (SOURCE OF TRUTH)
@@ -68098,8 +68110,17 @@ def generate_overall_selective_report(
     # --------------------------------------------------
     # 6️⃣ Compute overall %
     # --------------------------------------------------
+    # Every subject is a percentage except writing, which is out of 25.
+    writing_mark = components["writing"]["percent"]
+    subject_percents = {
+        subject: component["percent"]
+        for subject, component in components.items()
+    }
+    if writing_mark is not None:
+        subject_percents["writing"] = get_writing_percent(writing_mark)
+
     normalized_values = [
-        c["percent"] for c in components.values() if c["percent"] is not None
+        percent for percent in subject_percents.values() if percent is not None
     ]
 
     overall_percent = round(sum(normalized_values) / len(normalized_values), 2)
@@ -68151,12 +68172,12 @@ def generate_overall_selective_report(
     )
     benchmark_bands = compute_subject_benchmark_bands(
         db=db,
-        student_year=f"Year {student.student_year}",
-        gender=student.gender,
+        student_year=student.student_year,
+        gender=student.gender or "Unknown",
         reading_percent=components["reading"]["percent"],
         maths_percent=components["mathematical_reasoning"]["percent"],
         thinking_percent=components["thinking_skills"]["percent"],
-        writing_percent=components["writing"]["percent"]
+        writing_percent=subject_percents["writing"]
     )
     thinking_report = build_thinking_skills_topic_report(
         student_id=student_id,
@@ -86351,62 +86372,37 @@ def archive_writing_response_to_admin_table(
 
     db.add(admin_record)
 
-def normalize_homework_evaluation_structure(evaluation: dict) -> dict:
-    CATEGORY_KEYS = {
-        "Audience, Purpose and Form": "audience_purpose_form",
-        "Ideas and Content": "ideas_content",
-        "Structure and Organisation": "structure_organisation",
-        "Language and Vocabulary": "language_vocabulary",
-        "Grammar, Spelling and Punctuation": "grammar_spelling_punctuation"
-    }
+WRITING_NOT_MARKED = "Writing is saved but has not been marked yet"
 
-    DEFAULT_FEEDBACK = {
-        "audience_purpose_form": {
-            "strengths": ["Appropriate response to task"],
-            "improvements": ["Refine alignment with writing purpose"]
-        },
-        "ideas_content": {
-            "strengths": ["Relevant ideas presented"],
-            "improvements": ["Develop ideas with more depth"]
-        },
-        "structure_organisation": {
-            "strengths": ["Logical flow of ideas"],
-            "improvements": ["Improve paragraph transitions"]
-        },
-        "language_vocabulary": {
-            "strengths": ["Clear expression"],
-            "improvements": ["Use more varied vocabulary"]
-        },
-        "grammar_spelling_punctuation": {
-            "strengths": ["Mostly accurate grammar"],
-            "improvements": ["Review punctuation consistency"]
-        }
-    }
 
-    normalized_categories = {}
-    raw_categories = evaluation.get("categories", {})
+def get_unmarked_writing(db, student, attempt_model, snapshot_model):
+    """The student's latest attempt, if its essay still has to be marked."""
+    latest = (
+        db.query(attempt_model)
+        .filter(attempt_model.student_id == student.id)
+        .order_by(attempt_model.started_at.desc())
+        .first()
+    )
+    if not latest or not latest.completed_at or not latest.answer_text:
+        return None
+    marked = (
+        db.query(snapshot_model.id)
+        .filter(snapshot_model.exam_attempt_id == latest.id)
+        .first()
+    )
+    return None if marked else latest
 
-    for raw_key, mapped_key in CATEGORY_KEYS.items():
-        value = raw_categories.get(raw_key)
 
-        if isinstance(value, dict):
-            normalized_categories[mapped_key] = value
-        else:
-            normalized_categories[mapped_key] = {
-                "score": int(value or 0),
-                "strengths": DEFAULT_FEEDBACK[mapped_key]["strengths"],
-                "improvements": DEFAULT_FEEDBACK[mapped_key]["improvements"]
-            }
+def ask_ai_to_mark_writing(prompt):
+    response = client.responses.create(
+        model="gpt-4o-mini",
+        input=prompt,
+        temperature=0.4,
+        timeout=60
+    )
+    return response.output_text
 
-    evaluation["categories"] = normalized_categories
 
-    if "selective_readiness_band" not in evaluation:
-        evaluation["selective_readiness_band"] = "Pending"
-
-    if "teacher_feedback" not in evaluation:
-        evaluation["teacher_feedback"] = ""
-
-    return evaluation
 @app.post("/api/student/submit-homework-writing")
 def submit_homework_writing(
     payload: WritingSubmitSchema,
@@ -86446,7 +86442,16 @@ def submit_homework_writing(
     )
 
     if not attempt:
+        # The essay was saved but the AI could not mark it: mark it now.
+        attempt = get_unmarked_writing(
+            db, student, StudentHomeworkWriting, StudentHomeworkWritingSnapshot
+        )
+
+    if not attempt:
         raise HTTPException(404, "No active homework attempt")
+
+    marking_again = attempt.completed_at is not None
+    essay_text = attempt.answer_text if marking_again else (payload.answer_text or "")
 
     print("✅ ACTIVE ATTEMPT FOUND")
     print(f"   attempt_id={attempt.id}")
@@ -86484,8 +86489,9 @@ def submit_homework_writing(
     # --------------------------------------------------
     # 4️⃣ Save answer (SAME AS EXAM)
     # --------------------------------------------------
-    attempt.answer_text = payload.answer_text
-    attempt.completed_at = datetime.now(timezone.utc)
+    if not marking_again:
+        attempt.answer_text = essay_text
+        attempt.completed_at = datetime.now(timezone.utc)
 
     # --------------------------------------------------
     # 5️⃣ Store response snapshot (LIKE EXAM)
@@ -86506,24 +86512,30 @@ def submit_homework_writing(
             homework_id=attempt.homework_id,
             homework_attempt_id=attempt.id,
             topic=topic,
-            essay_text=payload.answer_text
+            essay_text=essay_text
         )
         db.add(response_row)
 
-    admin_response_row = AdminHomeworkExamResponseWriting(
-        student_id=student.student_id,
-        center_code=student.center_code,
-        homework_exam_id=attempt.homework_id,
-        homework_attempt_id=attempt.id,
-        topic=topic,
-        writing_type=payload.writing_type,
-        question_text=homework.question_text if homework else None,
-        essay_text=payload.answer_text,
-        word_count=len(payload.answer_text.split()) if payload.answer_text else 0,
-        attempt_completed_at=attempt.completed_at,
+    admin_response_row = (
+        db.query(AdminHomeworkExamResponseWriting)
+        .filter(AdminHomeworkExamResponseWriting.homework_attempt_id == attempt.id)
+        .first()
     )
-
-    db.add(admin_response_row)
+    if not admin_response_row:
+        admin_response_row = AdminHomeworkExamResponseWriting(
+            student_id=student.student_id,
+            center_code=student.center_code,
+            homework_exam_id=attempt.homework_id,
+            homework_attempt_id=attempt.id,
+            topic=topic,
+            writing_type=payload.writing_type,
+            question_text=homework.question_text if homework else None,
+            essay_text=essay_text,
+            word_count=len(essay_text.split()),
+            attempt_completed_at=attempt.completed_at,
+        )
+        db.add(admin_response_row)
+    writing_type = admin_response_row.writing_type or payload.writing_type
 
     # --------------------------------------------------
     # 🔥 COMMIT BEFORE AI (CRITICAL DIFFERENCE)
@@ -86538,9 +86550,6 @@ def submit_homework_writing(
     # --------------------------------------------------
     # 6️⃣ AI Evaluation (SAFE VERSION)
     # --------------------------------------------------
-    evaluation = None
-    writing_score = 0
-    band = "Pending"
     readiness_bands = f"""
     - 22–25: Strong {exam_short_name} standard – very competitive
     - 18–21: On track for {exam_short_name} with minor improvements
@@ -86551,127 +86560,69 @@ def submit_homework_writing(
     print("🤖 STARTING AI EVALUATION")
     print(f"   attempt_id={attempt.id}")
     print(f"   homework_id={attempt.homework_id}")
+    prompt = f"""
+    You are an expert {exam_label} writing marker.
+    
+    CRITICAL OUTPUT RULES (MUST FOLLOW EXACTLY):
+    - Respond with ONLY a valid JSON object
+    - Do NOT include markdown, headings, emojis, numbering symbols, or formatting characters
+    - Do NOT include explanations, notes, or extra text outside the JSON
+    - Do NOT include triple backticks or language tags
+    - Output must be directly parsable using json.loads()
+    - Use double quotes for all JSON keys and string values
+    
+    TASK:
+    Assess the student's writing response strictly according to {exam_label} writing standards.
+    
+    WRITING TYPE:
+    {writing_type}
+    
+    SCORING CRITERIA (TOTAL 25 MARKS):
+    Each category is scored out of 5.
+    
+    1. Audience, Purpose and Form
+    2. Ideas and Content
+    3. Structure and Organisation
+    4. Language and Vocabulary
+    5. Grammar, Spelling and Punctuation
+    
+    READINESS BAND:
+    {readiness_bands}
+    
+    {WRITING_JSON_FORMAT}
+    
+    Writing prompt:
+    {homework.question_text}
+    
+    Student response:
+    {essay_text}
+    """
+
     try:
-        #come here123
-        prompt = f"""
-        You are an expert {exam_label} writing marker.
-        
-        CRITICAL OUTPUT RULES (MUST FOLLOW EXACTLY):
-        - Respond with ONLY a valid JSON object
-        - Do NOT include markdown, headings, emojis, numbering symbols, or formatting characters
-        - Do NOT include explanations, notes, or extra text outside the JSON
-        - Do NOT include triple backticks or language tags
-        - Output must be directly parsable using json.loads()
-        - Use double quotes for all JSON keys and string values
-        
-        TASK:
-        Assess the student's writing response strictly according to {exam_label} writing standards.
-        
-        WRITING TYPE:
-        {payload.writing_type}
-        
-        SCORING CRITERIA (TOTAL 25 MARKS):
-        Each category is scored out of 5.
-        
-        1. Audience, Purpose and Form
-        2. Ideas and Content
-        3. Structure and Organisation
-        4. Language and Vocabulary
-        5. Grammar, Spelling and Punctuation
-        
-        READINESS BAND:
-        {readiness_bands}
-        
-        REQUIRED JSON RESPONSE FORMAT:
-        - overall_score
-        - selective_readiness_band
-        - categories
-        - teacher_feedback
-        
-        Writing prompt:
-        {homework.question_text}
-        
-        Student response:
-        {payload.answer_text}
-        """
-        
-
-        response = client.responses.create(
-            model="gpt-4o-mini",
-            input=prompt,
-            temperature=0.4
+        evaluation = mark_writing(
+            lambda: ask_ai_to_mark_writing(prompt),
+            exam_short_name
         )
-
-        print("🤖 AI RESPONSE RECEIVED")
-        print(f"   attempt_id={attempt.id}")
-        print(f"   ai_text_exists={bool(response.output_text)}")
-
-        ai_text = response.output_text
-        
-
-        if ai_text:
-            evaluation = json.loads(ai_text)
-            evaluation = normalize_homework_evaluation_structure(evaluation)
-            print("✅ AI JSON PARSED SUCCESSFULLY")
-            print(f"   attempt_id={attempt.id}")
-            print(f"   evaluation_keys={list(evaluation.keys())}")
-            
-            # 🔁 NORMALIZE TO EXAM FORMAT (FINAL FIXED VERSION)
-            # --------------------------------------------------
-            if "evaluation" in evaluation:
-                raw = evaluation["evaluation"]
-            
-                evaluation = {
-                    "overall_score": int(raw.get("overall_score", 0)),
-                    "selective_readiness_band": "Pending",
-                    "categories": {
-                        "audience_purpose_form": {
-                            "score": raw.get("score", 0),
-                            "strengths": raw.get("strengths", []),
-                            "improvements": raw.get("areas_for_improvement", [])
-                        },
-                        "ideas_content": {"score": 0, "strengths": [], "improvements": []},
-                        "structure_organisation": {"score": 0, "strengths": [], "improvements": []},
-                        "language_vocabulary": {"score": 0, "strengths": [], "improvements": []},
-                        "grammar_spelling_punctuation": {"score": 0, "strengths": [], "improvements": []}
-                    },
-                    "teacher_feedback": raw.get("overall_assessment", "")
-                }
-            
-            # ✅ ALWAYS ensure categories exist (NOT elif)
-            if not evaluation.get("categories"):
-                evaluation["categories"] = {
-                    "audience_purpose_form": {"score": 0, "strengths": [], "improvements": []},
-                    "ideas_content": {"score": 0, "strengths": [], "improvements": []},
-                    "structure_organisation": {"score": 0, "strengths": [], "improvements": []},
-                    "language_vocabulary": {"score": 0, "strengths": [], "improvements": []},
-                    "grammar_spelling_punctuation": {"score": 0, "strengths": [], "improvements": []}
-                }
-
-    except Exception as e:
-        print("❌ AI FAILED")
-        print(f"   attempt_id={attempt.id}")
-        print(f"   error_type={type(e).__name__}")
-        print(f"   error={str(e)}")
-
-    # --------------------------------------------------
-    # 7️⃣ Fallback (MANDATORY)
-    # --------------------------------------------------
-    if not evaluation:
-        evaluation = {
-            "overall_score": 0,
-            "selective_readiness_band": "Pending",
-            "categories": {
-                "audience_purpose_form": {"score": 0, "strengths": [], "improvements": []},
-                "ideas_content": {"score": 0, "strengths": [], "improvements": []},
-                "structure_organisation": {"score": 0, "strengths": [], "improvements": []},
-                "language_vocabulary": {"score": 0, "strengths": [], "improvements": []},
-                "grammar_spelling_punctuation": {"score": 0, "strengths": [], "improvements": []}
-            },
-            "teacher_feedback": "Evaluation pending"
+    except MarkingError:
+        return {
+            "message": "Your writing is saved but has not been marked yet",
+            "homework_id": attempt.homework_id,
+            "writing_score": None,
+            "marking_pending": True
         }
-    writing_score = int(evaluation.get("overall_score") or 0)
-    band = evaluation.get("selective_readiness_band", "Pending")
+
+    # Another submission may have finished marking the same essay meanwhile.
+    db.refresh(attempt, with_for_update=True)
+    if attempt.report_json:
+        return {
+            "message": "Homework submitted",
+            "homework_id": attempt.homework_id,
+            "writing_score": attempt.report_json.get("overall_score")
+        }
+
+    writing_score = evaluation["overall_score"]
+    band = evaluation["selective_readiness_band"]
+
     # --------------------------------------------------
     # 8️⃣ Store results (LIKE EXAM)
     # --------------------------------------------------
@@ -86703,10 +86654,10 @@ def submit_homework_writing(
     
             topic=topic,
             question_text=homework.question_text if homework else None,
-            writing_type=payload.writing_type,
+            writing_type=writing_type,
     
-            essay_text=payload.answer_text,
-            word_count=len(payload.answer_text.split()) if payload.answer_text else 0,
+            essay_text=essay_text,
+            word_count=len(essay_text.split()),
     
             writing_score=writing_score,
             readiness_band=band,
@@ -86802,6 +86753,14 @@ def submit_writing_exam(
         .order_by(StudentExamWriting.started_at.desc())
         .first()
     )
+    if not exam_state:
+        # The essay was saved but the AI could not mark it: mark it now.
+        exam_state = get_unmarked_writing(
+            db, student, StudentExamWriting, StudentWritingSnapshot
+        )
+
+    marking_again = exam_state is not None and exam_state.completed_at is not None
+    essay_text = exam_state.answer_text if marking_again else payload.answer_text
     print("🔍 Fetching exam topic...")
     if not exam_state:
         print("❌ No active writing exam found for student_id:", student_id)
@@ -86853,7 +86812,7 @@ def submit_writing_exam(
     print("💾 Saving student answer...")
     print("✏️ Essay length:", len(payload.answer_text or ""))
 
-    clean_text = (payload.answer_text or "").strip()
+    clean_text = (essay_text or "").strip()
     word_count = len(clean_text.split())
     
     # --------------------------------------------------
@@ -86874,7 +86833,20 @@ def submit_writing_exam(
             exam_attempt_id=exam_state.id,
         )
         db.add(writing_response)
-    
+
+    # --------------------------------------------------
+    # Save the essay before the AI marks it, so it cannot be lost
+    # --------------------------------------------------
+    if not marking_again:
+        exam_state.answer_text = essay_text or ""
+        exam_state.completed_at = datetime.now(timezone.utc)
+    writing_response.essay_text = essay_text or ""
+    writing_response.topic = topic
+    writing_response.question_text = generated_exam.question_text if generated_exam else ""
+    writing_response.writing_type = payload.writing_type or writing_response.writing_type
+    writing_response.word_count = word_count
+    db.commit()
+
     # --------------------------------------------------
     # STRICT EMPTY / LOW-EFFORT CHECK (IMPROVED)
     # --------------------------------------------------
@@ -86923,7 +86895,7 @@ def submit_writing_exam(
     - DO NOT reward minimal or empty responses under any circumstances.
     
     WRITING TYPE:
-    {payload.writing_type}
+    {writing_response.writing_type}
     
     EVALUATION REQUIREMENT:
     You MUST evaluate the response according to the required writing type.
@@ -87010,7 +86982,7 @@ def submit_writing_exam(
     {generated_exam.question_text}
     
     Student response:
-    {payload.answer_text}
+    {essay_text}
     """
     is_low_quality = word_count < 5
 
@@ -87031,95 +87003,32 @@ def submit_writing_exam(
         writing_score = 0
     
     else:
-        response = client.responses.create(
-            model="gpt-4o-mini",
-            input=prompt,
-            temperature=0.4
-        )
-    
-        ai_result = response.output_text
-        evaluation = json.loads(ai_result)
-    
-        writing_score = int(evaluation.get("overall_score", 0))
-    
-    
-    # ✅ SAFE: use evaluation directly (no ai_result dependency)
-    categories = evaluation.get("categories", {})
-    band = evaluation.get("selective_readiness_band")
-    exam_state.answer_text = payload.answer_text
-    exam_state.completed_at = datetime.now(timezone.utc)
-    print("📝 Saving writing response...")
-     
-    writing_response.essay_text = payload.answer_text
-    writing_response.topic = topic
-    writing_response.question_text = generated_exam.question_text if generated_exam else ""
-    writing_response.writing_type = payload.writing_type
-    writing_response.word_count = word_count    
-    # --------------------------------------------------
-    # 4️⃣ Parse AI response
-    # --------------------------------------------------
-    print("🧪 Validating evaluation structure...")
-
-    try:
-        
-        
-
-        writing_score = int(evaluation.get("overall_score", 0))
-        
-        categories = evaluation.get("categories", {})
-        band = evaluation.get("selective_readiness_band")
-        
-
-        EXPECTED_BANDS = {
-            range(22, 26): f"Strong {exam_short_name} standard – very competitive",
-            range(18, 22): f"On track for {exam_short_name} with minor improvements",
-            range(14, 18): f"Developing – {exam_short_name} readiness needs strengthening",
-            range(10, 14): f"Below {exam_short_name} standard – significant improvement needed",
-            range(0, 10): f"Well below {exam_short_name} standard at this stage",
-        }
-        
-        expected_band = None
-        for score_range, label in EXPECTED_BANDS.items():
-            if writing_score in score_range:
-                expected_band = label
-                break
-        
-        if band != expected_band:
-            raise HTTPException(
-                status_code=500,
-                detail=f"Readiness band mismatch: expected '{expected_band}', got '{band}'"
+        try:
+            evaluation = mark_writing(
+                lambda: ask_ai_to_mark_writing(prompt),
+                exam_short_name
             )
+        except MarkingError:
+            return {
+                "message": "Your writing is saved but has not been marked yet",
+                "exam_id": exam_state.exam_id,
+                "writing_score": None,
+                "marking_pending": True
+            }
 
-        required_categories = [
-            "audience_purpose_form",
-            "ideas_content",
-            "structure_organisation",
-            "language_vocabulary",
-            "grammar_spelling_punctuation"
-        ]
-        
-        # ✅ HARD STRUCTURE VALIDATION (CRITICAL)
-        for key in required_categories:
-            cat = categories.get(key)
-        
-            if not isinstance(cat, dict):
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"Invalid category format: {key}"
-                )
-        
-            if not all(field in cat for field in ["score", "strengths", "improvements"]):
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"Category missing required fields: {key}"
-                )
-        
-            if not isinstance(cat["strengths"], list) or not isinstance(cat["improvements"], list):
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"Category fields must be arrays: {key}"
-                )
+    # Another submission may have finished marking the same essay meanwhile.
+    db.refresh(exam_state, with_for_update=True)
+    if exam_state.ai_evaluation_json:
+        return {
+            "message": "Writing exam submitted successfully",
+            "exam_id": exam_state.exam_id,
+            "writing_score": exam_state.ai_score
+        }
 
+    writing_score = evaluation["overall_score"]
+    categories = evaluation["categories"]
+    band = evaluation["selective_readiness_band"]
+    try:
         exam_state.ai_evaluation_json = evaluation
         exam_state.ai_score = writing_score       
         # Save performance snapshot in response table
@@ -87135,9 +87044,9 @@ def submit_writing_exam(
         
             topic=topic,
             question_text=generated_exam.question_text,
-            writing_type=payload.writing_type,
+            writing_type=writing_response.writing_type,
         
-            essay_text=payload.answer_text,
+            essay_text=essay_text or "",
             word_count=word_count,
         
             writing_score=writing_score,
@@ -87168,13 +87077,11 @@ def submit_writing_exam(
 
 
     except Exception as e:
-        print("❌ Failed to parse AI response as JSON")
-        print("❌ Raw AI text was:")
-        
+        print("❌ Failed to store the writing result")
         print("❌ Exception:", str(e))
         raise HTTPException(
             status_code=500,
-            detail="Invalid AI evaluation format"
+            detail="Could not store the writing result"
         )
 
     # --------------------------------------------------
@@ -87284,6 +87191,9 @@ def submit_writing_exam(
             school_guidance_level=guidance_text,
             summary_notes=f"Writing score: {writing_score}/25"
         )
+        if marking_again:
+            # Reports are grouped by the day the exam was sat.
+            admin_report.created_at = exam_state.completed_at
 
         db.add(admin_report)
         db.flush()
