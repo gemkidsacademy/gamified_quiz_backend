@@ -160,7 +160,7 @@ print("PGDATABASE:", os.environ.get("PGDATABASE"))
 if not DATABASE_URL:
     raise Exception("❌ DATABASE_URL must be explicitly set")
 
-print("✅ Connecting to DATABASE_URL:", DATABASE_URL)
+print("✅ DATABASE_URL is set")
 
 engine = create_engine(DATABASE_URL)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
