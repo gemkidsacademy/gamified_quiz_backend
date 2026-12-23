@@ -1,5 +1,6 @@
-"""Passwords and keys must not be written to the server logs."""
+"""Passwords and keys must not be in the code or in the server logs."""
 import ast
+import re
 from pathlib import Path
 
 MAIN = Path(__file__).resolve().parents[1] / "main.py"
@@ -72,3 +73,21 @@ def test_the_check_itself():
 
 def test_main_does_not_log_secrets():
     assert logged_secrets(MAIN.read_text(encoding="utf-8")) == []
+
+
+# A password typed into code or a comment, such as PGPASSWORD=abc123 or
+# postgresql://user:abc123@host. Names in braces are filled in at run time.
+WRITTEN_PASSWORD = re.compile(
+    r"PGPASSWORD=[A-Za-z0-9]{8,}|postgres(?:ql)?://[^\s:'\"{}]+:[^\s@'\"{}]{8,}@"
+)
+
+
+def test_the_written_password_check_itself():
+    assert WRITTEN_PASSWORD.search("# PGPASSWORD=" + "x" * 20 + " psql")
+    assert WRITTEN_PASSWORD.search("postgresql://me:" + "x" * 20 + "@db.example/app")
+    assert not WRITTEN_PASSWORD.search("postgresql://{user}:{password}@{host}")
+
+
+def test_main_has_no_written_password():
+    lines = MAIN.read_text(encoding="utf-8").splitlines()
+    assert [n for n, line in enumerate(lines, 1) if WRITTEN_PASSWORD.search(line)] == []

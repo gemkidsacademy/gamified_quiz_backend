@@ -147,7 +147,7 @@ pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 GLOBAL_IMAGE_MAP = {}
 
 # ---------------------------
-# Database Setup PGUSER,PGPASSWORD,PGHOST,PGPORT,PGDATABASE rewrite "" using PGPASSWORD=lgZmFsBTApVPJIyTegBttTLfdWnvccHj psql -h metro.proxy.rlwy.net -U postgres -p 31631 -d railway
+# Database Setup
 # ---------------------------
 DATABASE_URL = os.getenv("DATABASE_URL")
 # Confirm connection details
