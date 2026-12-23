@@ -9,15 +9,46 @@ from twilio.rest import Client
 import time
 from datetime import datetime, timedelta, time as datetime_time
 from zoneinfo import ZoneInfo
-SYDNEY_TZ = ZoneInfo("Australia/Sydney")
-from academy_time import DEFAULT_TIMEZONE, local_now, interview_has_started
+from academy_time import (
+    DEFAULT_TIMEZONE,
+    interview_has_started,
+    local_date,
+    local_now,
+    local_today,
+    resolve_timezone,
+    sql_local_date,
+    to_local,
+)
 
 
 def get_center_time_zone(db, center_code):
     """The centre's IANA timezone (Center.time_zone), e.g. Australia/Sydney.
     Falls back to DEFAULT_TIMEZONE when the centre or its timezone is missing."""
-    center = db.query(Center).filter(Center.center_code == center_code).first()
+    center = (
+        db.query(Center)
+        .filter(
+            func.upper(func.trim(Center.center_code))
+            == (center_code or "").strip().upper()
+        )
+        .first()
+    )
     return (center.time_zone if center and center.time_zone else DEFAULT_TIMEZONE)
+
+
+def get_student_time_zone(db, student_id):
+    """The IANA timezone of a student's centre, from the external student ID
+    (e.g. Gem002). Falls back to DEFAULT_TIMEZONE like get_center_time_zone."""
+    row = (
+        db.query(Student.center_code)
+        .filter(func.lower(Student.student_id) == (student_id or "").strip().lower())
+        .first()
+    )
+    return get_center_time_zone(db, row.center_code if row else None)
+
+
+def center_zone(db, center_code):
+    """get_center_time_zone as a ZoneInfo, for datetime.now(...)."""
+    return resolve_timezone(get_center_time_zone(db, center_code))
 
 
 def center_now(db, center_code):
@@ -1132,12 +1163,12 @@ def scheduler_job():
             # ------------------------------------
 
             local_now = datetime.now(
-                ZoneInfo(configuration.timezone)
+                center_zone(db, configuration.center_code)
             )
             today = local_now.strftime("%A").lower()
 
             print(f"Local Time : {local_now}")
-            print(f"Timezone   : {configuration.timezone}")
+            print(f"Timezone   : {local_now.tzinfo}")
             print(f"Today      : {today}")
 
             # ------------------------------------
@@ -9914,8 +9945,10 @@ def generate_exam_questions_latest(
     class_year,
     selected_date,
     class_name,
-    subject
+    subject,
+    center_code=None
 ):
+    center_tz = get_center_time_zone(db, center_code)
     print("\n" + "=" * 70)
     print("🚀 GENERATE EXAM QUESTIONS (LATEST)")
     print("=" * 70)
@@ -9988,9 +10021,7 @@ def generate_exam_questions_latest(
 
             Question.class_year == class_year,
 
-            func.date(
-                Question.created_at
-            ) == parsed_date,
+            sql_local_date(Question.created_at, center_tz) == parsed_date,
 
             Question.is_used == False
         )
@@ -10936,7 +10967,10 @@ def get_gamified_quiz_for_management(
         "activity_type": quiz.activity_type,
         "topic": quiz.topic,
         "generated_at": (
-            quiz.generated_at.isoformat()
+            to_local(
+                quiz.generated_at,
+                get_center_time_zone(db, center_code),
+            ).replace(tzinfo=None).isoformat()
             if quiz.generated_at
             else None
         ),
@@ -11012,7 +11046,10 @@ def get_latest_gamified_quiz(
         "activity_type": quiz.activity_type,
         "topic": quiz.topic,
         "generated_at": (
-            quiz.generated_at.isoformat()
+            to_local(
+                quiz.generated_at,
+                get_center_time_zone(db, center_code),
+            ).replace(tzinfo=None).isoformat()
             if quiz.generated_at
             else None
         ),
@@ -11119,6 +11156,7 @@ def get_homework_report_dates(
     subject: str = "",
     db: Session = Depends(get_db),
 ):
+    center_tz = get_center_time_zone(db, center_code)
     # --------------------------------------------------
     # 1. Verify student belongs to the requested center
     # --------------------------------------------------
@@ -11332,7 +11370,7 @@ def get_homework_report_dates(
         "dates": [
             {
                 "homework_attempt_id": attempt.id,
-                "date": attempt.completed_at,
+                "date": to_local(attempt.completed_at, center_tz),
             }
             for attempt in attempts
         ]
@@ -11347,6 +11385,7 @@ def get_class_homework_report_dates(
     subject: str = "",
     db: Session = Depends(get_db),
 ):
+    center_tz = get_center_time_zone(db, center_code)
     center_code = center_code.strip()
     class_name = class_name.strip()
     class_year = class_year.strip()
@@ -11384,7 +11423,7 @@ def get_class_homework_report_dates(
             return {
                 "dates": [
                     {
-                        "date": homework.created_at.date().isoformat()
+                        "date": local_date(homework.created_at, center_tz).isoformat()
                     }
                 ]
             }
@@ -11572,7 +11611,7 @@ def get_class_homework_report_dates(
                     "language_conventions",
                 ):
                     completed_dates.add(
-                        attempt.exam.created_at.date().isoformat()
+                        local_date(attempt.exam.created_at, center_tz).isoformat()
                     )
                 elif subject.lower() == "writing":
                     homework = (
@@ -11584,12 +11623,12 @@ def get_class_homework_report_dates(
                     )
                     if homework and homework.created_at:
                         completed_dates.add(
-                            homework.created_at.date().isoformat()
+                            local_date(homework.created_at, center_tz).isoformat()
                         )
                 elif subject.lower() == "thinking_skills":
                     if attempt.homework_exam and attempt.homework_exam.created_at:
                         completed_dates.add(
-                            attempt.homework_exam.created_at.date().isoformat()
+                            local_date(attempt.homework_exam.created_at, center_tz).isoformat()
                         )
                 elif subject.lower() == "mathematical_reasoning":
                     homework = (
@@ -11601,11 +11640,11 @@ def get_class_homework_report_dates(
                     )
                     if homework and homework.created_at:
                         completed_dates.add(
-                            homework.created_at.date().isoformat()
+                            local_date(homework.created_at, center_tz).isoformat()
                         )
                 else:
                     completed_dates.add(
-                        attempt.completed_at.date().isoformat()
+                        local_date(attempt.completed_at, center_tz).isoformat()
                     )
 
     # --------------------------------------------------
@@ -11631,6 +11670,7 @@ def get_available_class_homework_report_dates(
     subject: str = "",
     db: Session = Depends(get_db),
 ):
+    center_tz = get_center_time_zone(db, center_code)
     center_code = center_code.strip()
     class_name = class_name.strip()
     class_year = class_year.strip()
@@ -11661,7 +11701,7 @@ def get_available_class_homework_report_dates(
         for exam in exams:
             if exam.created_at:
                 available_dates[
-                    exam.created_at.date().isoformat()
+                    local_date(exam.created_at, center_tz).isoformat()
                 ] = exam.id
     elif (
         subject == "mathematical_reasoning"
@@ -11687,7 +11727,7 @@ def get_available_class_homework_report_dates(
         for exam in exams:
             if exam.created_at:
                 available_dates[
-                    exam.created_at.date().isoformat()
+                    local_date(exam.created_at, center_tz).isoformat()
                 ] = exam.id
     # --------------------------------------------------
     # NAPLAN Numeracy
@@ -11707,7 +11747,7 @@ def get_available_class_homework_report_dates(
         for exam in exams:
             if exam.created_at:
                 available_dates[
-                    exam.created_at.date().isoformat()
+                    local_date(exam.created_at, center_tz).isoformat()
                 ] = exam.id
 
     # --------------------------------------------------
@@ -11730,7 +11770,7 @@ def get_available_class_homework_report_dates(
         for exam in exams:
             if exam.created_at:
                 available_dates[
-                    exam.created_at.date().isoformat()
+                    local_date(exam.created_at, center_tz).isoformat()
                 ] = exam.id
 
     elif subject == "reading_comprehension" and class_name.lower() == "selective":
@@ -11748,7 +11788,7 @@ def get_available_class_homework_report_dates(
         for exam in exams:
             if exam.created_at:
                 available_dates[
-                    exam.created_at.date().isoformat()
+                    local_date(exam.created_at, center_tz).isoformat()
                 ] = exam.id
     # --------------------------------------------------
     # OC Reading
@@ -11773,7 +11813,7 @@ def get_available_class_homework_report_dates(
         for exam in exams:
             if exam.created_at:
                 available_dates[
-                    exam.created_at.date().isoformat()
+                    local_date(exam.created_at, center_tz).isoformat()
                 ] = exam.id
     # --------------------------------------------------
     # NAPLAN Reading
@@ -11793,7 +11833,7 @@ def get_available_class_homework_report_dates(
         for exam in exams:
             if exam.created_at:
                 available_dates[
-                    exam.created_at.date().isoformat()
+                    local_date(exam.created_at, center_tz).isoformat()
                 ] = exam.id
     # --------------------------------------------------
     # NAPLAN Writing
@@ -11819,7 +11859,7 @@ def get_available_class_homework_report_dates(
         for exam in exams:
             if exam.created_at:
                 available_dates[
-                    exam.created_at.date().isoformat()
+                    local_date(exam.created_at, center_tz).isoformat()
                 ] = exam.id
     # --------------------------------------------------
     # Writing
@@ -11847,7 +11887,7 @@ def get_available_class_homework_report_dates(
         for exam in exams:
             if exam.created_at:
                 available_dates[
-                    exam.created_at.date().isoformat()
+                    local_date(exam.created_at, center_tz).isoformat()
                 ] = exam.id
 
     # --------------------------------------------------
@@ -11868,7 +11908,7 @@ def get_available_class_homework_report_dates(
         for exam in exams:
             if exam.created_at:
                 available_dates[
-                    exam.created_at.date().isoformat()
+                    local_date(exam.created_at, center_tz).isoformat()
                 ] = exam.id
 
     # --------------------------------------------------
@@ -11896,7 +11936,7 @@ def get_available_class_homework_report_dates(
         for exam in exams:
             if exam.created_at:
                 available_dates[
-                    exam.created_at.date().isoformat()
+                    local_date(exam.created_at, center_tz).isoformat()
                 ] = exam.id
 
     elif (
@@ -11919,7 +11959,7 @@ def get_available_class_homework_report_dates(
         for exam in exams:
             if exam.created_at:
                 available_dates[
-                    exam.created_at.date().isoformat()
+                    local_date(exam.created_at, center_tz).isoformat()
                 ] = exam.id
 
     return {
@@ -12723,6 +12763,8 @@ def get_notifications(
 
     return {
         "status": "success",
+        # Lets the page work out "today" at the centre, not on the device.
+        "center_time_zone": get_center_time_zone(db, center_code),
         "notifications": [
             {
                 "id": notification.id,
@@ -14327,7 +14369,7 @@ def get_parent_teacher_interview_teacher_allocations(
 ):
     center_code = center_code.strip()
     print("=== DATE DEBUG ===")
-    print("Database current date:", db.query(func.current_date()).scalar())
+    print("Centre current date:", center_today(db, center_code))
     print("=== TEACHER ALLOCATIONS DEBUG ===")
     print("center_code received:", repr(center_code))
     print("teacher_id received:", repr(teacher_id))
@@ -14400,7 +14442,7 @@ def get_parent_teacher_interview_teacher_allocations(
             Class.center_code == center_code,
             ClassYearExamModule.center_code == center_code,
             ParentTeacherInterviewEvent.center_code == center_code,
-            ParentTeacherInterviewEvent.event_date >= func.current_date()
+            ParentTeacherInterviewEvent.event_date >= center_today(db, center_code)
         )
         .group_by(
             ParentTeacherInterviewTeacherAllocation.id,
@@ -16731,7 +16773,7 @@ def submit_homework_support_response(
         )
 
     local_now = datetime.now(
-        ZoneInfo(scheduler_configuration.timezone)
+        center_zone(db, scheduler_configuration.center_code)
     )
 
     current_date = local_now.date()
@@ -17131,7 +17173,7 @@ def get_homework_support_time_slots(
         )
 
     local_now = datetime.now(
-        ZoneInfo(scheduler_configuration.timezone)
+        center_zone(db, scheduler_configuration.center_code)
     )
 
     current_date = local_now.date()
@@ -17409,7 +17451,7 @@ def get_homework_support_admin_weeks(
         )
 
     local_now = datetime.now(
-        ZoneInfo(scheduler_configuration.timezone)
+        center_zone(db, scheduler_configuration.center_code)
     )
 
     current_date = local_now.date()
@@ -17596,7 +17638,7 @@ def get_homework_support_admin_responses(
         )
 
     local_now = datetime.now(
-        ZoneInfo(scheduler_configuration.timezone)
+        center_zone(db, scheduler_configuration.center_code)
     )
 
     current_date = local_now.date()
@@ -18100,7 +18142,7 @@ def get_homework_support_parent_dashboard(
         )
 
     local_now = datetime.now(
-        ZoneInfo(scheduler_configuration.timezone)
+        center_zone(db, scheduler_configuration.center_code)
     )
 
     current_date = local_now.date()
@@ -18110,7 +18152,7 @@ def get_homework_support_parent_dashboard(
     print(f"[HOMEWORK DEBUG] Parent email: {parent_email}")
     print(f"[HOMEWORK DEBUG] Student: {student.student_id}")
     print(f"[HOMEWORK DEBUG] Center: {student.center_code}")
-    print(f"[HOMEWORK DEBUG] Timezone: {scheduler_configuration.timezone}")
+    print(f"[HOMEWORK DEBUG] Timezone: {local_now.tzinfo}")
     print(f"[HOMEWORK DEBUG] Local datetime: {local_now}")
     print(f"[HOMEWORK DEBUG] Local date: {current_date}")
     print(f"[HOMEWORK DEBUG] Active term ID: {active_term.id}")
@@ -18487,7 +18529,7 @@ def get_homework_support_parent_invitation(
         )
 
     local_now = datetime.now(
-        ZoneInfo(scheduler_configuration.timezone)
+        center_zone(db, scheduler_configuration.center_code)
     )
 
     current_datetime = local_now
@@ -20523,7 +20565,7 @@ def generate_gamified_quiz(
     # Calculate Current Session
     # --------------------------------------------------
 
-    today = date.today()
+    today = center_today(db, CENTER_CODE)
 
     days_since_start = (today - term.start_date).days
 
@@ -21140,14 +21182,12 @@ def guest_login_options(
         )
 
     # ------------------------------------
-    # Current Sydney Date
+    # Current date at the centre
     # ------------------------------------
 
-    sydney_now = datetime.now(
-        ZoneInfo("Australia/Sydney")
-    )
+    now_at_center = center_now(db, CENTER_CODE)
 
-    today = sydney_now.date()
+    today = now_at_center.date()
 
     if today < term.start_date or today > term.end_date:
 
@@ -21161,7 +21201,7 @@ def guest_login_options(
         days_since_start // 7
     ) + 1
 
-    class_day = sydney_now.strftime("%A")
+    class_day = now_at_center.strftime("%A")
 
     # ------------------------------------
     # Load Today's Available Quizzes
@@ -21279,17 +21319,15 @@ def guest_submit_quiz_answer(
             detail="No active academic term."
         )
 
-    sydney_now = datetime.now(
-        ZoneInfo("Australia/Sydney")
-    )
+    now_at_center = center_now(db, CENTER_CODE)
 
-    today = sydney_now.date()
+    today = now_at_center.date()
 
     current_session = (
         (today - term.start_date).days // 7
     ) + 1
 
-    class_day = sydney_now.strftime("%A")
+    class_day = now_at_center.strftime("%A")
 
     print(f"\nCurrent Session : {current_session}")
     print(f"Class Day       : {class_day}")
@@ -21580,11 +21618,9 @@ def get_current_guest_quiz(
     # Determine Current Session
     # --------------------------------------------------
 
-    sydney_now = datetime.now(
-        ZoneInfo("Australia/Sydney")
-    )
+    now_at_center = center_now(db, CENTER_CODE)
 
-    today = sydney_now.date()
+    today = now_at_center.date()
 
     if today < term.start_date or today > term.end_date:
 
@@ -21604,7 +21640,7 @@ def get_current_guest_quiz(
             detail="Current session is outside the academic term."
         )
 
-    class_day = sydney_now.strftime("%A")
+    class_day = now_at_center.strftime("%A")
 
     print("\nCurrent Session")
     print("--------------------------------")
@@ -22805,6 +22841,9 @@ def get_scheduler_run_details(
 
     print(f"Scheduler Run Detail Rows Found : {len(details)}")
 
+    center_tz = get_center_time_zone(
+        db, details[0].center_code if details else None
+    )
     response = []
 
     for row in details:
@@ -22824,7 +22863,10 @@ def get_scheduler_run_details(
             "status": row.status,
             "message": row.message,
             "created_at": (
-                row.created_at.isoformat()
+                to_local(
+                    row.created_at,
+                    center_tz,
+                ).replace(tzinfo=None).isoformat()
                 if row.created_at else None
             ),
         })
@@ -23617,7 +23659,7 @@ def get_current_gamified_quiz(
     # Determine Current Session
     # ------------------------------------
 
-    today = date.today()
+    today = center_today(db, student.center_code)
     days_since_start = (today - term.start_date).days
 
     if today < term.start_date or today > term.end_date:
@@ -23808,7 +23850,7 @@ def generate_weekly_quizzes(
         if run_date:
             today_date = run_date
         else:
-            today_date = datetime.today().date()
+            today_date = center_today(db, center_code)
 
         today_class_day = today_date.strftime("%A")
 
@@ -23817,20 +23859,13 @@ def generate_weekly_quizzes(
         # ------------------------------------
         # Create Scheduler Run Header
         # ------------------------------------
-        sydney_now = datetime.now(SYDNEY_TZ).replace(tzinfo=None)
-
-        print("===================================")
-        print("Sydney now :", sydney_now)
-        print("tzinfo     :", sydney_now.tzinfo)
-        print("===================================")
-
         scheduler_run = SchedulerRun(
             center_code=center_code,
             scheduler_trigger=scheduler_trigger,
             run_date=today_date,
             weekday=today_class_day,
             status="running",
-            started_at=sydney_now,
+            started_at=center_now(db, center_code),
         )
 
         db.add(scheduler_run)
@@ -23853,7 +23888,7 @@ def generate_weekly_quizzes(
 
             scheduler_run.status = "failed"
             scheduler_run.message = "Active academic term not found."
-            scheduler_run.completed_at = datetime.now(SYDNEY_TZ).replace(tzinfo=None)
+            scheduler_run.completed_at = center_now(db, center_code)
             db.commit()
 
             return {
@@ -23875,7 +23910,7 @@ def generate_weekly_quizzes(
 
             scheduler_run.status = "failed"
             scheduler_run.message = "Today is outside the active academic term."
-            scheduler_run.completed_at = datetime.now(SYDNEY_TZ).replace(tzinfo=None)
+            scheduler_run.completed_at = center_now(db, center_code)
 
             db.commit()
 
@@ -23901,7 +23936,7 @@ def generate_weekly_quizzes(
 
             scheduler_run.status = "failed"
             scheduler_run.message = "Current session is outside the configured term range."
-            scheduler_run.completed_at = datetime.now(SYDNEY_TZ).replace(tzinfo=None)
+            scheduler_run.completed_at = center_now(db, center_code)
 
             db.commit()
 
@@ -23944,7 +23979,7 @@ def generate_weekly_quizzes(
             scheduler_run.message = (
                 f"No configured classes found for the active term on {today_class_day}."
             )
-            scheduler_run.completed_at = datetime.now(SYDNEY_TZ).replace(tzinfo=None)
+            scheduler_run.completed_at = center_now(db, center_code)
 
             db.commit()
 
@@ -23975,7 +24010,7 @@ def generate_weekly_quizzes(
 
             scheduler_run.status = "failed"
             scheduler_run.message = "No enabled activity types found for the active term."
-            scheduler_run.completed_at = datetime.now(SYDNEY_TZ).replace(tzinfo=None)
+            scheduler_run.completed_at = center_now(db, center_code)
 
             db.commit()
 
@@ -24415,7 +24450,7 @@ def generate_weekly_quizzes(
         scheduler_run.skipped_missing_topic = skipped_missing_topic
         scheduler_run.skipped_existing_quiz = skipped_existing_quiz
         scheduler_run.failed_generations = failed_generation
-        scheduler_run.completed_at = datetime.now(SYDNEY_TZ).replace(tzinfo=None)
+        scheduler_run.completed_at = center_now(db, center_code)
 
         if failed_generation > 0 and generated_count == 0:
             scheduler_run.status = "failed"
@@ -24455,7 +24490,7 @@ def generate_weekly_quizzes(
         if scheduler_run is not None:
             scheduler_run.status = "failed"
             scheduler_run.message = f"Unexpected error: {str(e)}"
-            scheduler_run.completed_at = datetime.now(SYDNEY_TZ).replace(tzinfo=None)
+            scheduler_run.completed_at = center_now(db, center_code)
             db.commit()
 
         raise
@@ -24497,13 +24532,16 @@ def save_scheduler_configuration(
         "%H:%M"
     ).time()
 
+    # The centre's own timezone, whatever the page sent.
+    center_time_zone = get_center_time_zone(db, request.center_code)
+
     if configuration:
 
         configuration.scheduler_enabled = request.scheduler_enabled
 
         configuration.run_time = run_time
 
-        configuration.timezone = request.timezone
+        configuration.timezone = center_time_zone
 
         configuration.monday = request.monday
 
@@ -24535,7 +24573,7 @@ def save_scheduler_configuration(
 
         run_time=run_time,
 
-        timezone=request.timezone,
+        timezone=center_time_zone,
 
         monday=request.monday,
 
@@ -24567,6 +24605,7 @@ def load_scheduler_configuration(
     request: SchedulerConfigurationLoadRequest,
     db: Session = Depends(get_db)
 ):
+    center_time_zone = get_center_time_zone(db, request.center_code)
 
     configuration = (
 
@@ -24583,10 +24622,13 @@ def load_scheduler_configuration(
     if not configuration:
 
         return {
+            "center_time_zone": center_time_zone,
             "configuration": None
         }
 
     return {
+
+        "center_time_zone": center_time_zone,
 
         "configuration": {
 
@@ -24594,7 +24636,7 @@ def load_scheduler_configuration(
 
             "run_time": configuration.run_time.strftime("%H:%M"),
 
-            "timezone": configuration.timezone,
+            "timezone": center_time_zone,
 
             "monday": configuration.monday,
 
@@ -24619,6 +24661,7 @@ def list_activity_types(
     request: ActivityTypeListRequest,
     db: Session = Depends(get_db)
 ):
+    center_tz = get_center_time_zone(db, request.center_code)
     activities = (
         db.query(ActivityType)
         .filter(
@@ -24637,7 +24680,9 @@ def list_activity_types(
                 "term_name": activity.term_name,
                 "activity_name": activity.activity_name,
                 "is_enabled": activity.is_enabled,
-                "updated_at": activity.updated_at.strftime(
+                "updated_at": to_local(
+                    activity.updated_at, center_tz
+                ).strftime(
                     "%d %b %Y %I:%M %p"
                 ) if activity.updated_at else ""
             }
@@ -25982,8 +26027,10 @@ def add_center(
 def get_available_language_convention_batches(
     year: int,
     date: str,
+    center_code: str | None = None,
     db: Session = Depends(get_db),
 ):
+    center_tz = get_center_time_zone(db, center_code)
     print("\n" + "=" * 80)
     print("📦 AVAILABLE LANGUAGE CONVENTIONS BATCHES START")
     print("=" * 80)
@@ -26017,9 +26064,7 @@ def get_available_language_convention_batches(
                     )
                 ) == normalized_subject,
 
-                func.date(
-                    QuestionNumeracyLC.created_at
-                ) == date,
+                sql_local_date(QuestionNumeracyLC.created_at, center_tz) == date,
             )
             .all()
         )
@@ -26055,9 +26100,7 @@ def get_available_language_convention_batches(
                     )
                 ) == normalized_subject,
 
-                func.date(
-                    QuestionNumeracyLC.created_at
-                ) == date,
+                sql_local_date(QuestionNumeracyLC.created_at, center_tz) == date,
 
                 QuestionNumeracyLC.batch_id.isnot(None)
             )
@@ -26092,9 +26135,7 @@ def get_available_language_convention_batches(
                     )
                 ) == normalized_subject,
 
-                func.date(
-                    QuestionNumeracyLC.created_at
-                ) == date,
+                sql_local_date(QuestionNumeracyLC.created_at, center_tz) == date,
 
                 QuestionNumeracyLC.batch_id.isnot(None)
             )
@@ -26191,8 +26232,10 @@ def get_next_center_code(
 def get_available_naplan_reading_batches(
     year: int,
     date: str,
+    center_code: str | None = None,
     db: Session = Depends(get_db),
 ):
+    center_tz = get_center_time_zone(db, center_code)
     print("\n" + "=" * 80)
     print("📦 AVAILABLE NAPLAN READING BATCHES START")
     print("=" * 80)
@@ -26226,9 +26269,7 @@ def get_available_naplan_reading_batches(
                     )
                 ) == normalized_subject,
 
-                func.date(
-                    QuestionNaplanReading.created_at
-                ) == date,
+                sql_local_date(QuestionNaplanReading.created_at, center_tz) == date,
             )
             .all()
         )
@@ -26264,9 +26305,7 @@ def get_available_naplan_reading_batches(
                     )
                 ) == normalized_subject,
 
-                func.date(
-                    QuestionNaplanReading.created_at
-                ) == date,
+                sql_local_date(QuestionNaplanReading.created_at, center_tz) == date,
 
                 QuestionNaplanReading.batch_id.isnot(None)
             )
@@ -26301,9 +26340,7 @@ def get_available_naplan_reading_batches(
                     )
                 ) == normalized_subject,
 
-                func.date(
-                    QuestionNaplanReading.created_at
-                ) == date,
+                sql_local_date(QuestionNaplanReading.created_at, center_tz) == date,
 
                 QuestionNaplanReading.batch_id.isnot(None)
             )
@@ -26363,8 +26400,10 @@ def get_available_naplan_reading_batches(
 @app.get("/api/writing/upload-dates/{class_year}")
 def get_writing_upload_dates(
     class_year: str,
+    center_code: str | None = None,
     db: Session = Depends(get_db)
 ):
+    center_tz = get_center_time_zone(db, center_code)
     print("\n" + "=" * 70)
     print("📚 FETCH WRITING UPLOAD DATES")
     print("=" * 70)
@@ -26415,9 +26454,7 @@ def get_writing_upload_dates(
     # --------------------------------------------------
     results = (
         db.query(
-            func.date(
-                WritingQuestionBank.created_at
-            ).label("upload_date")
+            sql_local_date(WritingQuestionBank.created_at, center_tz).label("upload_date")
         )
         .filter(
             func.trim(
@@ -26428,9 +26465,7 @@ def get_writing_upload_dates(
         )
         .distinct()
         .order_by(
-            func.date(
-                WritingQuestionBank.created_at
-            ).desc()
+            sql_local_date(WritingQuestionBank.created_at, center_tz).desc()
         )
         .all()
     )
@@ -26460,6 +26495,7 @@ from sqlalchemy import String
 def get_available_reading_batches(
     class_year: str,
     date: str,
+    center_code: str | None = None,
     db: Session = Depends(get_db)
 ):
     """
@@ -26468,6 +26504,7 @@ def get_available_reading_batches(
     on a selected date.
     """
 
+    center_tz = get_center_time_zone(db, center_code)
     try:
 
         print("\n" + "=" * 70)
@@ -26516,9 +26553,7 @@ def get_available_reading_batches(
 
                 QuestionReading.batch_id.isnot(None),
 
-                func.date(
-                    QuestionReading.created_at
-                ) == date
+                sql_local_date(QuestionReading.created_at, center_tz) == date
 
             )
             .all()
@@ -26566,9 +26601,7 @@ def get_available_reading_batches(
 
                 QuestionReading.batch_id.isnot(None),
 
-                func.date(
-                    QuestionReading.created_at
-                ) == date
+                sql_local_date(QuestionReading.created_at, center_tz) == date
 
             )
             .distinct()
@@ -27745,8 +27778,10 @@ def delete_question(
 @app.get("/naplan/language-conventions/dates/{year}")
 def get_language_conventions_dates(
     year: int,
+    center_code: str | None = None,
     db: Session = Depends(get_db)
 ):
+    center_tz = get_center_time_zone(db, center_code)
     print("\n=== FETCH LANGUAGE CONVENTIONS DATES ===")
 
     print(f"📅 Requested Year: {year}")
@@ -27759,9 +27794,7 @@ def get_language_conventions_dates(
 
     results = (
         db.query(
-            func.date(
-                QuestionNumeracyLC.created_at
-            ).label("upload_date")
+            sql_local_date(QuestionNumeracyLC.created_at, center_tz).label("upload_date")
         )
         .filter(
             QuestionNumeracyLC.year == year,
@@ -27774,9 +27807,7 @@ def get_language_conventions_dates(
         )
         .distinct()
         .order_by(
-            func.date(
-                QuestionNumeracyLC.created_at
-            ).desc()
+            sql_local_date(QuestionNumeracyLC.created_at, center_tz).desc()
         )
         .all()
     )
@@ -27796,24 +27827,21 @@ def get_language_conventions_dates(
 @app.get("/naplan/numeracy/dates/{class_year}")
 def get_naplan_numeracy_dates(
     class_year: int,
+    center_code: str | None = None,
     db: Session = Depends(get_db)
 ):
+    center_tz = get_center_time_zone(db, center_code)
     try:
-        sydney_upload_date = func.date(
-            func.timezone(
-                "Australia/Sydney",
-                QuestionNumeracyLC.created_at
-            )
-        )
+        upload_date = sql_local_date(QuestionNumeracyLC.created_at, center_tz)
 
         dates = (
-            db.query(sydney_upload_date)
+            db.query(upload_date)
             .filter(
                 func.lower(QuestionNumeracyLC.subject) == "numeracy",
                 QuestionNumeracyLC.year == class_year
             )
             .distinct()
-            .order_by(sydney_upload_date.desc())
+            .order_by(upload_date.desc())
             .all()
         )
 
@@ -27838,12 +27866,14 @@ def get_naplan_numeracy_dates(
 @app.get("/api/exams/oc-reading-dates/{class_year}")
 def get_oc_reading_dates(
     class_year: str,
+    center_code: str | None = None,
     db: Session = Depends(get_db)
 ):
     """
     Return unique upload dates for OC Reading questions.
     """
 
+    center_tz = get_center_time_zone(db, center_code)
     print("\n" + "=" * 70)
     print("🚀 FETCH OC READING DATES")
     print("=" * 70)
@@ -27883,9 +27913,7 @@ def get_oc_reading_dates(
     # --------------------------------------------------
     dates = (
         db.query(
-            func.date(
-                QuestionReading.created_at
-            ).label("date")
+            sql_local_date(QuestionReading.created_at, center_tz).label("date")
         )
         .filter(
             func.lower(
@@ -27902,9 +27930,7 @@ def get_oc_reading_dates(
         )
         .distinct()
         .order_by(
-            func.date(
-                QuestionReading.created_at
-            ).desc()
+            sql_local_date(QuestionReading.created_at, center_tz).desc()
         )
         .all()
     )
@@ -27925,6 +27951,7 @@ def get_oc_reading_dates(
 @app.get("/api/exams/oc-mathematical-reasoning-dates/{class_year}")
 def get_oc_mathematical_reasoning_dates(
     class_year: str,
+    center_code: str | None = None,
     db: Session = Depends(get_db)
 ):
     """
@@ -27932,6 +27959,7 @@ def get_oc_mathematical_reasoning_dates(
     for OC Mathematical Reasoning questions.
     """
 
+    center_tz = get_center_time_zone(db, center_code)
     print("\n" + "=" * 70)
     print("🚀 FETCH OC MATHEMATICAL REASONING DATES")
     print("=" * 70)
@@ -27994,23 +28022,19 @@ def get_oc_mathematical_reasoning_dates(
 
     
     # --------------------------------------------------
-    # 3️⃣ Extract unique Sydney-local dates
+    # 3️⃣ Extract unique dates in the centre's timezone
     # --------------------------------------------------
-    sydney_date = func.date(
-        Question.created_at.op("AT TIME ZONE")(
-            "Australia/Sydney"
-        )
-    )
+    upload_date = sql_local_date(Question.created_at, center_tz)
 
     dates = (
-        db.query(sydney_date)
+        db.query(upload_date)
         .filter(
             func.lower(func.trim(Question.class_name)) == "oc",
             func.lower(func.trim(Question.subject)) == "mathematical reasoning",
             Question.class_year == parsed_year
         )
         .distinct()
-        .order_by(sydney_date.desc())
+        .order_by(upload_date.desc())
         .all()
     )
 
@@ -28032,6 +28056,7 @@ def get_oc_mathematical_reasoning_dates(
 def get_available_oc_reading_batches(
     class_year: str,
     date: str,
+    center_code: str | None = None,
     db: Session = Depends(get_db)
 ):
     """
@@ -28040,6 +28065,7 @@ def get_available_oc_reading_batches(
     on a selected date.
     """
 
+    center_tz = get_center_time_zone(db, center_code)
     try:
 
         # -----------------------------------------
@@ -28082,9 +28108,7 @@ def get_available_oc_reading_batches(
                 QuestionReading.batch_id.isnot(None),
 
                 # uploaded on selected date
-                func.date(
-                    QuestionReading.created_at
-                ) == date
+                sql_local_date(QuestionReading.created_at, center_tz) == date
 
             )
             .distinct()
@@ -29649,6 +29673,7 @@ def extract_year_number(year_str):
 def get_available_oc_mr_batches(
     class_year: str,
     date: str,
+    center_code: str | None = None,
     db: Session = Depends(get_db)
 ):
     """
@@ -29657,6 +29682,7 @@ def get_available_oc_mr_batches(
     uploaded on a selected date.
     """
 
+    center_tz = get_center_time_zone(db, center_code)
     try:
 
         # -----------------------------------------
@@ -29692,12 +29718,8 @@ def get_available_oc_mr_batches(
 
                 Question.batch_id.isnot(None),
 
-                # uploaded on selected Sydney date
-                func.date(
-                    Question.created_at.op("AT TIME ZONE")(
-                        "Australia/Sydney"
-                    )
-                ) == datetime.strptime(
+                # uploaded on selected date
+                sql_local_date(Question.created_at, center_tz) == datetime.strptime(
                     date,
                     "%Y-%m-%d"
                 ).date()
@@ -29743,6 +29765,7 @@ def get_available_oc_mr_batches(
 @app.get("/api/exams/oc-thinking-skills-dates/{class_year}")
 def get_oc_thinking_skills_dates(
     class_year: int,
+    center_code: str | None = None,
     db: Session = Depends(get_db)
 ):
     """
@@ -29750,6 +29773,7 @@ def get_oc_thinking_skills_dates(
     for OC Thinking Skills questions.
     """
 
+    center_tz = get_center_time_zone(db, center_code)
     print("\n" + "=" * 70)
     print("🚀 FETCH OC THINKING SKILLS AVAILABLE DATES")
     print("=" * 70)
@@ -29775,14 +29799,14 @@ def get_oc_thinking_skills_dates(
     print(f"\n📦 TOTAL MATCHING QUESTIONS: {len(matching_rows)}")
 
     dates = (
-        db.query(func.date(Question.created_at))
+        db.query(sql_local_date(Question.created_at, center_tz))
         .filter(
             func.lower(func.trim(Question.class_name)) == "oc",
             func.lower(func.trim(Question.subject)) == "thinking skills",
             Question.class_year == class_year
         )
         .distinct()
-        .order_by(func.date(Question.created_at).desc())
+        .order_by(sql_local_date(Question.created_at, center_tz).desc())
         .all()
     )
 
@@ -29804,8 +29828,10 @@ def get_oc_thinking_skills_dates(
 def get_available_mr_batches(
     class_year: str,
     date: str,
+    center_code: str | None = None,
     db: Session = Depends(get_db)
 ):
+    center_tz = get_center_time_zone(db, center_code)
     try:
 
         # -----------------------------------------
@@ -29827,7 +29853,7 @@ def get_available_mr_batches(
                 Question.batch_id.isnot(None),
 
                 # created on selected date
-                func.date(Question.created_at) == date
+                sql_local_date(Question.created_at, center_tz) == date
             )
             .distinct()
             .order_by(Question.batch_id.desc())
@@ -29857,8 +29883,10 @@ def get_available_mr_batches(
 @app.get("/api/available-MR-dates")
 def get_available_mr_dates(
     class_year: str = Query(...),
+    center_code: str | None = None,
     db: Session = Depends(get_db)
 ):
+    center_tz = get_center_time_zone(db, center_code)
     try:
         print("\n================ FETCH MR DATES =================")
         print(f"📥 Raw class_year: {class_year}")
@@ -29874,14 +29902,14 @@ def get_available_mr_dates(
         # 2️⃣ QUERY DISTINCT DATES
         # --------------------------------------------------
         dates_query = (
-            db.query(func.date(Question.created_at).label("date"))
+            db.query(sql_local_date(Question.created_at, center_tz).label("date"))
             .filter(
                 func.lower(func.trim(Question.class_name)) == "selective",
                 func.lower(func.trim(Question.subject)) == "mathematical reasoning",
                 Question.class_year == parsed_year
             )
             .distinct()
-            .order_by(func.date(Question.created_at).desc())
+            .order_by(sql_local_date(Question.created_at, center_tz).desc())
         )
 
         results = dates_query.all()
@@ -29907,8 +29935,10 @@ def get_available_mr_dates(
 @app.get("/api/available-thinking-dates")
 def get_available_thinking_dates(
     class_year: str = Query(...),
+    center_code: str | None = None,
     db: Session = Depends(get_db)
 ):
+    center_tz = get_center_time_zone(db, center_code)
     try:
         print("\n================ FETCH THINKING DATES =================")
         print(f"📥 Raw class_year: {class_year}")
@@ -29924,14 +29954,14 @@ def get_available_thinking_dates(
         # 2️⃣ FETCH DISTINCT DATES (WITH CLASS + SUBJECT FILTER)
         # --------------------------------------------------
         dates_query = (
-            db.query(func.date(Question.created_at).label("date"))
+            db.query(sql_local_date(Question.created_at, center_tz).label("date"))
             .filter(
                 func.lower(func.trim(Question.class_name)) == "selective",
                 func.lower(func.trim(Question.subject)) == "thinking skills",  # ✅ NEW
                 Question.class_year == parsed_year
             )
             .distinct()
-            .order_by(func.date(Question.created_at).desc())
+            .order_by(sql_local_date(Question.created_at, center_tz).desc())
         )
 
         results = dates_query.all()
@@ -29959,8 +29989,10 @@ def get_available_thinking_dates(
 @app.get("/api/available-thinking-dates-new")
 def get_available_thinking_dates(
     class_year: str = Query(...),
+    center_code: str | None = None,
     db: Session = Depends(get_db)
 ):
+    center_tz = get_center_time_zone(db, center_code)
     try:
         print("\n================ FETCH THINKING DATES =================")
         print(f"Raw class_year: {class_year}")
@@ -29970,20 +30002,12 @@ def get_available_thinking_dates(
             class_year.replace("Year", "").strip()
         )
 
-        # Convert the timestamp to Sydney local time
-        # before extracting its calendar date.
-        sydney_local_datetime = func.timezone(
-            "Australia/Sydney",
-            Question.created_at
-        )
-
-        sydney_local_date = func.date(
-            sydney_local_datetime
-        )
+        # The upload date in the centre's own timezone.
+        upload_date = sql_local_date(Question.created_at, center_tz)
 
         dates_query = (
             db.query(
-                sydney_local_date.label("date")
+                upload_date.label("date")
             )
             .filter(
                 func.lower(func.trim(Question.class_name))
@@ -29994,7 +30018,7 @@ def get_available_thinking_dates(
             )
             .distinct()
             .order_by(
-                sydney_local_date.desc()
+                upload_date.desc()
             )
         )
 
@@ -30002,7 +30026,7 @@ def get_available_thinking_dates(
         dates = [str(row.date) for row in results]
 
         print(f"Parsed class_year: {parsed_year}")
-        print(f"Sydney-local dates found: {dates}")
+        print(f"Upload dates found: {dates}")
         print("================ FETCH COMPLETE =================\n")
 
         return dates
@@ -30023,8 +30047,10 @@ def get_available_thinking_dates(
 @app.get("/api/available-reading-dates")
 def get_available_reading_dates(
     class_year: str = Query(...),
+    center_code: str | None = None,
     db: Session = Depends(get_db)
 ):
+    center_tz = get_center_time_zone(db, center_code)
     try:
         print(f"📥 Raw class_year: {class_year}")
 
@@ -30034,10 +30060,10 @@ def get_available_reading_dates(
         print(f"✅ Parsed class_year: {parsed_year}")
 
         dates_query = (
-            db.query(func.date(QuestionReading.created_at).label("date"))
+            db.query(sql_local_date(QuestionReading.created_at, center_tz).label("date"))
             .filter(QuestionReading.class_year == parsed_year)
             .distinct()
-            .order_by(func.date(QuestionReading.created_at).desc())
+            .order_by(sql_local_date(QuestionReading.created_at, center_tz).desc())
         )
 
         results = dates_query.all()
@@ -30077,6 +30103,7 @@ def generate_thinking_skills_exam_latest(
     batch_id = payload.get("batch_id")
 
     center_code = payload.get("center_code")
+    center_tz = get_center_time_zone(db, center_code)
 
     if not class_year:
 
@@ -30184,9 +30211,7 @@ def generate_thinking_skills_exam_latest(
             Question.class_year == class_year,
 
             # selected upload date
-            func.date(
-                Question.created_at
-            ) == selected_date,
+            sql_local_date(Question.created_at, center_tz) == selected_date,
 
             # selected upload batch
             Question.batch_id == batch_id
@@ -30638,6 +30663,7 @@ def get_topic_question_counts(
 def get_available_oc_thinking_batches(
     class_year: str,
     date: str,
+    center_code: str | None = None,
     db: Session = Depends(get_db)
 ):
     """
@@ -30645,6 +30671,7 @@ def get_available_oc_thinking_batches(
     questions uploaded on a selected date.
     """
 
+    center_tz = get_center_time_zone(db, center_code)
     try:
 
         # -----------------------------------------
@@ -30681,9 +30708,7 @@ def get_available_oc_thinking_batches(
                 Question.batch_id.isnot(None),
 
                 # uploaded on selected date
-                func.date(
-                    Question.created_at
-                ) == date
+                sql_local_date(Question.created_at, center_tz) == date
 
             )
             .distinct()
@@ -32912,6 +32937,7 @@ def delete_all_writing_questions(db: Session = Depends(get_db)):
      
 @app.get("/api/exams/writing/history")
 def get_writing_history(student_id: str, db: Session = Depends(get_db)):
+    center_tz = get_student_time_zone(db, student_id)
 
     student = (
         db.query(Student)
@@ -32935,7 +32961,7 @@ def get_writing_history(student_id: str, db: Session = Depends(get_db)):
     return [
         {
             "attempt_id": r.exam_attempt_id,
-            "date": r.created_at.strftime("%d %b %Y"),
+            "date": local_date(r.created_at, center_tz).strftime("%d %b %Y"),
             "score": r.overall_score
         }
         for r in reports
@@ -33120,6 +33146,7 @@ def get_history_by_attempt(
         raise HTTPException(404, "Snapshot not found")
 
     student_id = current.student_id  # external id
+    center_tz = get_student_time_zone(db, student_id)
 
     print("✅ Student:", student_id)
 
@@ -33141,7 +33168,7 @@ def get_history_by_attempt(
     return [
         {
             "attempt_id": s.exam_attempt_id,
-            "date": s.created_at.strftime("%d %b %Y"),
+            "date": local_date(s.created_at, center_tz).strftime("%d %b %Y"),
             "score": s.writing_score,              # ✅ from snapshot
             "band": s.readiness_band               # optional
         }
@@ -33170,6 +33197,7 @@ def get_homework_history_by_attempt(
         raise HTTPException(404, "Snapshot not found")
 
     student_id = current.student_id  # external id
+    center_tz = get_student_time_zone(db, student_id)
 
     print("✅ Student:", student_id)
 
@@ -33193,7 +33221,7 @@ def get_homework_history_by_attempt(
     return [
         {
             "attempt_id": s.exam_attempt_id,
-            "date": s.created_at.strftime("%d %b %Y"),
+            "date": local_date(s.created_at, center_tz).strftime("%d %b %Y"),
             "score": s.writing_score,
             "band": s.readiness_band
         }
@@ -34443,6 +34471,7 @@ def generate_naplan_reading_homework_latest(
         .strip()
         .upper()
     )
+    center_tz = get_center_time_zone(db, center_code)
 
     print(
         f"📘 Requested year: "
@@ -34579,10 +34608,7 @@ def generate_naplan_reading_homework_latest(
             ==
             normalized_subject,
 
-            func.date(
-                QuestionNaplanReading
-                .created_at
-            )
+            sql_local_date(QuestionNaplanReading.created_at, center_tz)
             ==
             selected_date,
 
@@ -35574,6 +35600,7 @@ def generate_naplan_numeracy_homework_latest(
     batch_id = payload.batch_id
 
     center_code = payload.center_code
+    center_tz = get_center_time_zone(db, center_code)
 
     print("📥 Incoming payload:")
 
@@ -35693,10 +35720,7 @@ def generate_naplan_numeracy_homework_latest(
                 ==
                 normalized_subject,
 
-                func.date(
-                    QuestionNumeracyLC
-                    .created_at
-                )
+                sql_local_date(QuestionNumeracyLC.created_at, center_tz)
                 ==
                 selected_date
             )
@@ -35751,10 +35775,7 @@ def generate_naplan_numeracy_homework_latest(
                 ==
                 normalized_subject,
 
-                func.date(
-                    QuestionNumeracyLC
-                    .created_at
-                )
+                sql_local_date(QuestionNumeracyLC.created_at, center_tz)
                 ==
                 selected_date,
 
@@ -36943,6 +36964,7 @@ def generate_naplan_writing_latest(
         selected_date = payload.selected_date
         batch_id = payload.batch_id
         center_code = payload.center_code.strip().upper()
+        center_tz = get_center_time_zone(db, center_code)
 
         class_name_norm = class_name.strip().lower()
 
@@ -37032,9 +37054,7 @@ def generate_naplan_writing_latest(
                     "g"
                 ) == class_year_digits,
 
-                func.date(
-                    WritingQuestionBank.created_at
-                ) == selected_date,
+                sql_local_date(WritingQuestionBank.created_at, center_tz) == selected_date,
 
                 WritingQuestionBank.batch_id == batch_id
             )
@@ -37189,6 +37209,7 @@ def generate_naplan_writing_homework_latest(
         selected_date = payload.selected_date
         batch_id = payload.batch_id
         center_code = payload.center_code.strip().upper()
+        center_tz = get_center_time_zone(db, center_code)
 
         class_name_norm = class_name.strip().lower()
 
@@ -37296,9 +37317,7 @@ def generate_naplan_writing_homework_latest(
                     "g"
                 ) == class_year_digits,
 
-                func.date(
-                    WritingQuestionBank.created_at
-                ) == selected_date,
+                sql_local_date(WritingQuestionBank.created_at, center_tz) == selected_date,
 
                 WritingQuestionBank.batch_id == batch_id
             )
@@ -37761,6 +37780,7 @@ def generate_oc_writing_homework_latest(
         batch_id = payload.batch_id
 
         center_code = payload.center_code.strip().upper()
+        center_tz = get_center_time_zone(db, center_code)
 
         print("\n📥 INPUTS:")
         print(f"   class_name     = '{class_name}'")
@@ -37909,9 +37929,7 @@ def generate_oc_writing_homework_latest(
                     "g"
                 ) == class_year_digits,
 
-                func.date(
-                    WritingQuestionBank.created_at
-                ) == selected_date,
+                sql_local_date(WritingQuestionBank.created_at, center_tz) == selected_date,
 
                 WritingQuestionBank.batch_id == batch_id
             )
@@ -38678,6 +38696,7 @@ def generate_writing_homework_latest(
         center_code = payload.get(
             "center_code"
         )
+        center_tz = get_center_time_zone(db, center_code)
 
         if not class_year_raw:
 
@@ -38806,9 +38825,7 @@ def generate_writing_homework_latest(
                     "g"
                 ) == class_year_digits,
 
-                func.date(
-                    WritingQuestionBank.created_at
-                ) == selected_date
+                sql_local_date(WritingQuestionBank.created_at, center_tz) == selected_date
             )
         )
 
@@ -39226,6 +39243,7 @@ def generate_exam_homework_latest(
     batch_id = payload.get("batch_id")
 
     center_code = payload.get("center_code")
+    center_tz = get_center_time_zone(db, center_code)
 
     if not class_year:
 
@@ -39338,9 +39356,7 @@ def generate_exam_homework_latest(
             == class_year,
 
             # selected upload date
-            func.date(
-                Question.created_at
-            ) == selected_date,
+            sql_local_date(Question.created_at, center_tz) == selected_date,
 
             # selected upload batch
             Question.batch_id
@@ -39543,6 +39559,7 @@ def generate_exam_homework_latest(
 def get_available_thinking_batches(
     class_year: str,
     date: str,
+    center_code: str | None = None,
     db: Session = Depends(get_db)
 ):
     """
@@ -39550,6 +39567,7 @@ def get_available_thinking_batches(
     questions uploaded on a selected date.
     """
 
+    center_tz = get_center_time_zone(db, center_code)
     try:
 
         # -----------------------------------------
@@ -39586,13 +39604,7 @@ def get_available_thinking_batches(
                 Question.batch_id.isnot(None),
 
                 # uploaded on selected date
-                # uploaded on selected Sydney date
-                func.date(
-                    func.timezone(
-                        "Australia/Sydney",
-                        Question.created_at
-                    )
-                ) == date
+                sql_local_date(Question.created_at, center_tz) == date
 
             )
             .distinct()
@@ -40639,6 +40651,7 @@ def get_homework_dates_mathematical_reasoning(
     student_id: str = Query(...),
     db: Session = Depends(get_db)
 ):
+    center_tz = get_student_time_zone(db, student_id)
     print("\n📅 FETCH HOMEWORK DATES (MR)")
     print("➡ student_id:", student_id)
 
@@ -40683,7 +40696,7 @@ def get_homework_dates_mathematical_reasoning(
     return [
         {
             "exam_id": r.homework_id,  # 👈 keep same key for frontend reuse
-            "date": r.date.isoformat() if r.date else None
+            "date": to_local(r.date, center_tz).isoformat() if r.date else None
         }
         for r in rows
     ]
@@ -40780,6 +40793,7 @@ def get_oc_exam_dates(
     student_id: str | None = None,
     db: Session = Depends(get_db),
 ):
+    center_tz = get_student_time_zone(db, student_id)
     print("\n==================== /api/exams/dates/oc ====================")
     print(f"➡️ Incoming exam: {exam}")
     print(f"➡️ Incoming student_id: {student_id}")
@@ -40873,7 +40887,7 @@ def get_oc_exam_dates(
     # 5️⃣ Extract unique dates
     # --------------------------------------------------
     dates = sorted(list(set(
-        row.timestamp.isoformat()
+        to_local(row.timestamp, center_tz).isoformat()
         for row in rows if row.timestamp
     )), reverse=True)
 
@@ -40888,6 +40902,7 @@ def get_naplan_exam_dates(
     student_id: str | None = None,
     db: Session = Depends(get_db),
 ):
+    center_tz = get_student_time_zone(db, student_id)
     print("\n==================== /api/exams/dates/naplan ====================")
     print(f"➡️ Incoming exam: {exam}")
     print(f"➡️ Incoming student_id: {student_id}")
@@ -40991,7 +41006,7 @@ def get_naplan_exam_dates(
     # 5️⃣ Extract dates
     # --------------------------------------------------
     dates = sorted(list(set(
-        row.timestamp.date().isoformat()
+        local_date(row.timestamp, center_tz).isoformat()
         for row in rows if row.timestamp
     )), reverse=True)
 
@@ -45366,6 +45381,7 @@ def delete_exam_attempt(payload: dict, db: Session = Depends(get_db)):
         raise HTTPException(status_code=500, detail=str(e))
 @app.get("/api/student/homework-dates/reading")
 def get_homework_dates_reading(student_id: str, db: Session = Depends(get_db)):
+    center_tz = get_student_time_zone(db, student_id)
 
     # --------------------------------------------------
     # 1️⃣ Resolve internal student ID
@@ -45401,7 +45417,11 @@ def get_homework_dates_reading(student_id: str, db: Session = Depends(get_db)):
         {
             "exam_id": exam.exam_id,
              "session_id": exam.id, 
-            "date": exam.completed_at  # ✅ SAFE (always exists after submit)
+            "date": (
+                to_local(exam.completed_at, center_tz)
+                if exam.completed_at
+                else None
+            )
         }
         for exam in exams
     ]
@@ -45724,6 +45744,7 @@ def generate_overall_selective_report_internal(
     # --------------------------------------------------
     # 1️⃣ Guard: already exists?
     # --------------------------------------------------
+    center_tz = get_student_time_zone(db, student_id)
     existing = (
         db.query(AdminOverallSelectiveReport)
         .filter(
@@ -45742,7 +45763,7 @@ def generate_overall_selective_report_internal(
         db.query(AdminExamReport)
         .filter(
             AdminExamReport.student_id == student_id,
-            func.date(AdminExamReport.created_at) == exam_date
+            sql_local_date(AdminExamReport.created_at, center_tz) == exam_date
         )
         .all()
     )
@@ -46534,7 +46555,7 @@ def send_test_homework_support_email(
         }
 
     local_now = datetime.now(
-        ZoneInfo(scheduler_configuration.timezone)
+        center_zone(db, scheduler_configuration.center_code)
     )
 
     current_date = local_now.date()
@@ -48565,6 +48586,7 @@ def generate_naplan_language_conventions_homework_latest(
     center_code = (
         payload.center_code or ""
     ).strip().upper()
+    center_tz = get_center_time_zone(db, center_code)
 
     if not center_code:
 
@@ -48659,10 +48681,7 @@ def generate_naplan_language_conventions_homework_latest(
                 ==
                 normalized_subject,
 
-                func.date(
-                    QuestionNumeracyLC
-                    .created_at
-                )
+                sql_local_date(QuestionNumeracyLC.created_at, center_tz)
                 ==
                 selected_date,
 
@@ -48739,10 +48758,7 @@ def generate_naplan_language_conventions_homework_latest(
                 ==
                 normalized_subject,
 
-                func.date(
-                    QuestionNumeracyLC
-                    .created_at
-                )
+                sql_local_date(QuestionNumeracyLC.created_at, center_tz)
                 ==
                 selected_date,
 
@@ -49509,6 +49525,7 @@ def generate_naplan_language_conventions_exam_latest(
     center_code = (
         payload.center_code or ""
     ).strip().upper()
+    center_tz = get_center_time_zone(db, center_code)
 
     if not center_code:
 
@@ -49603,10 +49620,7 @@ def generate_naplan_language_conventions_exam_latest(
                 ==
                 normalized_subject,
 
-                func.date(
-                    QuestionNumeracyLC
-                    .created_at
-                )
+                sql_local_date(QuestionNumeracyLC.created_at, center_tz)
                 ==
                 selected_date,
 
@@ -49682,10 +49696,7 @@ def generate_naplan_language_conventions_exam_latest(
                 ==
                 normalized_subject,
 
-                func.date(
-                    QuestionNumeracyLC
-                    .created_at
-                )
+                sql_local_date(QuestionNumeracyLC.created_at, center_tz)
                 ==
                 selected_date,
 
@@ -50828,8 +50839,10 @@ def get_available_naplan_reading_years(
 @app.get("/naplan/reading/upload-dates/{year}")
 def get_naplan_reading_upload_dates(
     year: int,
+    center_code: str | None = None,
     db: Session = Depends(get_db)
 ):
+    center_tz = get_center_time_zone(db, center_code)
     print("\n=== FETCH NAPLAN READING DATES ===")
 
     print(f"📅 Requested Year: {year}")
@@ -50842,9 +50855,7 @@ def get_naplan_reading_upload_dates(
 
     results = (
         db.query(
-            func.date(
-                QuestionNaplanReading.created_at
-            ).label("upload_date")
+            sql_local_date(QuestionNaplanReading.created_at, center_tz).label("upload_date")
         )
         .filter(
             QuestionNaplanReading.year == year,
@@ -50857,9 +50868,7 @@ def get_naplan_reading_upload_dates(
         )
         .distinct()
         .order_by(
-            func.date(
-                QuestionNaplanReading.created_at
-            ).desc()
+            sql_local_date(QuestionNaplanReading.created_at, center_tz).desc()
         )
         .all()
     )
@@ -50916,6 +50925,7 @@ def generate_naplan_reading_exam_latest(
             .strip()
             .upper()
         )
+        center_tz = get_center_time_zone(db, center_code)
 
         print("\n📥 INCOMING REQUEST")
 
@@ -51093,10 +51103,7 @@ def generate_naplan_reading_exam_latest(
                 ==
                 normalized_subject,
 
-                func.date(
-                    QuestionNaplanReading
-                    .created_at
-                )
+                sql_local_date(QuestionNaplanReading.created_at, center_tz)
                 ==
                 selected_date,
 
@@ -51161,10 +51168,7 @@ def generate_naplan_reading_exam_latest(
                 ==
                 normalized_subject,
 
-                func.date(
-                    QuestionNaplanReading
-                    .created_at
-                )
+                sql_local_date(QuestionNaplanReading.created_at, center_tz)
                 ==
                 selected_date,
 
@@ -52075,6 +52079,7 @@ def generate_naplan_numeracy_exam_latest(
     batch_id = payload.batch_id
 
     center_code = payload.center_code
+    center_tz = get_center_time_zone(db, center_code)
 
     print("📥 Incoming payload:")
 
@@ -52194,10 +52199,7 @@ def generate_naplan_numeracy_exam_latest(
                 ==
                 normalized_subject,
 
-                func.date(
-                    QuestionNumeracyLC
-                    .created_at
-                )
+                sql_local_date(QuestionNumeracyLC.created_at, center_tz)
                 ==
                 selected_date
             )
@@ -54027,9 +54029,11 @@ def get_writing_available_batches(
     class_year: str,
     date: str,
     class_name: str = None,
+    center_code: str | None = None,
     db: Session = Depends(get_db)
 ):
 
+    center_tz = get_center_time_zone(db, center_code)
     print(
         "\n========== FETCH WRITING "
         "AVAILABLE BATCHES =========="
@@ -54086,9 +54090,7 @@ def get_writing_available_batches(
                     "g"
                 ) == class_year_digits,
 
-                func.date(
-                    WritingQuestionBank.created_at
-                ) == date
+                sql_local_date(WritingQuestionBank.created_at, center_tz) == date
             )
         )
 
@@ -56813,6 +56815,7 @@ def get_class_exam_dates(
     exam: str,
     db: Session = Depends(get_db),
 ):
+    center_tz = get_center_time_zone(db, center_code)
     print("\n==============================")
     print("📥 [CLASS EXAM DATES] REQUEST")
     print("   class_name:", class_name)
@@ -57140,7 +57143,7 @@ def get_class_exam_dates(
 
         dates = (
             db.query(
-                func.date(attempt_table.completed_at).label("created_at")
+                sql_local_date(attempt_table.completed_at, center_tz).label("created_at")
             )
             .join(
                 exam_table,
@@ -57158,7 +57161,7 @@ def get_class_exam_dates(
             )
             .distinct()
             .order_by(
-                func.date(attempt_table.completed_at).desc()
+                sql_local_date(attempt_table.completed_at, center_tz).desc()
             )
             .all()
         )
@@ -57177,7 +57180,11 @@ def get_class_exam_dates(
     # =========================================
     print("RAW DATES:", dates[:5])
     date_list = [
-        row.created_at.isoformat()
+        (
+            to_local(row.created_at, center_tz)
+            if isinstance(row.created_at, datetime)
+            else row.created_at
+        ).isoformat()
         for row in dates
         if row.created_at
     ]
@@ -57265,6 +57272,7 @@ def get_homework_cumulative_report(
     homework_attempt_ids: list[int] = Query(...),
     db: Session = Depends(get_db),
 ):
+    center_tz = get_student_time_zone(db, student_id)
     print("\n==============================")
     print("📥 [HOMEWORK CUMULATIVE] REQUEST RECEIVED")
     print("   student_id:", student_id)
@@ -57625,7 +57633,7 @@ def get_homework_cumulative_report(
             # --------------------------------------------------
             results.append(
                 {
-                    "date": attempt_completed_at.date().isoformat(),
+                    "date": local_date(attempt_completed_at, center_tz).isoformat(),
                     "questions_attempted": attempted,
                     "correct_answers": correct,
                     "accuracy": accuracy,
@@ -57716,6 +57724,7 @@ def get_homework_cumulative_report_options(
     center_code: str = Query(..., description="Center code"),
     db: Session = Depends(get_db),
 ):
+    center_tz = get_student_time_zone(db, student_id)
     student = (
         db.query(Student)
         .filter(
@@ -57819,7 +57828,7 @@ def get_homework_cumulative_report_options(
                         normalized_topic
                     ]["attempts"][homework_attempt_id] = {
                         "homework_attempt_id": homework_attempt_id,
-                        "date": reading_attempt.completed_at.date().isoformat(),
+                        "date": local_date(reading_attempt.completed_at, center_tz).isoformat(),
                     }
 
             else:
@@ -57836,7 +57845,7 @@ def get_homework_cumulative_report_options(
                         normalized_topic
                     ]["attempts"][homework_attempt_id] = {
                         "homework_attempt_id": homework_attempt_id,
-                        "date": completed_at.date().isoformat(),
+                        "date": local_date(completed_at, center_tz).isoformat(),
                     }
     
     # --------------------------------------------------
@@ -57934,7 +57943,7 @@ def get_homework_cumulative_report_options(
             normalized_topic
         ]["attempts"][homework_attempt_id] = {
             "homework_attempt_id": homework_attempt_id,
-            "date": completed_at.date().isoformat(),
+            "date": local_date(completed_at, center_tz).isoformat(),
         }
 
     print("\n========== OC HOMEWORK RESULT ==========")
@@ -58056,7 +58065,7 @@ def get_homework_cumulative_report_options(
             normalized_topic
         ]["attempts"][homework_attempt_id] = {
             "homework_attempt_id": homework_attempt_id,
-            "date": completed_at.date().isoformat(),
+            "date": local_date(completed_at, center_tz).isoformat(),
         }
 
     print("\n========== OC MR HOMEWORK RESULT ==========")
@@ -58180,7 +58189,7 @@ def get_homework_cumulative_report_options(
             normalized_topic
         ]["attempts"][homework_attempt_id] = {
             "homework_attempt_id": homework_attempt_id,
-            "date": completed_at.date().isoformat(),
+            "date": local_date(completed_at, center_tz).isoformat(),
         }
 
     print("\n========== OC READING HOMEWORK RESULT ==========")
@@ -58315,7 +58324,7 @@ def get_homework_cumulative_report_options(
             normalized_topic
         ]["attempts"][homework_attempt_id] = {
             "homework_attempt_id": homework_attempt_id,
-            "date": completed_at.date().isoformat(),
+            "date": local_date(completed_at, center_tz).isoformat(),
         }
 
     print("\n========== OC WRITING HOMEWORK RESULT ==========")
@@ -58454,7 +58463,7 @@ def get_homework_cumulative_report_options(
             normalized_topic
         ]["attempts"][homework_attempt_id] = {
             "homework_attempt_id": homework_attempt_id,
-            "date": completed_at.date().isoformat(),
+            "date": local_date(completed_at, center_tz).isoformat(),
         }
 
     print("\n========== NAPLAN NUMERACY HOMEWORK RESULT ==========")
@@ -58549,7 +58558,7 @@ def get_homework_cumulative_report_options(
             normalized_topic
         ]["attempts"][homework_attempt_id] = {
             "homework_attempt_id": homework_attempt_id,
-            "date": homework_attempt.completed_at.date().isoformat(),
+            "date": local_date(homework_attempt.completed_at, center_tz).isoformat(),
         }
     
     # --------------------------------------------------
@@ -58616,7 +58625,7 @@ def get_homework_cumulative_report_options(
             normalized_topic
         ]["attempts"][homework_attempt_id] = {
             "homework_attempt_id": homework_attempt_id,
-            "date": completed_at.date().isoformat(),
+            "date": local_date(completed_at, center_tz).isoformat(),
         }
 
     # --------------------------------------------------
@@ -58689,7 +58698,7 @@ def get_homework_cumulative_report_options(
             normalized_topic
         ]["attempts"][homework_attempt_id] = {
             "homework_attempt_id": homework_attempt_id,
-            "date": completed_at.date().isoformat(),
+            "date": local_date(completed_at, center_tz).isoformat(),
         }
 
     
@@ -58749,6 +58758,7 @@ def get_cumulative_report_options(
     student_id: str = Query(..., description="Student ID"),
     db: Session = Depends(get_db),
 ):
+    center_tz = get_student_time_zone(db, student_id)
     print("\n==============================================")
     print("📋 [CUMULATIVE OPTIONS] REQUEST RECEIVED")
     print("   student_id:", student_id)
@@ -59162,7 +59172,7 @@ def get_cumulative_report_options(
 
             if created_at:
 
-                attempt_date = created_at.date()
+                attempt_date = local_date(created_at, center_tz)
 
                 exam_data[exam_key]["topics"][
                     normalized_topic
@@ -59267,6 +59277,7 @@ def get_student_cumulative_report(
     attempt_dates: list[str] = Query(...),
     db: Session = Depends(get_db),
 ):
+    center_tz = get_student_time_zone(db, student_id)
     print("\n==============================")
     print("📥 [CUMULATIVE] REQUEST RECEIVED")
     print("   student_id:", student_id)
@@ -59371,7 +59382,7 @@ def get_student_cumulative_report(
                 query
                 .group_by(ResponseModel.exam_attempt_id)
                 .having(
-                    func.date(func.min(timestamp_column)).in_(attempt_dates)
+                    sql_local_date(func.min(timestamp_column), center_tz).in_(attempt_dates)
                 )
                 .order_by(func.min(timestamp_column))
             )
@@ -59409,7 +59420,7 @@ def get_student_cumulative_report(
                     .filter(
                         AdminExamOCReport.student_id == student_id,
                         AdminExamOCReport.exam_type == exam,
-                        func.date(AdminExamOCReport.created_at).in_(attempt_dates),
+                        sql_local_date(AdminExamOCReport.created_at, center_tz).in_(attempt_dates),
                     )
                     .order_by(AdminExamOCReport.created_at)
                     .all()
@@ -59421,7 +59432,7 @@ def get_student_cumulative_report(
                     print(
                         "   → exam_attempt_id:", a.exam_attempt_id,
                         "| exam_type:", a.exam_type,
-                        "| date:", a.created_at.date(),
+                        "| date:", local_date(a.created_at, center_tz),
                         "| created_at:", a.created_at,
                     )
 
@@ -59438,7 +59449,7 @@ def get_student_cumulative_report(
                     .filter(
                         AdminExamReport.student_id == student_id,
                         AdminExamReport.exam_type == exam,
-                        func.date(AdminExamReport.created_at).in_(attempt_dates),
+                        sql_local_date(AdminExamReport.created_at, center_tz).in_(attempt_dates),
                     )
                     .order_by(AdminExamReport.created_at)
                     .all()
@@ -59450,7 +59461,7 @@ def get_student_cumulative_report(
                     print(
                         "   → exam_attempt_id:", a.exam_attempt_id,
                         "| exam_type:", a.exam_type,
-                        "| date:", a.created_at.date(),
+                        "| date:", local_date(a.created_at, center_tz),
                         "| created_at:", a.created_at,
                     )
 
@@ -59726,7 +59737,7 @@ def get_student_cumulative_report(
             print("     score:", score)
 
             results.append({
-                "date": attempt.created_at.date().isoformat(),
+                "date": local_date(attempt.created_at, center_tz).isoformat(),
                 "questions_attempted": attempted,
                 "total_topic_questions": total_topic_questions,
                 "correct_answers": correct,
@@ -59816,6 +59827,7 @@ def get_student_cumulative_report_overall(
     attempt_dates: list[str] = Query(...),
     db: Session = Depends(get_db),
 ):
+    center_tz = get_student_time_zone(db, student_id)
     print("\n==============================")
     print("📥 [CUMULATIVE OVERALL] REQUEST RECEIVED")
     print("   student_id:", student_id)
@@ -59884,9 +59896,7 @@ def get_student_cumulative_report_overall(
                 .filter(
                     AdminExamOCReport.student_id == student_id,
                     AdminExamOCReport.exam_type == exam,
-                    func.date(
-                        AdminExamOCReport.created_at
-                    ).in_(attempt_dates),
+                    sql_local_date(AdminExamOCReport.created_at, center_tz).in_(attempt_dates),
                 )
                 .order_by(AdminExamOCReport.created_at)
                 .all()
@@ -59942,7 +59952,7 @@ def get_student_cumulative_report_overall(
                 )
                 .filter(
                     student_filter,
-                    func.date(timestamp_col).in_(attempt_dates),
+                    sql_local_date(timestamp_col, center_tz).in_(attempt_dates),
                 )
                 .group_by(
                     AttemptModel.exam_attempt_id
@@ -59980,9 +59990,7 @@ def get_student_cumulative_report_overall(
                 .filter(
                     AdminExamReport.student_id == student_id,
                     AdminExamReport.exam_type == exam,
-                    func.date(
-                        AdminExamReport.created_at
-                    ).in_(attempt_dates),
+                    sql_local_date(AdminExamReport.created_at, center_tz).in_(attempt_dates),
                 )
                 .order_by(AdminExamReport.created_at)
                 .all()
@@ -60183,7 +60191,7 @@ def get_student_cumulative_report_overall(
             print("accuracy:", accuracy)
 
             results.append({
-                "date": attempt_created_at.date().isoformat(),
+                "date": local_date(attempt_created_at, center_tz).isoformat(),
                 "questions_attempted": attempted,
                 "correct_answers": correct,
                 "accuracy": accuracy,
@@ -60318,6 +60326,7 @@ def class_exam_report(
     date: str,
     db: Session = Depends(get_db)
 ):
+    center_tz = get_center_time_zone(db, center_code)
     selected_date = date.split("T")[0]
 
     print("ORIGINAL DATE:", date)
@@ -60484,9 +60493,7 @@ def class_exam_report(
                             student_internal_ids
                         ),
                         StudentExamReading.completed_at.isnot(None),
-                        func.date(
-                            StudentExamReading.completed_at
-                        ) == selected_date_obj
+                        sql_local_date(StudentExamReading.completed_at, center_tz) == selected_date_obj
                     )
                     .all()
                 )
@@ -60584,9 +60591,7 @@ def class_exam_report(
                     )
                     .filter(
                         AdminExamReport.exam_type == exam,
-                        func.date(
-                            AdminExamReport.created_at
-                        ) == selected_date,
+                        sql_local_date(AdminExamReport.created_at, center_tz) == selected_date,
                         AdminExamReport.student_id.in_(
                             external_ids
                         ),
@@ -60744,9 +60749,7 @@ def class_exam_report(
                             student_internal_ids
                         ),
 
-                        func.date(
-                            StudentExamOCThinkingSkills.completed_at
-                        ) == date
+                        sql_local_date(StudentExamOCThinkingSkills.completed_at, center_tz) == date
                     )
                     .all()
                 )
@@ -60815,9 +60818,7 @@ def class_exam_report(
                             student_internal_ids
                         ),
 
-                        func.date(
-                            StudentExamOCMathematicalReasoning.completed_at
-                        ) == date
+                        sql_local_date(StudentExamOCMathematicalReasoning.completed_at, center_tz) == date
                     )
                     .all()
                 )
@@ -60875,9 +60876,7 @@ def class_exam_report(
                             student_external_ids
                         ),
                         StudentExamReadingOC.completed_at.isnot(None),
-                        func.date(
-                            StudentExamReadingOC.completed_at
-                        ) == selected_date
+                        sql_local_date(StudentExamReadingOC.completed_at, center_tz) == selected_date
                     )
                     .all()
                 )
@@ -61011,9 +61010,7 @@ def class_exam_report(
                         Student.student_year == class_year,
                         Student.center_code == center_code,
                         Student.class_day == class_day,
-                        func.date(
-                            StudentExamNaplanNumeracy.completed_at
-                        ) == date
+                        sql_local_date(StudentExamNaplanNumeracy.completed_at, center_tz) == date
                     )
                     .all()
                 )
@@ -61048,9 +61045,7 @@ def class_exam_report(
                         Student.student_year == class_year,
                         Student.center_code == center_code,
                         Student.class_day == class_day,
-                        func.date(
-                            StudentExamNaplanNumeracy.completed_at
-                        ) == date
+                        sql_local_date(StudentExamNaplanNumeracy.completed_at, center_tz) == date
                     )
                     .all()
                 )
@@ -61113,9 +61108,7 @@ def class_exam_report(
                         StudentExamNaplanLanguageConventions.student_id.in_(
                             student_internal_ids
                         ),
-                        func.date(
-                            StudentExamNaplanLanguageConventions.completed_at
-                        ) == selected_date
+                        sql_local_date(StudentExamNaplanLanguageConventions.completed_at, center_tz) == selected_date
                     )
                     .all()
                 )
@@ -61200,9 +61193,7 @@ def class_exam_report(
                         StudentExamNaplanReading.student_id.in_(
                             student_internal_ids
                         ),
-                        func.date(
-                            StudentExamNaplanReading.completed_at
-                        ) == date
+                        sql_local_date(StudentExamNaplanReading.completed_at, center_tz) == date
                     )
                     .all()
                 )
@@ -63686,6 +63677,7 @@ def get_student_exam_report_oc(
     date: date,
     db: Session
 ):
+    center_tz = get_student_time_zone(db, student_id)
     print("\n📥 get_student_exam_report_oc called")
     print("student_id:", student_id)
     print("exam:", exam)
@@ -63738,7 +63730,7 @@ def get_student_exam_report_oc(
             db.query(Model.exam_attempt_id)
             .filter(
                 func.lower(Model.student_id) == student_id.lower(),
-                func.date(timestamp_col) == date
+                sql_local_date(timestamp_col, center_tz) == date
             )
             .order_by(timestamp_col.desc())
             .first()
@@ -63751,7 +63743,7 @@ def get_student_exam_report_oc(
             db.query(Model.exam_attempt_id)
             .filter(
                 Model.student_id == student.id,
-                func.date(timestamp_col) == date
+                sql_local_date(timestamp_col, center_tz) == date
             )
             .order_by(timestamp_col.desc())
             .first()
@@ -63876,6 +63868,7 @@ def get_student_exam_report_naplan(
     date: date,
     db: Session
 ):
+    center_tz = get_student_time_zone(db, student_id)
     print("\n📥 get_student_exam_report_naplan called")
     print("student_id:", student_id)
     print("exam:", exam)
@@ -63925,7 +63918,7 @@ def get_student_exam_report_naplan(
         db.query(Model.exam_attempt_id)
         .filter(
             Model.student_id == student.id,
-            func.date(timestamp_col) == date
+            sql_local_date(timestamp_col, center_tz) == date
         )
         .order_by(timestamp_col.desc())
         .first()
@@ -64037,6 +64030,7 @@ def get_student_exam_report(
     class_name: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
+    center_tz = get_student_time_zone(db, student_id)
     print("\n📥 /api/reports/student called")
     print("student_id:", student_id)
     print("exam:", exam)
@@ -64106,7 +64100,7 @@ def get_student_exam_report(
         .filter(
             AdminExamReport.student_id == student.student_id,
             AdminExamReport.exam_type == exam,
-            func.date(AdminExamReport.created_at) == report_date
+            sql_local_date(AdminExamReport.created_at, center_tz) == report_date
         )
         .first()
     )
@@ -64230,6 +64224,7 @@ def get_student_exam_report(
 @app.get("/api/exams/writing/dates")
 def get_writing_exam_dates(student_id: str, db: Session = Depends(get_db)):
 
+    center_tz = get_student_time_zone(db, student_id)
     student = (
         db.query(Student)
         .filter(func.lower(Student.student_id) == func.lower(student_id))
@@ -64240,12 +64235,12 @@ def get_writing_exam_dates(student_id: str, db: Session = Depends(get_db)):
         raise HTTPException(404, "Student not found")
 
     dates = (
-        db.query(func.date(AdminExamReport.created_at))
+        db.query(sql_local_date(AdminExamReport.created_at, center_tz))
         .filter(
             AdminExamReport.student_id == student.student_id,
             AdminExamReport.exam_type == "writing"
         )
-        .order_by(func.date(AdminExamReport.created_at).desc())
+        .order_by(sql_local_date(AdminExamReport.created_at, center_tz).desc())
         .distinct()
         .all()
     )
@@ -64455,6 +64450,7 @@ def get_student_writing_report(
     db: Session = Depends(get_db)
 ):
     # 1️⃣ Resolve student
+    center_tz = get_student_time_zone(db, student_id)
     student = (
         db.query(Student)
         .filter(func.lower(Student.student_id) == func.lower(student_id))
@@ -64470,7 +64466,7 @@ def get_student_writing_report(
         .filter(
             AdminExamReport.student_id == student.student_id,  # external ID
             AdminExamReport.exam_type == "writing",
-            func.date(AdminExamReport.created_at) == date
+            sql_local_date(AdminExamReport.created_at, center_tz) == date
         )
         .order_by(AdminExamReport.created_at.desc())
         .first()
@@ -64492,7 +64488,7 @@ def get_student_writing_report(
     # 4️⃣ Return data in SAME SHAPE as MCQ reports
     return {
         "exam": "writing",
-        "date": report.created_at.date().isoformat(),
+        "date": local_date(report.created_at, center_tz).isoformat(),
 
         "summary": {
             "total_questions": 25,
@@ -64522,6 +64518,7 @@ def get_student_writing_cumulative(
 ):
 
     # 1️⃣ Resolve student
+    center_tz = get_student_time_zone(db, student_id)
     student = (
         db.query(Student)
         .filter(func.lower(Student.student_id) == func.lower(student_id))
@@ -64553,7 +64550,7 @@ def get_student_writing_cumulative(
 
         if attempt_dates:
             query = query.filter(
-                func.date(AdminExamResponseWriting.created_at).in_(attempt_dates)
+                sql_local_date(AdminExamResponseWriting.created_at, center_tz).in_(attempt_dates)
             )
 
         rows = query.order_by(AdminExamResponseWriting.created_at).all()
@@ -64579,7 +64576,7 @@ def get_student_writing_cumulative(
 
         if attempt_dates:
             query = query.filter(
-                func.date(AdminExamReport.created_at).in_(attempt_dates)
+                sql_local_date(AdminExamReport.created_at, center_tz).in_(attempt_dates)
             )
 
         rows = query.order_by(AdminExamReport.created_at).all()
@@ -64590,7 +64587,7 @@ def get_student_writing_cumulative(
     # -------------------------------------------------------
     attempts = [
         {
-            "date": created_at.date().isoformat(),
+            "date": local_date(created_at, center_tz).isoformat(),
             "score": score,
             "accuracy": round((score / 25) * 100)
         }
@@ -65895,6 +65892,7 @@ def generate_exam_mr_latest(
     batch_id = payload.get("batch_id")
 
     center_code = payload.get("center_code")
+    center_tz = get_center_time_zone(db, center_code)
 
     print("\n📥 Incoming Payload:")
     print(payload)
@@ -66029,9 +66027,7 @@ def generate_exam_mr_latest(
             == class_year,
 
             # selected upload date
-            func.date(
-                Question.created_at
-            ) == selected_date,
+            sql_local_date(Question.created_at, center_tz) == selected_date,
 
             # selected upload batch
             Question.batch_id
@@ -66752,6 +66748,7 @@ def get_homework_selective_report_dates(
     student_id: str,
     db: Session = Depends(get_db)
 ):
+    center_tz = get_student_time_zone(db, student_id)
     print("\n====================================================")
     print("📅 HOMEWORK SELECTIVE REPORT DATES")
     print("====================================================")
@@ -66818,7 +66815,7 @@ def get_homework_selective_report_dates(
         )
 
         if row.completed_at:
-            dates.add(row.completed_at.date())
+            dates.add(local_date(row.completed_at, center_tz))
 
     print(f"   📅 Dates collected: {sorted(dates, reverse=True)}")
 
@@ -66857,7 +66854,7 @@ def get_homework_selective_report_dates(
         )
 
         if row.completed_at:
-            dates.add(row.completed_at.date())
+            dates.add(local_date(row.completed_at, center_tz))
 
     print(f"   📅 Dates collected: {sorted(dates, reverse=True)}")
 
@@ -66898,7 +66895,7 @@ def get_homework_selective_report_dates(
         )
 
         if row.completed_at:
-            dates.add(row.completed_at.date())
+            dates.add(local_date(row.completed_at, center_tz))
 
     print(f"   📅 Dates collected: {sorted(dates, reverse=True)}")
 
@@ -66944,7 +66941,7 @@ def get_homework_selective_report_dates(
         )
 
         if row.completed_at:
-            dates.add(row.completed_at.date())
+            dates.add(local_date(row.completed_at, center_tz))
 
     print(f"   📅 Dates collected: {sorted(dates, reverse=True)}")
 
@@ -66972,11 +66969,12 @@ def get_selective_report_dates(
     student_id: str,
     db: Session = Depends(get_db)
 ):
+    center_tz = get_student_time_zone(db, student_id)
     rows = (
-        db.query(func.date(AdminExamReport.created_at))
+        db.query(sql_local_date(AdminExamReport.created_at, center_tz))
         .filter(AdminExamReport.student_id == student_id)
         .distinct()
-        .order_by(func.date(AdminExamReport.created_at).desc())
+        .order_by(sql_local_date(AdminExamReport.created_at, center_tz).desc())
         .all()
     )
 
@@ -67598,6 +67596,7 @@ def generate_overall_oc_report(
     db: Session = Depends(get_db)
 ):
 
+    center_tz = get_student_time_zone(db, student_id)
     print("\n================ GENERATE OVERALL OC REPORT ================")
     print("Student:", student_id)
     print("Exam Date:", exam_date)
@@ -67626,7 +67625,7 @@ def generate_overall_oc_report(
         db.query(AdminExamOCReport)
         .filter(
             AdminExamOCReport.student_id == student_id,
-            func.date(AdminExamOCReport.created_at) == exam_date
+            sql_local_date(AdminExamOCReport.created_at, center_tz) == exam_date
         )
         .all()
     )
@@ -67991,6 +67990,7 @@ def generate_overall_selective_report(
 
     #if existing:
     #   return existing
+    center_tz = get_student_time_zone(db, student_id)
     student = (
         db.query(Student)
         .filter(Student.student_id == student_id)
@@ -68006,7 +68006,7 @@ def generate_overall_selective_report(
         db.query(AdminExamReport)
         .filter(
             AdminExamReport.student_id == student_id,
-            func.date(AdminExamReport.created_at) == exam_date
+            sql_local_date(AdminExamReport.created_at, center_tz) == exam_date
         )
         .all()
     )
@@ -68283,11 +68283,12 @@ db: Session = Depends(get_db)
     # --------------------------------------------------
     # 1️⃣ Fetch admin exam reports for student
     # --------------------------------------------------
+    center_tz = get_student_time_zone(db, student_id)
     reports = (
         db.query(AdminExamReport)
         .filter(
             AdminExamReport.student_id == student_id,
-            func.date(AdminExamReport.created_at) == exam_date
+            sql_local_date(AdminExamReport.created_at, center_tz) == exam_date
         )
         .order_by(AdminExamReport.created_at.desc())
         .all()
@@ -68419,7 +68420,7 @@ db: Session = Depends(get_db)
             "school_guidance_level": report.school_guidance_level,
             "summary_notes": report.summary_notes,
     
-            "exam_date": report.created_at.date().isoformat(),
+            "exam_date": local_date(report.created_at, center_tz).isoformat(),
     
             "disclaimer": (
                 "This report is advisory only and does not guarantee placement."
@@ -68439,6 +68440,7 @@ def get_exam_dates(
     student_id: str | None = None,
     db: Session = Depends(get_db),
 ):
+    center_tz = get_student_time_zone(db, student_id)
     print("\n==================== /api/exams/dates ====================")
     print(f"➡️ Incoming exam: {exam}")
     print(f"➡️ Incoming student_id: {student_id}")
@@ -68489,7 +68491,7 @@ def get_exam_dates(
     # 4️⃣ Format response
     # --------------------------------------------------
     dates = [
-        row.created_at.date().isoformat()
+        local_date(row.created_at, center_tz).isoformat()
         for row in rows
     ]
 
@@ -68512,16 +68514,17 @@ def get_oc_report_dates(
     db: Session = Depends(get_db)
 ):
 
+    center_tz = get_student_time_zone(db, student_id)
     dates = (
         db.query(
-            func.date(AdminExamOCReport.created_at)
+            sql_local_date(AdminExamOCReport.created_at, center_tz)
         )
         .filter(
             AdminExamOCReport.student_id == student_id
         )
         .distinct()
         .order_by(
-            func.date(AdminExamOCReport.created_at).desc()
+            sql_local_date(AdminExamOCReport.created_at, center_tz).desc()
         )
         .all()
     )
@@ -68632,6 +68635,7 @@ def get_student_selective_reports(
     Reports are immutable snapshots.
     """
 
+    center_tz = get_student_time_zone(db, student_id)
     reports = (
         db.query(AdminExamReport)
         .filter(AdminExamReport.student_id == student_id)
@@ -68653,7 +68657,7 @@ def get_student_selective_reports(
 
         response.append({
             "id": report.id,
-            "exam_date": report.created_at.date().isoformat(),
+            "exam_date": local_date(report.created_at, center_tz).isoformat(),
             "readiness_band": report.readiness_band,
             "school_guidance_level": report.school_guidance_level,
             "sections": [
@@ -69208,6 +69212,7 @@ def generate_oc_thinking_skills_homework_exam_latest(
     center_code = payload.get(
         "center_code"
     )
+    center_tz = get_center_time_zone(db, center_code)
 
     if class_year is None:
 
@@ -69328,9 +69333,7 @@ def generate_oc_thinking_skills_homework_exam_latest(
             Question.class_year
             == class_year_int,
 
-            func.date(
-                Question.created_at
-            ) == selected_date,
+            sql_local_date(Question.created_at, center_tz) == selected_date,
 
             # exclude already used
             # by THIS center
@@ -69555,6 +69558,7 @@ def generate_oc_thinking_skills_exam_latest(
     CLASS_EXAM = "OC"
     SUBJECT_EXAM = "thinking_skills"
     center_code = payload.get("center_code")
+    center_tz = get_center_time_zone(db, center_code)
 
     # --------------------------------------------------
     # 1️⃣ Validate input
@@ -69650,9 +69654,7 @@ def generate_oc_thinking_skills_exam_latest(
 
             Question.class_year == class_year_int,
 
-            func.date(
-                Question.created_at
-            ) == selected_date,
+            sql_local_date(Question.created_at, center_tz) == selected_date,
 
             Question.batch_id == batch_id,
 
@@ -70468,6 +70470,7 @@ def generate_oc_mathematical_reasoning_exam_latest(
     center_code = payload.get(
         "center_code"
     )
+    center_tz = get_center_time_zone(db, center_code)
 
     if not raw_class_year:
 
@@ -70637,12 +70640,8 @@ def generate_oc_mathematical_reasoning_exam_latest(
             Question.class_year
             == class_year,
 
-            # selected upload date interpreted in Sydney timezone
-            func.date(
-                Question.created_at.op("AT TIME ZONE")(
-                    "Australia/Sydney"
-                )
-            ) == parsed_date,
+            # selected upload date in the centre's timezone
+            sql_local_date(Question.created_at, center_tz) == parsed_date,
 
             # selected upload batch
             Question.batch_id
@@ -71522,6 +71521,7 @@ def generate_oc_mathematical_reasoning_homework_latest(
     center_code = payload.get(
         "center_code"
     )
+    center_tz = get_center_time_zone(db, center_code)
 
     if not raw_class_year:
 
@@ -71693,9 +71693,7 @@ def generate_oc_mathematical_reasoning_homework_latest(
             == class_year,
 
             # selected upload date
-            func.date(
-                Question.created_at
-            ) == parsed_date,
+            sql_local_date(Question.created_at, center_tz) == parsed_date,
 
             # selected upload batch
             Question.batch_id
@@ -71912,6 +71910,7 @@ def generate_thinking_skills_homework_latest(
     batch_id = payload.get("batch_id")
 
     center_code = payload.get("center_code")
+    center_tz = get_center_time_zone(db, center_code)
 
     if not class_year:
 
@@ -72019,9 +72018,7 @@ def generate_thinking_skills_homework_latest(
             Question.class_year == class_year,
 
             # selected upload date
-            func.date(
-                Question.created_at
-            ) == selected_date,
+            sql_local_date(Question.created_at, center_tz) == selected_date,
 
             # selected upload batch
             Question.batch_id == batch_id
@@ -88956,6 +88953,7 @@ def generate_oc_exam_writing_latest(
         selected_date = payload.get("selected_date")
         batch_id = payload.get("batch_id")
         center_code = payload.get("center_code")
+        center_tz = get_center_time_zone(db, center_code)
 
         # -------------------------------------------------
         # Validation
@@ -89062,9 +89060,7 @@ def generate_oc_exam_writing_latest(
 
                 # IMPORTANT:
                 # Selected upload date
-                func.date(
-                    WritingQuestionBank.created_at
-                ) == selected_date,
+                sql_local_date(WritingQuestionBank.created_at, center_tz) == selected_date,
 
                 # IMPORTANT:
                 # Selected upload batch
@@ -89703,6 +89699,7 @@ def generate_exam_writing_latest(
         center_code = payload.get(
             "center_code"
         )
+        center_tz = get_center_time_zone(db, center_code)
 
         # -------------------------------------------------
         # Validation
@@ -89847,9 +89844,7 @@ created_at={q.created_at}
                     "g"
                 ) == class_year_digits,
 
-                func.date(
-                    WritingQuestionBank.created_at
-                ) == selected_date,
+                sql_local_date(WritingQuestionBank.created_at, center_tz) == selected_date,
 
                 WritingQuestionBank.batch_id
                 == batch_id
@@ -95731,6 +95726,7 @@ def generate_exam_oc_reading_homework_latest(
             .strip()
             .upper()
         )
+        center_tz = get_center_time_zone(db, center_code)
 
         subject = (
             "reading_comprehension"
@@ -95891,9 +95887,7 @@ def generate_exam_oc_reading_homework_latest(
                     )
                 ) == class_year,
 
-                func.date(
-                    QuestionReading.created_at
-                ) == selected_date,
+                sql_local_date(QuestionReading.created_at, center_tz) == selected_date,
 
                 QuestionReading.batch_id
                 == batch_id,
@@ -97397,6 +97391,7 @@ def generate_exam_oc_reading_latest(
             .strip()
             .upper()
         )
+        center_tz = get_center_time_zone(db, center_code)
 
         subject = (
             "reading_comprehension"
@@ -97548,9 +97543,7 @@ def generate_exam_oc_reading_latest(
                     )
                 ) == class_year,
 
-                func.date(
-                    QuestionReading.created_at
-                ) == selected_date,
+                sql_local_date(QuestionReading.created_at, center_tz) == selected_date,
 
                 QuestionReading.batch_id
                 == batch_id,
@@ -98188,6 +98181,7 @@ def generate_exam_reading_homework_latest(
             .strip()
             .upper()
         )
+        center_tz = get_center_time_zone(db, center_code)
 
         subject = (
             "reading_comprehension"
@@ -98343,9 +98337,7 @@ def generate_exam_reading_homework_latest(
                     )
                 ) == class_year,
 
-                func.date(
-                    QuestionReading.created_at
-                ) == selected_date,
+                sql_local_date(QuestionReading.created_at, center_tz) == selected_date,
 
                 QuestionReading.batch_id
                 == batch_id,
@@ -99647,6 +99639,7 @@ def generate_exam_reading_latest(
             .strip()
             .upper()
         )
+        center_tz = get_center_time_zone(db, center_code)
 
         subject = (
             "reading_comprehension"
@@ -99795,9 +99788,7 @@ def generate_exam_reading_latest(
                     )
                 ) == class_year,
 
-                func.date(
-                    QuestionReading.created_at
-                ) == selected_date,
+                sql_local_date(QuestionReading.created_at, center_tz) == selected_date,
 
                 QuestionReading.batch_id
                 == batch_id,
@@ -119260,6 +119251,7 @@ def generate_overall_selective_homework_report(
     exam_date: date,
     db: Session = Depends(get_db)
 ):
+    center_tz = get_student_time_zone(db, student_id)
     print("\n" + "=" * 60)
     print("🎯 GENERATE OVERALL SELECTIVE HOMEWORK REPORT")
     print("=" * 60)
@@ -119307,7 +119299,7 @@ def generate_overall_selective_homework_report(
             AdminHomeworkExamReport.center_code == center_code,
             HomeWorkExam.class_name.ilike("selective"),
             AdminHomeworkExamReport.completed_at.isnot(None),
-            func.date(AdminHomeworkExamReport.completed_at) == exam_date
+            sql_local_date(AdminHomeworkExamReport.completed_at, center_tz) == exam_date
         )
         .order_by(AdminHomeworkExamReport.completed_at.desc())
         .first()
@@ -119338,9 +119330,7 @@ def generate_overall_selective_homework_report(
             AdminHomeworkExamReportMathematicalReasoning.center_code == center_code,
             HomeworkExamMathematicalReasoning.class_name.ilike("selective"),
             AdminHomeworkExamReportMathematicalReasoning.completed_at.isnot(None),
-            func.date(
-                AdminHomeworkExamReportMathematicalReasoning.completed_at
-            ) == exam_date
+            sql_local_date(AdminHomeworkExamReportMathematicalReasoning.completed_at, center_tz) == exam_date
         )
         .order_by(
             AdminHomeworkExamReportMathematicalReasoning.completed_at.desc()
@@ -119375,9 +119365,7 @@ def generate_overall_selective_homework_report(
                 func.trim(GeneratedHomeworkReading.class_name)
             ) == "selective",
             AdminHomeworkExamReportReading.completed_at.isnot(None),
-            func.date(
-                AdminHomeworkExamReportReading.completed_at
-            ) == exam_date
+            sql_local_date(AdminHomeworkExamReportReading.completed_at, center_tz) == exam_date
         )
         .order_by(
             AdminHomeworkExamReportReading.completed_at.desc()
@@ -119412,9 +119400,7 @@ def generate_overall_selective_homework_report(
                 func.trim(GeneratedHomeworkWriting.class_name)
             ) == "selective",
             AdminHomeworkExamReportsWriting.completed_at.isnot(None),
-            func.date(
-                AdminHomeworkExamReportsWriting.completed_at
-            ) == exam_date
+            sql_local_date(AdminHomeworkExamReportsWriting.completed_at, center_tz) == exam_date
         )
         .order_by(
             AdminHomeworkExamReportsWriting.completed_at.desc()
@@ -121991,6 +121977,7 @@ def get_class_homework_report(
     subject: str = "",
     db: Session = Depends(get_db),
 ):
+    center_tz = get_center_time_zone(db, center_code)
     center_code = center_code.strip()
     class_name = class_name.strip()
     class_year = class_year.strip()
@@ -123423,9 +123410,7 @@ def get_class_homework_report(
                 == homework_exam_id,
                 AdminHomeworkExamReportsWriting.center_code
                 == center_code,
-                func.date(
-                    AdminHomeworkExamReportsWriting.completed_at
-                )
+                sql_local_date(AdminHomeworkExamReportsWriting.completed_at, center_tz)
                 == selected_date,
             )
             .all()
@@ -124541,6 +124526,7 @@ def get_homework_oc_report_dates(
     will later require all three subjects.
     """
 
+    center_tz = get_student_time_zone(db, student_id)
     print("\n================ OC HOMEWORK REPORT DATES ================")
     print("Student:", student_id)
 
@@ -124566,9 +124552,7 @@ def get_homework_oc_report_dates(
     # --------------------------------------------------
     reading_dates = (
         db.query(
-            func.date(
-                AdminHomeworkExamReportsOCReading.completed_at
-            )
+            sql_local_date(AdminHomeworkExamReportsOCReading.completed_at, center_tz)
         )
         .join(
             GeneratedHomeworkReading,
@@ -124599,9 +124583,7 @@ def get_homework_oc_report_dates(
     # --------------------------------------------------
     math_dates = (
         db.query(
-            func.date(
-                AdminHomeworkExamReportOCMathematicalReasoning.completed_at
-            )
+            sql_local_date(AdminHomeworkExamReportOCMathematicalReasoning.completed_at, center_tz)
         )
         .join(
             HomeworkExamOCMathematicalReasoning,
@@ -124636,9 +124618,7 @@ def get_homework_oc_report_dates(
     # --------------------------------------------------
     thinking_dates = (
         db.query(
-            func.date(
-                AdminHomeworkExamReportOCThinkingSkills.completed_at
-            )
+            sql_local_date(AdminHomeworkExamReportOCThinkingSkills.completed_at, center_tz)
         )
         .join(
             HomeworkExamOCThinkingSkills,
@@ -124684,6 +124664,7 @@ def generate_overall_oc_homework_report(
     exam_date: date,
     db: Session = Depends(get_db)
 ):
+    center_tz = get_student_time_zone(db, student_id)
     print("\n" + "=" * 60)
     print("🎯 GENERATE OVERALL OC HOMEWORK REPORT")
     print("=" * 60)
@@ -124744,9 +124725,7 @@ def generate_overall_oc_homework_report(
 
             AdminHomeworkExamReportOCThinkingSkills.completed_at.isnot(None),
 
-            func.date(
-                AdminHomeworkExamReportOCThinkingSkills.completed_at
-            ) == exam_date
+            sql_local_date(AdminHomeworkExamReportOCThinkingSkills.completed_at, center_tz) == exam_date
         )
         .order_by(
             AdminHomeworkExamReportOCThinkingSkills.completed_at.desc()
@@ -124792,9 +124771,7 @@ def generate_overall_oc_homework_report(
 
             AdminHomeworkExamReportOCMathematicalReasoning.completed_at.isnot(None),
 
-            func.date(
-                AdminHomeworkExamReportOCMathematicalReasoning.completed_at
-            ) == exam_date
+            sql_local_date(AdminHomeworkExamReportOCMathematicalReasoning.completed_at, center_tz) == exam_date
         )
         .order_by(
             AdminHomeworkExamReportOCMathematicalReasoning.completed_at.desc()
@@ -124840,9 +124817,7 @@ def generate_overall_oc_homework_report(
 
             AdminHomeworkExamReportsOCReading.completed_at.isnot(None),
 
-            func.date(
-                AdminHomeworkExamReportsOCReading.completed_at
-            ) == exam_date
+            sql_local_date(AdminHomeworkExamReportsOCReading.completed_at, center_tz) == exam_date
         )
         .order_by(
             AdminHomeworkExamReportsOCReading.completed_at.desc()
@@ -130953,8 +130928,10 @@ async def upload_word_naplan(
 def get_available_naplan_batches(
     class_year: int,
     date: str,
+    center_code: str | None = None,
     db: Session = Depends(get_db),
 ):
+    center_tz = get_center_time_zone(db, center_code)
     print("\n" + "=" * 80)
     print("📦 AVAILABLE NAPLAN BATCHES ENDPOINT START")
     print("=" * 80)
@@ -130964,12 +130941,7 @@ def get_available_naplan_batches(
     print(f"   date       = {date}")
 
     try:
-        sydney_upload_date = func.date(
-            func.timezone(
-                "Australia/Sydney",
-                QuestionNumeracyLC.created_at
-            )
-        )
+        upload_date = sql_local_date(QuestionNumeracyLC.created_at, center_tz)
 
         # --------------------------------------------------
         # STEP 1: Verify matching rows before distinct query
@@ -130981,7 +130953,7 @@ def get_available_naplan_batches(
             .filter(
                 QuestionNumeracyLC.year == class_year,
                 func.lower(QuestionNumeracyLC.subject) == "numeracy",
-                sydney_upload_date == datetime.strptime(
+                upload_date == datetime.strptime(
                     date, "%Y-%m-%d"
                 ).date(),
             )
@@ -131013,7 +130985,7 @@ def get_available_naplan_batches(
             .filter(
                 QuestionNumeracyLC.year == class_year,
                 func.lower(QuestionNumeracyLC.subject) == "numeracy",
-                sydney_upload_date == datetime.strptime(
+                upload_date == datetime.strptime(
                     date, "%Y-%m-%d"
                 ).date(),
                 QuestionNumeracyLC.batch_id.isnot(None)
@@ -131043,7 +131015,7 @@ def get_available_naplan_batches(
             .filter(
                 QuestionNumeracyLC.year == class_year,
                 func.lower(QuestionNumeracyLC.subject) == "numeracy",
-                sydney_upload_date == datetime.strptime(
+                upload_date == datetime.strptime(
                     date, "%Y-%m-%d"
                 ).date(),
                 QuestionNumeracyLC.batch_id.isnot(None)
@@ -131306,7 +131278,7 @@ def retrieve_week_number(request: WeekRequest, db: Session = Depends(get_db)):
         input_monday = input_date - timedelta(days=input_date.weekday())  # weekday(): Mon=0 ... Sun=6
 
         # Get the current date
-        today = datetime.now(timezone.utc).date()
+        today = local_today(DEFAULT_TIMEZONE)
         current_monday = today - timedelta(days=today.weekday())
 
         # Calculate number of weeks between input week and current week
@@ -133267,8 +133239,10 @@ def get_guest_users(
             "contact": guest.contact,
             "category": guest.category,
             "class_year": guest.class_year,
-            "registered_at": guest.registered_at,
-            "last_login": guest.last_login,
+            "registered_at": to_local(guest.registered_at, "UTC"),
+            "last_login": (
+                to_local(guest.last_login, "UTC") if guest.last_login else None
+            ),
             "is_active": guest.is_active,
         }
         for guest in guests
@@ -134127,7 +134101,7 @@ def calculate_week_number(date_str: str) -> int:
         input_date = datetime.strptime(date_str, "%Y-%m-%d").date()
         input_monday = input_date - timedelta(days=input_date.weekday())
 
-        today = datetime.now(timezone.utc).date()
+        today = local_today(DEFAULT_TIMEZONE)
         current_monday = today - timedelta(days=today.weekday())
 
         delta_days = (current_monday - input_monday).days
@@ -134198,7 +134172,7 @@ def submit_quiz_answer(
             detail="No active academic term."
         )
 
-    today = date.today()
+    today = center_today(db, student.center_code)
 
     current_session = (
         (today - term.start_date).days // 7
@@ -134429,7 +134403,7 @@ def get_parent_current_gamified_quiz(
     # Determine current session
     # ------------------------------------
 
-    today = date.today()
+    today = center_today(db, student.center_code)
 
     if today < term.start_date or today > term.end_date:
         raise HTTPException(
@@ -134637,7 +134611,7 @@ def parent_submit_quiz_answer(
             detail="No active academic term."
         )
 
-    today = date.today()
+    today = center_today(db, student.center_code)
 
     if today < term.start_date or today > term.end_date:
         raise HTTPException(
@@ -135006,7 +134980,7 @@ def submit_quiz_answer(
             detail="No active academic term."
         )
 
-    today = date.today()
+    today = center_today(db, student.center_code)
 
     current_session = (
         (today - term.start_date).days // 7
