@@ -74,7 +74,7 @@ from googleapiclient.errors import HttpError
 from google.cloud import storage
 
 from fastapi.middleware.cors import CORSMiddleware 
-from auth import AuthMiddleware, issue_token
+from auth import AuthMiddleware, issue_token, request_claims
 from pydantic import BaseModel, EmailStr, Field
 from dotenv import load_dotenv
 from werkzeug.security import generate_password_hash
@@ -399,6 +399,24 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+def require_super_admin(request: Request, db: Session = Depends(get_db)):
+    """Only a signed-in super admin may continue, whatever AUTH_MODE is.
+
+    The account is looked up each time, so deleting an admin also ends any
+    login they still have open.
+    """
+    claims = request_claims(request)
+    if not claims or claims.get("kind") != "admin":
+        raise HTTPException(status_code=401, detail="Please sign in again")
+    admin = db.query(AdminUser).filter(AdminUser.username == claims["sub"]).first()
+    if not admin:
+        raise HTTPException(status_code=401, detail="Please sign in again")
+    if admin.role != "SUPER_ADMIN":
+        raise HTTPException(status_code=403, detail="Only a super admin can do this")
+    return admin
+
 
 def send_parent_teacher_interview_reminder_email(
     to_email: str,
@@ -22366,7 +22384,7 @@ def get_academic_years(
         "academic_years": [int(row.year) for row in years]
     }
 
-@app.delete("/delete-center-teacher/{teacher_id}")
+@app.delete("/delete-center-teacher/{teacher_id}", dependencies=[Depends(require_super_admin)])
 def delete_center_teacher(
     teacher_id: int,
     db: Session = Depends(get_db),
@@ -22397,7 +22415,7 @@ def delete_center_teacher(
         "message": "Teacher deleted successfully."
     }
 
-@app.put("/update-center-teacher/{teacher_id}")
+@app.put("/update-center-teacher/{teacher_id}", dependencies=[Depends(require_super_admin)])
 def update_center_teacher(
     teacher_id: int,
     request: AddCenterTeacherRequest,
@@ -22468,7 +22486,7 @@ def update_center_teacher(
         "message": "Teacher updated successfully."
     }
 
-@app.get("/get-all-center-teachers")
+@app.get("/get-all-center-teachers", dependencies=[Depends(require_super_admin)])
 def get_all_center_teachers(
     db: Session = Depends(get_db),
 ):
@@ -22510,7 +22528,7 @@ def get_all_center_teachers(
     return {
         "teachers": result
     }
-@app.post("/center-teacher/add-center-teacher")
+@app.post("/center-teacher/add-center-teacher", dependencies=[Depends(require_super_admin)])
 def add_center_teacher(
     request: AddCenterTeacherRequest,
     db: Session = Depends(get_db),
@@ -25489,7 +25507,7 @@ def student_login(
 # =========================
 
 
-@app.put("/center-admin/update-center-admin/{admin_id}")
+@app.put("/center-admin/update-center-admin/{admin_id}", dependencies=[Depends(require_super_admin)])
 def update_center_admin(
     admin_id: int,
     payload: AddCenterAdminRequest,
@@ -25653,7 +25671,7 @@ def get_students_by_center(
         "students": formatted_students
     }
 
-@app.get("/center-admin/get-all-center-admins")
+@app.get("/center-admin/get-all-center-admins", dependencies=[Depends(require_super_admin)])
 def get_all_center_admins(
     db: Session = Depends(get_db)
 ):
@@ -25696,7 +25714,7 @@ def get_all_center_admins(
 # Delete Center Admin API
 # =========================
 
-@app.delete("/center-admin/delete-center-admin/{admin_id}")
+@app.delete("/center-admin/delete-center-admin/{admin_id}", dependencies=[Depends(require_super_admin)])
 def delete_center_admin(
     admin_id: int,
     db: Session = Depends(get_db)
@@ -25769,7 +25787,7 @@ def edit_user(
     return {"message": f"User '{user.name}' updated successfully!"}
 
 
-@app.post("/center-admin/add-center-admin")
+@app.post("/center-admin/add-center-admin", dependencies=[Depends(require_super_admin)])
 def add_center_admin(
     payload: AddCenterAdminRequest,
     db: Session = Depends(get_db)
@@ -25864,7 +25882,7 @@ def get_center(
 # =========================
 # Update Center API
 # =========================
-@app.delete("/centers/delete-center/{center_code}")
+@app.delete("/centers/delete-center/{center_code}", dependencies=[Depends(require_super_admin)])
 def delete_center(
     center_code: str,
     db: Session = Depends(get_db)
@@ -25927,7 +25945,7 @@ def get_all_centers(
         "centers": formatted_centers
     }
 
-@app.put("/centers/update-center/{center_code}")
+@app.put("/centers/update-center/{center_code}", dependencies=[Depends(require_super_admin)])
 def update_center(
     center_code: str,
     payload: AddCenterRequest,
@@ -25973,7 +25991,7 @@ def update_center(
         }
     }
 
-@app.post("/centers/add-center")
+@app.post("/centers/add-center", dependencies=[Depends(require_super_admin)])
 def add_center(
     payload: AddCenterRequest,
     db: Session = Depends(get_db)

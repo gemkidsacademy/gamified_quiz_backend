@@ -1,0 +1,121 @@
+"""Only a super admin can manage centres, centre admins and centre teachers.
+
+Runs the real app against PostgreSQL, like test_center_dates_api.py.
+"""
+import pytest
+
+from test_center_dates_api import client, db, main  # noqa: F401  (fixtures)
+
+ADMIN = {
+    "username": "newadmin", "center_code": "SYD", "admin_name": "New Admin",
+    "email": "new@example.com", "phone_number": "1", "password": "new-pass",
+}
+TEACHER = {
+    "username": "t1", "password": "t-pass", "full_name": "Teacher One",
+    "center_code": "SYD", "email": "t1@example.com", "phone_number": "1",
+}
+CENTRE = {
+    "center_code": "NEW", "center_name": "New", "address": "1 St",
+    "phone_number": "1", "email": "c@example.com",
+    "time_zone": "Australia/Sydney", "status": "active",
+}
+ENDPOINTS = [
+    ("GET", "/center-admin/get-all-center-admins", None),
+    ("POST", "/center-admin/add-center-admin", ADMIN),
+    ("PUT", "/center-admin/update-center-admin/2", ADMIN),
+    ("DELETE", "/center-admin/delete-center-admin/2", None),
+    ("GET", "/get-all-center-teachers", None),
+    ("POST", "/center-teacher/add-center-teacher", TEACHER),
+    ("PUT", "/update-center-teacher/1", TEACHER),
+    ("DELETE", "/delete-center-teacher/1", None),
+    ("POST", "/centers/add-center", CENTRE),
+    ("PUT", "/centers/update-center/SYD", CENTRE),
+    ("DELETE", "/centers/delete-center/SYD", None),
+]
+each_endpoint = pytest.mark.parametrize("method,url,body", ENDPOINTS)
+
+
+@pytest.fixture
+def people(main, db, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("AUTH_TOKEN_SECRET", "test-secret-that-is-long-enough-1234")
+    for username, role in (("boss", "SUPER_ADMIN"), ("centre", "CENTER_ADMIN")):
+        db.add(main.AdminUser(
+            username=username, password="pass", full_name=username, role=role,
+            center_code="SYD", email=f"{username}@example.com",
+        ))
+    db.commit()
+
+
+def login(client, username):  # noqa: F811
+    response = client.post(
+        "/login-exam-module", json={"student_id": username, "password": "pass"}
+    )
+    assert response.status_code == 200, response.text
+    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+
+@pytest.mark.parametrize("mode", ["off", "log", "enforce"])
+@each_endpoint
+def test_needs_a_login(client, people, monkeypatch, mode, method, url, body):  # noqa: F811
+    monkeypatch.setenv("AUTH_MODE", mode)
+    assert client.request(method, url, json=body).status_code == 401
+
+
+@each_endpoint
+def test_refuses_other_logins(client, main, people, method, url, body):  # noqa: F811
+    headers = login(client, "centre")
+    assert client.request(method, url, json=body, headers=headers).status_code == 403
+    for kind in ("student", "parent", "teacher", "guest"):
+        # A student whose id happens to match the super admin's username.
+        token = main.issue_token(kind, "boss", "SUPER_ADMIN", "SYD")
+        headers = {"Authorization": f"Bearer {token}"}
+        assert client.request(method, url, json=body, headers=headers).status_code == 401
+
+
+def test_super_admin_manages_centre_admins(client, people):  # noqa: F811
+    boss = login(client, "boss")
+    added = client.post("/center-admin/add-center-admin", json=ADMIN, headers=boss)
+    assert added.status_code == 200, added.text
+    admin_id = added.json()["admin"]["id"]
+
+    listed = client.get("/center-admin/get-all-center-admins", headers=boss).json()
+    assert {a["username"] for a in listed["admins"]} == {"centre", "newadmin"}
+    assert all("password" not in a for a in listed["admins"])
+
+    changed = client.put(
+        f"/center-admin/update-center-admin/{admin_id}",
+        json={**ADMIN, "password": "changed"}, headers=boss,
+    )
+    assert changed.status_code == 200
+    for password, status in (("new-pass", 401), ("changed", 200)):
+        response = client.post(
+            "/login-exam-module", json={"student_id": "newadmin", "password": password}
+        )
+        assert response.status_code == status
+
+    url = f"/center-admin/delete-center-admin/{admin_id}"
+    assert client.delete(url, headers=boss).status_code == 200
+    listed = client.get("/center-admin/get-all-center-admins", headers=boss).json()
+    assert {a["username"] for a in listed["admins"]} == {"centre"}
+
+
+def test_super_admin_manages_teachers_and_centres(client, people):  # noqa: F811
+    boss = login(client, "boss")
+    assert client.post("/center-teacher/add-center-teacher", json=TEACHER, headers=boss).status_code == 200
+    teachers = client.get("/get-all-center-teachers", headers=boss).json()["teachers"]
+    assert [t["username"] for t in teachers] == ["t1"]
+    teacher_url = f"center-teacher/{teachers[0]['id']}"
+    assert client.put(f"/update-{teacher_url}", json=TEACHER, headers=boss).status_code == 200
+    assert client.delete(f"/delete-{teacher_url}", headers=boss).status_code == 200
+
+    assert client.post("/centers/add-center", json=CENTRE, headers=boss).status_code == 200
+    assert client.put("/centers/update-center/NEW", json=CENTRE, headers=boss).status_code == 200
+    assert client.delete("/centers/delete-center/NEW", headers=boss).status_code == 200
+
+
+def test_deleting_an_admin_ends_their_login(client, main, db, people):  # noqa: F811
+    boss = login(client, "boss")
+    db.query(main.AdminUser).filter_by(username="boss").delete()
+    db.commit()
+    response = client.get("/center-admin/get-all-center-admins", headers=boss)
+    assert response.status_code == 401
