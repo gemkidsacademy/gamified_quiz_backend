@@ -10,6 +10,7 @@ import pytest
 
 from test_center_dates_api import client, db, main  # noqa: F401
 from test_naplan_writing import naplan_reply
+from test_selective_writing import selective_reply
 from test_writing_marking import reply
 
 ESSAY = "It rained all day and we went out to play in it."
@@ -36,7 +37,9 @@ def says(text):
 
 def marks(program, score):
     """The AI's reply that gives this score."""
-    return naplan_reply(only=score) if program == "naplan" else reply(score)
+    if program == "naplan":
+        return naplan_reply(only=score)
+    return selective_reply(score) if program == "selective" else reply(score)
 
 
 def start(main, db, client, program):
@@ -135,14 +138,30 @@ def test_homework_essay_is_not_given_zero_when_marking_fails(main, db, client, a
                          params={"student_id": "SYD_selective"})
     assert waiting.json()["detail"] == main.WRITING_NOT_MARKED
 
-    ai.side_effect = [says(reply(20))]
+    ai.side_effect = [says(selective_reply(20))]
     assert submit(client, "selective", url=url)["writing_score"] == 20
     db.expire_all()
     report = db.query(main.AdminHomeworkExamReportsWriting).one()
     assert (report.writing_score, report.score_percent) == (20, 80)
     assert db.query(main.AdminHomeworkExamResponseWriting).one().essay_text == ESSAY
     marks = db.query(main.StudentHomeworkWriting).one().report_json["categories"]
-    assert marks["ideas_content"]["score"] == 4
+    assert [(part["score"], part["max_score"]) for part in marks.values()] == [(15, 15), (5, 10)]
+
+
+def test_selective_essay_in_the_printed_report(main, db, client, ai):
+    start(main, db, client, "selective")
+    ai.side_effect = [says(selective_reply(18))]
+    submit(client, "selective")
+    attempt = db.query(main.StudentExamWriting).one()
+    report = main.build_writing_topic_report_by_attempt(attempt_id=attempt.id, db=db)
+    assert [(row["topic"], row["correct"], row["total_questions"])
+            for row in report["topic_breakdown"]] == [
+        ("Content, Form, Organisation and Style", 15, 15),
+        ("Sentences, Punctuation and Spelling", 3, 10)]
+    assert report["overall"]["score_percent"] == 72
+    # One part is the strength and the other the area to improve, never both.
+    assert [row["correct"] for row in report["top_strengths"]] == [15]
+    assert [row["correct"] for row in report["improvement_areas"]] == [3]
 
 
 # ------------------------------------------------------ selective readiness

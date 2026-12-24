@@ -5,6 +5,7 @@ asked for again if it cannot be used. The readiness band is worked out from the
 score here rather than taken from the AI's wording.
 """
 import json
+import re
 
 MAX_WRITING_SCORE = 25
 MAX_CATEGORY_SCORE = 5
@@ -40,7 +41,7 @@ class MarkingError(Exception):
 def max_score(evaluation=None):
     """What an essay was marked out of.
 
-    New NAPLAN essays keep their own maximum. All others are out of 25.
+    New NAPLAN and Selective essays keep their own maximum. All others are out of 25.
     """
     if isinstance(evaluation, dict):
         return evaluation.get("max_score") or MAX_WRITING_SCORE
@@ -139,6 +140,39 @@ def parse_evaluation(reply, exam_name):
         "selective_readiness_band": readiness_band(score, exam_name),
         "categories": categories,
         "teacher_feedback": str(raw.get("teacher_feedback") or ""),
+    }
+
+
+FEWEST_WORDS = 5
+NOT_ATTEMPTED = (
+    "No meaningful response was submitted. The student must attempt the task to receive a score."
+)
+
+
+def is_blank(essay_text):
+    """Too short to mark. The essay may have formatting tags."""
+    return len(re.sub(r"<[^>]*>", " ", essay_text or "").split()) < FEWEST_WORDS
+
+
+def no_marks(rubric):
+    return {
+        key: {"score": 0, "strengths": [], "improvements": ["No writing to mark"]}
+        for key in rubric
+    }
+
+
+def build_evaluation(rubric, categories, feedback, band, **details):
+    """An evaluation that carries its own category names and highest marks."""
+    return {
+        **details,
+        "overall_score": sum(item["score"] for item in categories.values()),
+        "max_score": sum(maximum for _, maximum in rubric.values()),
+        "selective_readiness_band": band,
+        "categories": {
+            key: {**categories[key], "label": label, "max_score": maximum}
+            for key, (label, maximum) in rubric.items()
+        },
+        "teacher_feedback": feedback,
     }
 
 

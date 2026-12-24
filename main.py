@@ -25,6 +25,7 @@ import exam_explanations
 from exam_answers import hide_answers, reading_label, reading_topic
 import exam_scores
 import naplan_writing
+import selective_writing
 import naplan_marking
 from writing_marking import (
     JSON_FORMAT as WRITING_JSON_FORMAT,
@@ -85446,6 +85447,10 @@ def submit_homework_writing(
                 ask_ai_to_mark_writing, topic, homework.question_text,
                 essay_text, homework.class_year
             )
+        elif class_name != "oc":
+            evaluation = selective_writing.mark(
+                ask_ai_to_mark_writing, writing_type, homework.question_text, essay_text
+            )
         else:
             evaluation = mark_writing(
                 lambda: ask_ai_to_mark_writing(prompt),
@@ -85834,7 +85839,7 @@ def submit_writing_exam(
     """
     is_low_quality = word_count < 5
 
-    if is_low_quality and class_name != "naplan":
+    if is_low_quality and class_name == "oc":
         evaluation = {
             "overall_score": 0,
             "selective_readiness_band": f"Well below {exam_short_name} standard at this stage",
@@ -85856,6 +85861,11 @@ def submit_writing_exam(
                 evaluation = naplan_writing.mark(
                     ask_ai_to_mark_writing, topic, generated_exam.question_text,
                     essay_text, generated_exam.class_year
+                )
+            elif class_name != "oc":
+                evaluation = selective_writing.mark(
+                    ask_ai_to_mark_writing, writing_response.writing_type,
+                    generated_exam.question_text, essay_text
                 )
             else:
                 evaluation = mark_writing(
@@ -86227,8 +86237,10 @@ def build_writing_topic_report_by_attempt(
         reverse=True
     )
 
-    top_strengths = sorted_topics[:2]
-    improvement_areas = sorted_topics[-2:]
+    # Never list the same part of the writing as a strength and a weakness.
+    shown = min(2, len(sorted_topics) // 2)
+    top_strengths = sorted_topics[:shown]
+    improvement_areas = sorted_topics[-shown:]
 
     score = evaluation.get(
         "overall_score",

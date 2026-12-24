@@ -160,8 +160,6 @@ LEVELS = ("Needs additional support", "Developing", "Strong", "Exceeding")
 # The lowest marks for Developing, Strong and Exceeding in each year.
 LEVEL_STARTS = {3: (12, 17, 25), 5: (18, 22, 30), 7: (21, 26, 34), 9: (23, 29, 36)}
 
-FEWEST_WORDS = 5
-
 TYPE_WORDS = {
     NARRATIVE: r"narrative|stor(y|ies)|imaginative|recount",
     PERSUASIVE: r"persua\w*|convinc\w*|opinions?|argu\w*|agree|disagree",
@@ -251,14 +249,8 @@ STUDENT'S ESSAY
 
 def _evaluation(text_type, categories, feedback, class_year):
     score = sum(item["score"] for item in categories.values())
-    return {
-        "text_type": text_type,
-        "overall_score": score,
-        "max_score": MAXIMUM[text_type],
-        "selective_readiness_band": level(score, class_year),
-        "categories": categories,
-        "teacher_feedback": feedback,
-    }
+    return writing_marking.build_evaluation(
+        RUBRICS[text_type], categories, feedback, level(score, class_year), text_type=text_type)
 
 
 def parse_evaluation(reply, class_year, text_type=None):
@@ -267,34 +259,18 @@ def parse_evaluation(reply, class_year, text_type=None):
     if text_type not in RUBRICS:
         raise writing_marking.MarkingError("the text type is missing")
     categories = writing_marking.read_categories(raw, RUBRICS[text_type])
-    for key, (label, maximum) in RUBRICS[text_type].items():
-        categories[key].update(label=label, max_score=maximum)
     return _evaluation(
         text_type, categories, str(raw.get("teacher_feedback") or ""), class_year
-    )
-
-
-def not_attempted(class_year, text_type=None):
-    text_type = text_type or NARRATIVE
-    categories = {
-        key: {
-            "score": 0, "strengths": [], "improvements": ["No writing to mark"],
-            "label": label, "max_score": maximum,
-        }
-        for key, (label, maximum) in RUBRICS[text_type].items()
-    }
-    return _evaluation(
-        text_type, categories,
-        "No meaningful response was submitted. The student must attempt the task to receive a score.",
-        class_year,
     )
 
 
 def mark(ask, topic, question_text, essay_text, class_year):
     """Marks one essay. ask(prompt) returns the AI's reply."""
     text_type = find_text_type(topic, question_text)
-    if len(re.sub(r"<[^>]*>", " ", essay_text or "").split()) < FEWEST_WORDS:
-        return not_attempted(class_year, text_type)
+    if writing_marking.is_blank(essay_text):
+        text_type = text_type or NARRATIVE
+        return _evaluation(text_type, writing_marking.no_marks(RUBRICS[text_type]),
+                           writing_marking.NOT_ATTEMPTED, class_year)
     prompt = build_prompt(question_text, essay_text, text_type)
     return writing_marking.ask_until_marked(
         lambda: parse_evaluation(ask(prompt), class_year, text_type)
