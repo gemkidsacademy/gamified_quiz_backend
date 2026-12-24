@@ -17,7 +17,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, EmailStr
 from sqlalchemy import Boolean, Column, DateTime, Integer, String, Text, text
 from sqlalchemy.orm import declarative_base
 
@@ -77,6 +77,7 @@ class HealthSettings(HealthBase):
 
 class EmailAlerts(BaseModel):
     on: bool
+    email: EmailStr | None = None  # the admin's own address if left out
 
 
 def check(key, group, name, used_for, result, date=None):
@@ -440,6 +441,14 @@ def alert_email(alerts):
     )
 
 
+def welcome_email():
+    return "Gem AI health emails are on", (
+        "<p>This address now gets an email when the Gem AI health check finds something urgent.</p>"
+        '<p><a href="https://gemai.gemkidsacademy.com.au/admin/health">Open the health dashboard</a> '
+        "to change the address or turn these emails off.</p>"
+    )
+
+
 class HealthMonitor:
     def __init__(self, session_factory, sources, send_email, fetch_dates=dates.fetch_openai_list,
                  now=utc_now):
@@ -548,7 +557,10 @@ def create_router(monitor, require_super_admin):
     def read(admin=Depends(require_super_admin)):
         db = monitor.session_factory()
         try:
-            return monitor.report(db)
+            report = monitor.report(db)
+            # The address to suggest before one is chosen.
+            report["email_alerts"]["email"] = report["email_alerts"]["email"] or admin.email
+            return report
         finally:
             db.close()
 
@@ -560,13 +572,24 @@ def create_router(monitor, require_super_admin):
 
     @router.put("/email-alerts")
     def email_alerts(choice: EmailAlerts, admin=Depends(require_super_admin)):
-        if choice.on and not admin.email:
-            raise HTTPException(status_code=400, detail="Your admin account has no email address.")
+        email = choice.email or admin.email
+        if choice.on and not email:
+            raise HTTPException(status_code=400, detail="Enter the email address to use.")
+        if choice.on:
+            try:
+                monitor.send_email(email, *welcome_email())
+            except Exception as error:
+                print(f"[HEALTH] welcome email failed: {type(error).__name__}")
+                raise HTTPException(
+                    status_code=502,
+                    detail="The test email couldn't be sent, so nothing was changed. "
+                           "Check the SendGrid row above.") from None
         db = monitor.session_factory()
         try:
             settings = monitor.settings(db)
             settings.email_alerts = choice.on
-            settings.email = admin.email if choice.on else None
+            if choice.on:
+                settings.email = email
             settings.emailed = "[]"  # the next check emails what is urgent then
             db.commit()
         finally:

@@ -301,6 +301,7 @@ def test_emails_only_when_on_and_only_for_new_problems(world):
 
     body = world.boss.put("/health-dashboard/email-alerts", json={"on": True}).json()
     assert body["email_alerts"] == {"on": True, "email": "boss@example.com"}
+    assert world.emails.pop()[:2] == ("boss@example.com", "Gem AI health emails are on")
     world.monitor.run()
     world.monitor.run()
     assert len(world.emails) == 1
@@ -326,7 +327,23 @@ def test_emails_only_when_on_and_only_for_new_problems(world):
     assert len(world.emails) == 3
 
 
-def test_email_alerts_need_an_address(world):
-    answer = world.anyone.put("/health-dashboard/email-alerts", json={"on": True},
-                              headers={"x-role": "SUPER_ADMIN"})
-    assert answer.status_code == 400
+def test_an_admin_without_an_address_enters_one(world):
+    role = {"x-role": "SUPER_ADMIN"}
+    url = "/health-dashboard/email-alerts"
+    assert world.anyone.put(url, json={"on": True}, headers=role).status_code == 400
+    wrong = world.anyone.put(url, json={"on": True, "email": "not an address"}, headers=role)
+    assert wrong.status_code == 422
+
+    body = world.anyone.put(url, json={"on": True, "email": "me@example.com"}, headers=role).json()
+    assert body["email_alerts"] == {"on": True, "email": "me@example.com"}
+    # Turned off, the address is remembered for next time.
+    body = world.anyone.put(url, json={"on": False}, headers=role).json()
+    assert body["email_alerts"] == {"on": False, "email": "me@example.com"}
+
+
+def test_stays_off_when_the_test_email_fails(world):
+    world.fail_email = True
+    answer = world.boss.put("/health-dashboard/email-alerts", json={"on": True})
+    assert answer.status_code == 502 and "nothing was changed" in answer.json()["detail"]
+    body = world.boss.get("/health-dashboard").json()
+    assert body["email_alerts"] == {"on": False, "email": "boss@example.com"}
