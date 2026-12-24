@@ -60,6 +60,7 @@ def main():
             for number, q in enumerate(quiz["questions"], start=1):
                 print(f"{number}. {q['prompt']}\n   " + "   ".join(q["options"]))
                 print(f"   Answer: {q['answer']}")
+                print(f"   Why: {q['explanation'] or '(left out)'}")
     print(f"\n{failed} of {len(models) * len(QUIZZES)} quizzes could not be made.")
     sys.exit(1 if failed else 0)
 

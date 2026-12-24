@@ -32,7 +32,7 @@ def assert_well_formed(quiz):
     assert set(quiz) == {"quiz_title", "instructions", "questions"}
     assert len(quiz["questions"]) == 5
     for q in quiz["questions"]:
-        assert set(q) == {"category", "prompt", "options", "answer"}
+        assert set(q) == {"category", "prompt", "options", "answer", "explanation"}
         assert [o[:3] for o in q["options"]] == ["A) ", "B) ", "C) ", "D) "]
         assert len({o[3:] for o in q["options"]}) == 4
         assert q["options"].count(q["answer"]) == 1
@@ -100,8 +100,8 @@ def test_no_quiz_rather_than_an_unchecked_one():
 def test_the_checker_is_not_told_the_answer_and_runs_twice():
     ai = FakeAI(sums(7))
     make(ai)
-    checks = ai.requests[1:]
-    assert len(checks) == quiz_generator.CHECKS == 2
+    checks = ai.requests[1:3]  # after them come the explanations
+    assert quiz_generator.CHECKS == 2 and len(ai.requests) == 5
     for check in checks:
         assert "correct_answer" not in str(check["messages"])
 
@@ -229,7 +229,7 @@ def test_claude_is_used_first_once_its_key_is_set(monkeypatch):
     ai = FakeAI(sums(7))
     with mock.patch.object(quiz_generator, "_ask_claude", side_effect=RuntimeError) as claude:
         assert_well_formed(make(ai))  # OpenAI is the backup
-    assert claude.call_count == 3
+    assert claude.call_count == 5  # writing, 2 checks, explaining, checking that
 
 
 def test_the_ai_is_not_asked_to_write_out_its_reasoning():
@@ -255,3 +255,28 @@ def test_an_unfinished_claude_reply_is_not_used(stop_reason, category):
         client.return_value.messages.create.return_value = reply
         with pytest.raises(ValueError, match=category or stop_reason):
             quiz_generator._ask_claude("claude-opus-5-6", "s", "u", {})
+
+
+# ------------------------------------------------------------- explanations
+
+
+def test_an_explanation_that_fails_its_check_is_left_out():
+    quiz = make(FakeAI(sums(7), bad_notes={3: "wrong"}))
+    assert [q["explanation"] for q in quiz["questions"]] == [
+        "Because of rule 1.", "Because of rule 2.", "", "Because of rule 4.", "Because of rule 5.",
+    ]
+
+
+def test_a_quiz_is_kept_when_no_explanations_can_be_written():
+    ai = FakeAI(sums(7))
+    reply = ai.reply
+
+    def down(**request):
+        if "explanations" in request["response_format"]["json_schema"]["schema"]["properties"]:
+            raise RuntimeError("AI is down")
+        return reply(**request)
+
+    ai.chat.completions.create.side_effect = down
+    quiz = make(ai)
+    assert_well_formed(quiz)
+    assert [q["explanation"] for q in quiz["questions"]] == [""] * 5

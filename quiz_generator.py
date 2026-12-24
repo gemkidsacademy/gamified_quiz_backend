@@ -6,6 +6,10 @@ options, and the jumbled letters of a word scramble. Every question is then
 solved again by separate AI calls that are not told the answer. A question is
 kept only if each of them arrives at that answer and at no other option.
 
+The finished questions then each get a short explanation for the review that
+students see afterwards. Another AI call checks those, and an explanation that
+fails is left out: it never costs the class its quiz.
+
 Claude is used when ANTHROPIC_API_KEY is set, with OpenAI as the backup.
 Without that key only OpenAI is used.
 """
@@ -140,6 +144,24 @@ CHECK_SCHEMA = _object(
                 "items": {"type": "string", "enum": list(LETTERS)},
             },
             problem={"type": "string", "enum": PROBLEMS},
+        ),
+    },
+)
+
+
+EXPLAIN_SCHEMA = _object(
+    explanations={
+        "type": "array",
+        "items": _object(number={"type": "integer"}, explanation=TEXT),
+    },
+)
+
+EXPLANATION_CHECK_SCHEMA = _object(
+    explanations={
+        "type": "array",
+        "items": _object(
+            number={"type": "integer"},
+            problem={"type": "string", "enum": ["none", "wrong", "confusing", "too_hard"]},
         ),
     },
 )
@@ -358,6 +380,63 @@ def check_questions(openai_client, models, details, activity_type, questions):
     return verdicts
 
 
+# ------------------------------------------------------------- explaining
+
+
+EXPLAINER = """You write the short notes that students read next to each question after they have finished a quiz. The right answer is given to you.
+
+For every question, write one or two short sentences (at most 40 words) that teach why the right answer is right:
+- For maths, show the calculation, such as "10 x 8 = 80, then 80 - 12 = 68."
+- For a word scramble, say what the word means and how it fits the clue.
+- Otherwise, name the clue or rule that decides it.
+- Speak to the student in simple words that suit the year level, in the country's own spelling. Be friendly, with no praise or blame, because you do not know what they answered.
+- Refer to an option by its words, never by its letter.
+- State only facts you are sure of. Plain text, no headings or lists."""
+
+EXPLANATION_CHECKER = """You are a careful teacher checking the notes that students read after a quiz. Each question comes with its right answer and its note.
+
+For every question, choose one problem:
+- "wrong": the note has a mistake in a fact or calculation, or supports a different answer
+- "confusing": it does not really explain the answer, or could mislead the student
+- "too_hard": students of this year level would not understand it
+- "none": it is fine"""
+
+
+def explain_questions(openai_client, models, details, activity_type, questions):
+    """One checked explanation per question, or "" where there is no good one."""
+    blocks = [
+        f"Question {number}: {q['prompt']}\n" + "\n".join(q["options"])
+        + f"\nRight answer: {q['answer']}"
+        for number, q in enumerate(questions, start=1)
+    ]
+    heading = f"{details}\nActivity type: {activity_type}\n\n"
+    try:
+        reply = ask(
+            openai_client, models, EXPLAINER, heading + "\n\n".join(blocks), EXPLAIN_SCHEMA,
+        )
+        notes = {e["number"]: _plain(e["explanation"]) for e in reply["explanations"]}
+        checked = ask(
+            openai_client, models, EXPLANATION_CHECKER,
+            heading + "\n\n".join(
+                f"{block}\nNote: {notes.get(number, '')}"
+                for number, block in enumerate(blocks, start=1)
+            ),
+            EXPLANATION_CHECK_SCHEMA,
+        )
+    except QuizGenerationError as error:
+        print(f"[QUIZ] no explanations: {error}")
+        return [""] * len(questions)
+
+    problems = {c["number"]: c["problem"] for c in checked["explanations"]}
+    kept = []
+    for number in range(1, len(questions) + 1):
+        problem = problems.get(number, "not checked")
+        if problem != "none":
+            print(f"[QUIZ] explanation left out ({problem}): {notes.get(number, '')}")
+        kept.append(notes.get(number, "") if problem == "none" else "")
+    return kept
+
+
 # ------------------------------------------------------------- the quiz
 
 
@@ -413,10 +492,16 @@ def generate_quiz(
             else:
                 accepted.append(question)
         if len(accepted) >= QUESTIONS:
+            questions = accepted[:QUESTIONS]
+            explanations = explain_questions(
+                openai_client, models, details, activity_type, questions
+            )
+            for question, explanation in zip(questions, explanations):
+                question["explanation"] = explanation
             return {
                 "quiz_title": heading[0] or topic,
                 "instructions": heading[1] or "Choose the best answer for each question.",
-                "questions": accepted[:QUESTIONS],
+                "questions": questions,
             }
 
     raise QuizGenerationError(

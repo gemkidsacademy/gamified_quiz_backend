@@ -26,10 +26,11 @@ def sums(count, start=0):
 class FakeAI:
     """Hands out one batch of questions per writing request."""
 
-    def __init__(self, *batches, problems=None, broken_models=()):
+    def __init__(self, *batches, problems=None, broken_models=(), bad_notes=None):
         self.batches = list(batches)
         self.problems = problems or {}
         self.broken_models = broken_models
+        self.bad_notes = bad_notes or {}  # question number: problem found
         self.requests = []
         create = mock.Mock(side_effect=self.reply)
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=create))
@@ -46,6 +47,14 @@ class FakeAI:
                 "questions": [q.raw for q in batch],
             }
             self.known = {q.raw["prompt"]: q.right for q in batch}
+        elif "explanations" in schema["properties"]:
+            text = request["messages"][-1]["content"]
+            numbers = [int(n) for n in re.findall(r"^Question (\d+): ", text, re.M)]
+            fields = schema["properties"]["explanations"]["items"]["properties"]
+            body = {"explanations": [
+                {"number": n, "problem": self.bad_notes.get(n, "none")} if "problem" in fields
+                else {"number": n, "explanation": f"Because of rule {n}."} for n in numbers
+            ]}
         else:
             body = {"questions": self.check(request["messages"][-1]["content"])}
         message = SimpleNamespace(content=json.dumps(body))
