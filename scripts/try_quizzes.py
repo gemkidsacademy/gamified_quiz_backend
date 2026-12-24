@@ -2,7 +2,8 @@
 
     OPENAI_API_KEY=... ANTHROPIC_API_KEY=... python scripts/try_quizzes.py
 
-An AI without a key is skipped. This costs real money, a few dollars at most.
+An AI without a key is skipped. TRY_ONLY=claude tries only names that start so.
+This costs real money, a few dollars at most.
 The topics are ones that went wrong in live quizzes in 2026.
 """
 import os
@@ -35,6 +36,8 @@ def main():
 
         openai_client = OpenAI()
         models += OPENAI_MODELS
+    only = os.getenv("TRY_ONLY", "")
+    models = [m for m in models if m.startswith(only)]
     if not models:
         sys.exit("Set OPENAI_API_KEY, ANTHROPIC_API_KEY or both.")
 

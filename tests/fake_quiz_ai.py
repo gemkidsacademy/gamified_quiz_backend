@@ -9,7 +9,7 @@ def question(prompt, answer, *wrong, right=None):
     """A question as the AI writes it. `right` is what a checker finds instead."""
     return SimpleNamespace(
         raw={
-            "working": "", "prompt": prompt, "correct_answer": answer,
+            "prompt": prompt, "correct_answer": answer,
             "wrong_answers": list(wrong),
         },
         right=[answer] if right is None else right,
@@ -49,7 +49,8 @@ class FakeAI:
         else:
             body = {"questions": self.check(request["messages"][-1]["content"])}
         message = SimpleNamespace(content=json.dumps(body))
-        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+        usage = SimpleNamespace(prompt_tokens=1, completion_tokens=1)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=usage)
 
     def check(self, text):
         checked = []
@@ -59,7 +60,7 @@ class FakeAI:
             source = next(p for p in self.known if p in prompt)
             right = [r.lower() for r in self.known[source]]
             checked.append({
-                "number": int(number), "working": "",
+                "number": int(number),
                 "correct_options": [k for k, v in options.items() if v.lower() in right],
                 "problem": self.problems.get(source, "none"),
             })
