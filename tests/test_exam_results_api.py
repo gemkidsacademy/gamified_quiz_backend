@@ -9,6 +9,7 @@ from unittest import mock
 import pytest
 
 from test_center_dates_api import client, db, main  # noqa: F401
+from test_naplan_writing import naplan_reply
 from test_writing_marking import reply
 
 ESSAY = "It rained all day and we went out to play in it."
@@ -33,6 +34,11 @@ def says(text):
     return mock.Mock(output_text=text)
 
 
+def marks(program, score):
+    """The AI's reply that gives this score."""
+    return naplan_reply(only=score) if program == "naplan" else reply(score)
+
+
 def start(main, db, client, program):
     class_year, url = PROGRAMS[program]
     db.add(main.GeneratedExamWriting(
@@ -55,7 +61,7 @@ def submit(client, program, text=ESSAY, url="/api/exams/writing/submit"):
 @each_program
 def test_badly_formatted_marks_do_not_stop_a_submission(main, db, client, ai, program):
     start(main, db, client, program)
-    ai.side_effect = [says("```json\n" + reply(20, selective_readiness_band="?") + "\n```")]
+    ai.side_effect = [says("```json\n" + marks(program, 20) + "\n```")]
     assert submit(client, program)["writing_score"] == 20
 
     attempt = db.query(main.StudentExamWriting).one()
@@ -87,7 +93,7 @@ def test_essay_is_kept_and_can_be_marked_later(main, db, client, ai, program):
     sat = datetime(2026, 12, 10, 1, 0, tzinfo=timezone.utc)
     attempt.completed_at = sat
     db.commit()
-    ai.side_effect = [says(reply(18))]
+    ai.side_effect = [says(marks(program, 18))]
     assert submit(client, program, text="A different essay")["writing_score"] == 18
     assert ESSAY in ai.call_args.kwargs["input"]
     db.expire_all()

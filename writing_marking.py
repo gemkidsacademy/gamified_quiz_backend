@@ -37,9 +37,34 @@ class MarkingError(Exception):
     """The AI gave no usable marks."""
 
 
-def writing_percent(score):
-    """Writing is stored as a mark out of 25; other subjects as a percentage."""
-    return round(score / MAX_WRITING_SCORE * 100, 2)
+def max_score(evaluation=None):
+    """What an essay was marked out of.
+
+    New NAPLAN essays keep their own maximum. All others are out of 25.
+    """
+    if isinstance(evaluation, dict):
+        return evaluation.get("max_score") or MAX_WRITING_SCORE
+    return MAX_WRITING_SCORE
+
+
+def writing_percent(score, evaluation=None):
+    """Writing is stored as marks; other subjects as a percentage."""
+    return round((score or 0) / max_score(evaluation) * 100, 2)
+
+
+def category_marks(evaluation):
+    """(name, mark, highest mark, category) for each category of an essay."""
+    categories = (evaluation or {}).get("categories") or {}
+    if (evaluation or {}).get("max_score"):
+        return [
+            (item["label"], item["score"], item["max_score"], item)
+            for item in categories.values()
+        ]
+    return [
+        (label.replace(" and ", " & "), categories.get(key, {}).get("score", 0),
+         MAX_CATEGORY_SCORE, categories.get(key, {}))
+        for key, label in CATEGORIES.items()
+    ]
 
 
 def readiness_band(score, exam_name):
@@ -72,32 +97,42 @@ def _comments(value, name):
     return [str(item) for item in value]
 
 
-def parse_evaluation(reply, exam_name):
+def read_json(reply):
     """Reads the AI's reply, with or without text around the JSON."""
     reply = reply or ""
     start, end = reply.find("{"), reply.rfind("}")
     if start < 0 or end < start:
         raise MarkingError("no JSON in the reply")
     try:
-        raw = json.loads(reply[start:end + 1])
+        return json.loads(reply[start:end + 1])
     except ValueError as error:
         raise MarkingError("the JSON cannot be read") from error
 
+
+def read_categories(raw, rubric):
+    """The marks for each category. rubric is {key: (label, highest mark)}."""
     given = raw.get("categories")
     if not isinstance(given, dict):
         raise MarkingError("categories are missing")
 
     categories = {}
-    for key, label in CATEGORIES.items():
+    for key, (label, maximum) in rubric.items():
         item = given.get(key, given.get(label))
         if not isinstance(item, dict):
             raise MarkingError(f"{key} is missing")
         categories[key] = {
-            "score": _score(item.get("score"), MAX_CATEGORY_SCORE, key),
+            "score": _score(item.get("score"), maximum, key),
             "strengths": _comments(item.get("strengths"), key),
             "improvements": _comments(item.get("improvements"), key),
         }
+    return categories
 
+
+def parse_evaluation(reply, exam_name):
+    raw = read_json(reply)
+    categories = read_categories(
+        raw, {key: (label, MAX_CATEGORY_SCORE) for key, label in CATEGORIES.items()}
+    )
     score = _score(raw.get("overall_score"), MAX_WRITING_SCORE, "overall_score")
     return {
         "overall_score": score,
@@ -107,12 +142,16 @@ def parse_evaluation(reply, exam_name):
     }
 
 
-def mark_writing(ask, exam_name, attempts=3):
-    """Calls ask() for the AI's reply until one can be used."""
+def ask_until_marked(mark, attempts=3):
+    """Calls mark() until the AI gives a reply that can be used."""
     for attempt in range(1, attempts + 1):
         try:
-            return parse_evaluation(ask(), exam_name)
+            return mark()
         except Exception as error:
             print(f"❌ Writing marking try {attempt} failed: {type(error).__name__}")
             last_error = error
     raise MarkingError("the AI gave no usable marks") from last_error
+
+
+def mark_writing(ask, exam_name, attempts=3):
+    return ask_until_marked(lambda: parse_evaluation(ask(), exam_name), attempts)
