@@ -142,7 +142,8 @@ def certificate_days(host):
 def _get(url, timeout=15, **options):
     import requests
 
-    return requests.get(url, timeout=timeout, **options)
+    headers = {"User-Agent": "GemAI-Health-Check", **options.pop("headers", {})}
+    return requests.get(url, timeout=timeout, headers=headers, **options)
 
 
 def _twice(attempt, pause=3):
@@ -154,11 +155,24 @@ def _twice(attempt, pause=3):
         return attempt()
 
 
-def check_website(hosts, get=_get, days_left=certificate_days, pause=3):
-    lowest = None
+def blocked_by_wordfence(response):
+    """Wordfence, the main website's firewall, turns visitors away with the
+    same 503 code as a site that is down, but says so on the page."""
+    page = response.text.lower()
+    return response.status_code in (403, 503) and (
+        "wordfence" in page or "access to this site has been limited" in page)
+
+
+def check_website(hosts, get=_get, days_left=certificate_days, pause=3, answers_elsewhere=None):
+    """answers_elsewhere: asks the same site another way, for a site that may
+    turn this server away while it works for everyone else."""
+    lowest, turned_away = None, None
     for host in hosts:
         try:
-            status = _twice(lambda: get(f"https://{host}/"), pause).status_code
+            response = _twice(lambda: get(f"https://{host}/"), pause)
+            if response.status_code >= 500:
+                time.sleep(pause)
+                response = get(f"https://{host}/")
             left = _twice(lambda: days_left(host), pause)
         except Exception as error:
             if "SSL" in type(error).__name__:  # from ssl or from requests
@@ -166,16 +180,27 @@ def check_website(hosts, get=_get, days_left=certificate_days, pause=3):
                                "Check the address in Railway (Settings, Networking).")
             return finding(CRITICAL, f"{host} didn't open.",
                            "Open it yourself. If it's down, check the host it runs on.")
+        status = response.status_code
         if status >= 400:
-            return finding(CRITICAL, f"{host} answered with error {status}.",
-                           "Open it yourself. If it's down, check the host it runs on.")
+            if blocked_by_wordfence(response):
+                turned_away = finding(
+                    WARNING, f"{host} is up, but its Wordfence firewall blocked Gem AI's server.",
+                    "In WordPress, see Wordfence, Tools, Live Traffic for the reason. The "
+                    "public chatbot reads this site too, so it may use older information.")
+            elif answers_elsewhere and answers_elsewhere():
+                turned_away = finding(
+                    WARNING, f"{host} is up, but answered Gem AI's server with error {status}.",
+                    "Open it yourself to be sure. Its firewall may be blocking Gem AI's server.")
+            else:
+                return finding(CRITICAL, f"{host} answered with error {status}.",
+                               "Open it yourself. If it's down, check the host it runs on.")
         lowest = left if lowest is None else min(lowest, left)
     detail = f"Opens. Its security certificate has {lowest} days left."
     if lowest < 14:
         # They renew by themselves about a month before the end.
         return finding(CRITICAL if lowest < 5 else WARNING, detail,
                        "It should have renewed by itself. Check the address where it's hosted.")
-    return finding(OK, detail)
+    return turned_away or finding(OK, detail)
 
 
 def check_sendgrid(key, get=_get):
