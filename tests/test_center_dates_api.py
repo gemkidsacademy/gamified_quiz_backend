@@ -57,8 +57,6 @@ def main():
         "DATABASE_URL": TEST_DATABASE_URL,
         "AUTH_MODE": "off",
         "OPENAI_API_KEY": "test",
-        "TWILIO_ACCOUNT_SID": "ACtest",
-        "TWILIO_AUTH_TOKEN": "test",
         "GOOGLE_APPLICATION_CREDENTIALS_JSON": account,
         "NOTIFICATION_GOOGLE_APPLICATION_CREDENTIALS_JSON": account,
         "NOTIFICATION_BUCKET_NAME": "test",

@@ -5,7 +5,6 @@ from apscheduler.triggers.cron import CronTrigger
 from passlib.context import CryptContext     
 import uvicorn       
 import os
-from twilio.rest import Client
 import time
 from datetime import datetime, timedelta, time as datetime_time
 from zoneinfo import ZoneInfo
@@ -75,7 +74,7 @@ from googleapiclient.errors import HttpError
 from google.cloud import storage
 
 from fastapi.middleware.cors import CORSMiddleware 
-from auth import AuthMiddleware, issue_token
+from auth import AuthMiddleware, issue_token, request_claims
 from pydantic import BaseModel, EmailStr, Field
 from dotenv import load_dotenv
 from werkzeug.security import generate_password_hash
@@ -148,7 +147,7 @@ pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 GLOBAL_IMAGE_MAP = {}
 
 # ---------------------------
-# Database Setup PGUSER,PGPASSWORD,PGHOST,PGPORT,PGDATABASE rewrite "" using PGPASSWORD=lgZmFsBTApVPJIyTegBttTLfdWnvccHj psql -h metro.proxy.rlwy.net -U postgres -p 31631 -d railway
+# Database Setup
 # ---------------------------
 DATABASE_URL = os.getenv("DATABASE_URL")
 # Confirm connection details
@@ -168,7 +167,7 @@ print("PGDATABASE:", os.environ.get("PGDATABASE"))
 if not DATABASE_URL:
     raise Exception("❌ DATABASE_URL must be explicitly set")
 
-print("✅ Connecting to DATABASE_URL:", DATABASE_URL)
+print("✅ DATABASE_URL is set")
 
 engine = create_engine(DATABASE_URL)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
@@ -382,14 +381,6 @@ print(
 )
 print("=============================================\n")
 
-#-------------------------------- for Twilio
-                          
-account_sid = os.getenv("TWILIO_ACCOUNT_SID")
-auth_token = os.getenv("TWILIO_AUTH_TOKEN")
-twilio_number = os.getenv("TWILIO_PHONE_NUMBER")
-
-
-client_twilio = Client(account_sid, auth_token)
 # Temporary in-memory OTP storage
 otp_store = {}
 user_vectorstores_initialized = {} 
@@ -400,6 +391,37 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+def require_super_admin(request: Request, db: Session = Depends(get_db)):
+    """Only a signed-in super admin may continue, whatever AUTH_MODE is.
+
+    The account is looked up each time, so deleting an admin also ends any
+    login they still have open.
+    """
+    claims = request_claims(request)
+    if not claims or claims.get("kind") != "admin":
+        raise HTTPException(status_code=401, detail="Please sign in again")
+    admin = db.query(AdminUser).filter(AdminUser.username == claims["sub"]).first()
+    if not admin:
+        raise HTTPException(status_code=401, detail="Please sign in again")
+    if admin.role != "SUPER_ADMIN":
+        raise HTTPException(status_code=403, detail="Only a super admin can do this")
+    return admin
+
+
+# The quiz pages worked only for this centre at first. It still answers for
+# anyone whose login does not say which centre they belong to.
+DEFAULT_QUIZ_CENTER = "MP001"
+
+
+def staff_quiz_center(http_request: Request) -> str:
+    """The centre of the signed-in admin or teacher."""
+    claims = request_claims(http_request) or {}
+    if claims.get("kind") in ("admin", "teacher") and claims.get("center_code"):
+        return claims["center_code"]
+    return DEFAULT_QUIZ_CENTER
+
 
 def send_parent_teacher_interview_reminder_email(
     to_email: str,
@@ -2657,9 +2679,9 @@ class GuestOTPRequest(BaseModel):
 
     full_name: str
 
-    contact_method: str      # "email" or "whatsapp"
+    contact_method: str      # always "email"
 
-    contact: str             # email address or phone number
+    contact: str             # email address
 
     category: str
 
@@ -10140,14 +10162,6 @@ def extract_docx_text(file_bytes):
 
 from zoneinfo import ZoneInfo
 from zoneinfo import ZoneInfo
-def send_otp_sms(phone_number: str, otp: int):
-    message = client_twilio.messages.create(
-        body=f"Your OTP code is {otp}",
-        from_=twilio_number,
-        to=phone_number
-    )
-    print(f"Sent OTP, SID: {message.sid}")
-
 def sync_oc_homework_profile_report_record(
     db,
     student,
@@ -20532,14 +20546,14 @@ def update_homework_automation(
 def generate_gamified_quiz(
     request: GenerateGamifiedQuizRequest,
     db: Session = Depends(get_db),
+    center_code: str = Depends(staff_quiz_center),
 ):
 
     print("\n==============================")
     print("GENERATE GAMIFIED QUIZ")
     print("==============================")
 
-    CENTER_CODE = "MP001"
-
+    print(f"Centre        : {center_code}")
     print(f"Category      : {request.category}")
     print(f"Class Year    : {request.class_year}")
     print(f"Class Day     : {request.class_day}")
@@ -20554,7 +20568,7 @@ def generate_gamified_quiz(
     term = (
         db.query(AcademicTerm)
         .filter(
-            AcademicTerm.center_code == CENTER_CODE,
+            AcademicTerm.center_code == center_code,
             AcademicTerm.is_active == True,
         )
         .first()
@@ -20575,7 +20589,7 @@ def generate_gamified_quiz(
     # Calculate Current Session
     # --------------------------------------------------
 
-    today = center_today(db, CENTER_CODE)
+    today = center_today(db, center_code)
 
     days_since_start = (today - term.start_date).days
 
@@ -20781,7 +20795,7 @@ Rules:
 
         .filter(
 
-            GeneratedGamifiedQuiz.center_code == CENTER_CODE,
+            GeneratedGamifiedQuiz.center_code == center_code,
 
             GeneratedGamifiedQuiz.term_id == term.id,
 
@@ -20824,7 +20838,7 @@ Rules:
 
         new_quiz = GeneratedGamifiedQuiz(
 
-            center_code=CENTER_CODE,
+            center_code=center_code,
 
             term_id=term.id,
 
@@ -20867,9 +20881,8 @@ Rules:
 def get_gamified_class_days(
     request: GamifiedClassDayRequest,
     db: Session = Depends(get_db),
+    center_code: str = Depends(staff_quiz_center),
 ):
-
-    CENTER_CODE = "MP001"
 
     # ---------------------------------------
     # Active Academic Term
@@ -20878,7 +20891,7 @@ def get_gamified_class_days(
     term = (
         db.query(AcademicTerm)
         .filter(
-            AcademicTerm.center_code == CENTER_CODE,
+            AcademicTerm.center_code == center_code,
             AcademicTerm.is_active == True,
         )
         .first()
@@ -20897,7 +20910,7 @@ def get_gamified_class_days(
     class_days = (
         db.query(ClassConfiguration.class_day)
         .filter(
-            ClassConfiguration.center_code == CENTER_CODE,
+            ClassConfiguration.center_code == center_code,
             ClassConfiguration.term_id == term.id,
             ClassConfiguration.category == request.category,
             ClassConfiguration.class_year == request.class_year,
@@ -20927,9 +20940,8 @@ def get_gamified_class_days(
 )
 def get_gamified_sessions(
     db: Session = Depends(get_db),
+    center_code: str = Depends(staff_quiz_center),
 ):
-
-    CENTER_CODE = "MP001"
 
     # ---------------------------------------
     # Active Academic Term
@@ -20938,7 +20950,7 @@ def get_gamified_sessions(
     term = (
         db.query(AcademicTerm)
         .filter(
-            AcademicTerm.center_code == CENTER_CODE,
+            AcademicTerm.center_code == center_code,
             AcademicTerm.is_active == True,
         )
         .first()
@@ -20971,9 +20983,8 @@ def get_gamified_sessions(
 def get_gamified_class_years(
     request: GamifiedClassYearRequest,
     db: Session = Depends(get_db),
+    center_code: str = Depends(staff_quiz_center),
 ):
-
-    CENTER_CODE = "MP001"
 
     # ---------------------------------------
     # Active Academic Term
@@ -20982,7 +20993,7 @@ def get_gamified_class_years(
     term = (
         db.query(AcademicTerm)
         .filter(
-            AcademicTerm.center_code == CENTER_CODE,
+            AcademicTerm.center_code == center_code,
             AcademicTerm.is_active == True,
         )
         .first()
@@ -21001,7 +21012,7 @@ def get_gamified_class_years(
     class_years = (
         db.query(ClassConfiguration.class_year)
         .filter(
-            ClassConfiguration.center_code == CENTER_CODE,
+            ClassConfiguration.center_code == center_code,
             ClassConfiguration.term_id == term.id,
             ClassConfiguration.category == request.category,
         )
@@ -21024,9 +21035,8 @@ def get_gamified_class_years(
 @app.get("/admin/gamified/categories")
 def get_gamified_categories(
     db: Session = Depends(get_db),
+    center_code: str = Depends(staff_quiz_center),
 ):
-    CENTER_CODE = "MP001"
-
     # ---------------------------------------
     # Active Academic Term
     # ---------------------------------------
@@ -21034,7 +21044,7 @@ def get_gamified_categories(
     term = (
         db.query(AcademicTerm)
         .filter(
-            AcademicTerm.center_code == CENTER_CODE,
+            AcademicTerm.center_code == center_code,
             AcademicTerm.is_active == True,
         )
         .first()
@@ -21053,7 +21063,7 @@ def get_gamified_categories(
     categories = (
         db.query(ClassConfiguration.category)
         .filter(
-            ClassConfiguration.center_code == CENTER_CODE,
+            ClassConfiguration.center_code == center_code,
             ClassConfiguration.term_id == term.id,
         )
         .distinct()
@@ -21066,103 +21076,6 @@ def get_gamified_categories(
             row.category
             for row in categories
         ]
-    }
-
-@app.post("/guest/send-whatsapp-otp")
-def guest_send_whatsapp_otp(
-    request: GuestOTPRequest,
-    db: Session = Depends(get_db)
-):
-
-    contact = request.contact.strip()
-
-    print(f"[DEBUG] Guest WhatsApp OTP request: {contact}")
-
-    # ------------------------------------
-    # Validate Request
-    # ------------------------------------
-
-    if not contact:
-        raise HTTPException(
-            status_code=400,
-            detail="WhatsApp number is required"
-        )
-
-    if not request.full_name.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Full name is required"
-        )
-
-    if not request.category.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Category is required"
-        )
-
-    if not request.class_year.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Class year is required"
-        )
-
-    # ------------------------------------
-    # Generate OTP
-    # ------------------------------------
-
-    otp = generate_otp()
-
-    print("[DEBUG] Generated guest OTP")
-
-    # ------------------------------------
-    # Store OTP
-    # ------------------------------------
-
-    otp_store[contact] = {
-
-        "otp": otp,
-
-        "expiry": time.time() + 300,
-
-        "contact_method": "whatsapp",
-
-        "contact": contact,
-
-        "full_name": request.full_name,
-
-        "category": request.category,
-
-        "class_year": request.class_year,
-
-    }
-
-    print(f"[DEBUG] Stored OTP for {contact}")
-
-    # ------------------------------------
-    # Send WhatsApp OTP
-    # ------------------------------------
-
-    try:
-
-        print(f"[DEBUG] Sending WhatsApp OTP to {contact}")
-
-        send_whatsapp_otp(contact, otp)
-
-        print(f"[INFO] WhatsApp OTP sent successfully to {contact}")
-
-    except Exception as e:
-
-        print(f"[ERROR] Failed sending WhatsApp OTP: {e}")
-
-        raise HTTPException(
-            status_code=500,
-            detail=f"Error sending WhatsApp OTP: {e}"
-        )
-
-    return {
-
-        "message": "OTP sent successfully"
-
     }
 
 @app.get("/guest/login-options")
@@ -22369,7 +22282,7 @@ def get_academic_years(
         "academic_years": [int(row.year) for row in years]
     }
 
-@app.delete("/delete-center-teacher/{teacher_id}")
+@app.delete("/delete-center-teacher/{teacher_id}", dependencies=[Depends(require_super_admin)])
 def delete_center_teacher(
     teacher_id: int,
     db: Session = Depends(get_db),
@@ -22400,7 +22313,7 @@ def delete_center_teacher(
         "message": "Teacher deleted successfully."
     }
 
-@app.put("/update-center-teacher/{teacher_id}")
+@app.put("/update-center-teacher/{teacher_id}", dependencies=[Depends(require_super_admin)])
 def update_center_teacher(
     teacher_id: int,
     request: AddCenterTeacherRequest,
@@ -22471,7 +22384,7 @@ def update_center_teacher(
         "message": "Teacher updated successfully."
     }
 
-@app.get("/get-all-center-teachers")
+@app.get("/get-all-center-teachers", dependencies=[Depends(require_super_admin)])
 def get_all_center_teachers(
     db: Session = Depends(get_db),
 ):
@@ -22513,7 +22426,7 @@ def get_all_center_teachers(
     return {
         "teachers": result
     }
-@app.post("/center-teacher/add-center-teacher")
+@app.post("/center-teacher/add-center-teacher", dependencies=[Depends(require_super_admin)])
 def add_center_teacher(
     request: AddCenterTeacherRequest,
     db: Session = Depends(get_db),
@@ -25492,7 +25405,7 @@ def student_login(
 # =========================
 
 
-@app.put("/center-admin/update-center-admin/{admin_id}")
+@app.put("/center-admin/update-center-admin/{admin_id}", dependencies=[Depends(require_super_admin)])
 def update_center_admin(
     admin_id: int,
     payload: AddCenterAdminRequest,
@@ -25656,7 +25569,7 @@ def get_students_by_center(
         "students": formatted_students
     }
 
-@app.get("/center-admin/get-all-center-admins")
+@app.get("/center-admin/get-all-center-admins", dependencies=[Depends(require_super_admin)])
 def get_all_center_admins(
     db: Session = Depends(get_db)
 ):
@@ -25699,7 +25612,7 @@ def get_all_center_admins(
 # Delete Center Admin API
 # =========================
 
-@app.delete("/center-admin/delete-center-admin/{admin_id}")
+@app.delete("/center-admin/delete-center-admin/{admin_id}", dependencies=[Depends(require_super_admin)])
 def delete_center_admin(
     admin_id: int,
     db: Session = Depends(get_db)
@@ -25772,7 +25685,7 @@ def edit_user(
     return {"message": f"User '{user.name}' updated successfully!"}
 
 
-@app.post("/center-admin/add-center-admin")
+@app.post("/center-admin/add-center-admin", dependencies=[Depends(require_super_admin)])
 def add_center_admin(
     payload: AddCenterAdminRequest,
     db: Session = Depends(get_db)
@@ -25867,7 +25780,7 @@ def get_center(
 # =========================
 # Update Center API
 # =========================
-@app.delete("/centers/delete-center/{center_code}")
+@app.delete("/centers/delete-center/{center_code}", dependencies=[Depends(require_super_admin)])
 def delete_center(
     center_code: str,
     db: Session = Depends(get_db)
@@ -25930,7 +25843,7 @@ def get_all_centers(
         "centers": formatted_centers
     }
 
-@app.put("/centers/update-center/{center_code}")
+@app.put("/centers/update-center/{center_code}", dependencies=[Depends(require_super_admin)])
 def update_center(
     center_code: str,
     payload: AddCenterRequest,
@@ -25976,7 +25889,7 @@ def update_center(
         }
     }
 
-@app.post("/centers/add-center")
+@app.post("/centers/add-center", dependencies=[Depends(require_super_admin)])
 def add_center(
     payload: AddCenterRequest,
     db: Session = Depends(get_db)
@@ -132004,70 +131917,6 @@ def get_activity(student_id: int, db: Session = Depends(get_db)):
     }
 
 
-@app.get("/api/leaderboard/accumulative/{class_name}")
-def accumulative_leaderboard(
-    class_name: str = Path(..., description="Class name"),
-    day: str = Query(..., description="Class day, e.g., Monday"),
-    db: Session = Depends(get_db)
-):
-    """
-    Returns accumulative leaderboard for a given class and class day
-    within 10 weeks from admin start date.
-    """
-    # --- Get start date from AdminDate ---
-    admin_date_entry = db.query(AdminDate).first()
-    if not admin_date_entry or not admin_date_entry.date:
-        raise HTTPException(status_code=400, detail="Admin start date not set")
-    
-    # Convert to datetime if stored as string
-    if isinstance(admin_date_entry.date, str):
-        try:
-            start_date = datetime.strptime(admin_date_entry.date, "%Y-%m-%d")
-        except ValueError:
-            raise HTTPException(status_code=500, detail="Invalid date format in AdminDate")
-    else:
-        start_date = admin_date_entry.date
-
-    # Calculate end date (10 weeks from start)
-    end_date = start_date + timedelta(weeks=10)
-
-    try:
-        # Aggregate scores within date range and class day
-        results = (
-            db.query(
-                QuizResult.student_id,
-                QuizResult.student_name,
-                func.sum(QuizResult.total_score).label("total_score")
-            )
-            .filter(QuizResult.class_name == class_name)
-            .filter(QuizResult.class_day == day)
-            .filter(QuizResult.submitted_at >= start_date)
-            .filter(QuizResult.submitted_at <= end_date)
-            .group_by(QuizResult.student_id, QuizResult.student_name)
-            .order_by(func.sum(QuizResult.total_score).desc())
-            .all()
-        )
-
-        leaderboard = [
-            {
-                "student_id": r.student_id,
-                "student_name": r.student_name,
-                "total_score": r.total_score
-            }
-            for r in results
-        ]
-
-        return {
-            "class_name": class_name,
-            "class_day": day,
-            "start_date": start_date.strftime("%Y-%m-%d"),
-            "end_date": end_date.strftime("%Y-%m-%d"),
-            "leaderboard": leaderboard
-        }
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-        
 @app.get("/quiz-results")
 def get_quiz_results(
     class_name: str = Query(..., description="Class name to filter results"),
@@ -133232,10 +133081,13 @@ def guest_send_otp(
     db: Session = Depends(get_db)
 ):
 
-    contact = request.contact.strip()
+    if request.contact_method != "email":
+        raise HTTPException(
+            status_code=400,
+            detail="Please use an email address to sign up"
+        )
 
-    if request.contact_method == "email":
-        contact = contact.lower()
+    contact = request.contact.strip().lower()
 
     print(f"[DEBUG] Guest OTP request: {contact}")
 
@@ -133298,18 +133150,12 @@ def guest_send_otp(
 
     try:
 
-        if request.contact_method == "email":
-
-            send_otp_email(contact, otp)
-
-        else:
-
-            send_otp_sms(contact, otp)
+        send_otp_email(contact, otp)
 
     except Exception as e:
 
             print("\n==========================")
-            print("TWILIO ERROR")
+            print("GUEST OTP EMAIL ERROR")
             print("==========================")
             print(f"Contact : {contact}")
             print(f"Method  : {request.contact_method}")
