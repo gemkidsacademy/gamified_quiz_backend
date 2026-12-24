@@ -9232,6 +9232,64 @@ scheduler.add_job(
     id="social_publish",
     replace_existing=True,
 )
+
+# ---------------------------
+# Health dashboard (super admins only): AI models, services, websites
+# ---------------------------
+import health_dashboard
+import service_health
+
+health_dashboard.HealthBase.metadata.create_all(bind=engine)
+
+
+def _centres_with_failed_quiz_runs():
+    """Centres whose most recent weekly quiz run (skipped days aside) failed."""
+    db = SessionLocal()
+    try:
+        latest = (
+            db.query(func.max(SchedulerRunLog.id))
+            .filter(SchedulerRunLog.status.in_(["SUCCESS", "FAILED"]))
+            .group_by(SchedulerRunLog.center_code)
+        )
+        failed = db.query(SchedulerRunLog.center_code).filter(
+            SchedulerRunLog.id.in_(latest), SchedulerRunLog.status == "FAILED"
+        )
+        return [center_code for (center_code,) in failed]
+    finally:
+        db.close()
+
+
+health_monitor = health_dashboard.HealthMonitor(
+    session_factory=SessionLocal,
+    send_email=_send_student_win_email,
+    sources={
+        "main": lambda: service_health.backend_report(client, gcs_client, BUCKET_NAME),
+        "chatbot": lambda: health_dashboard.ask_chatbot(issue_token("service", "health-dashboard")),
+        "database": lambda: health_dashboard.check_database(engine),
+        "sendgrid": lambda: health_dashboard.check_sendgrid(SENDGRID_API_KEY),
+        "wordpress": lambda: health_dashboard.check_wordpress(student_wins.wordpress_client_from_env()),
+        "meta": lambda: health_dashboard.check_meta(
+            social_media.meta_status(social_media.meta_token()) if social_media.meta_token() else None
+        ),
+        "quizzes": lambda: health_dashboard.check_quiz_runs(_centres_with_failed_quiz_runs()),
+        **{
+            name: lambda hosts=hosts: health_dashboard.check_website(hosts)
+            for name, hosts in health_dashboard.WEBSITES.items()
+        },
+    },
+)
+
+app.include_router(health_dashboard.create_router(health_monitor, require_super_admin))
+
+scheduler.add_job(
+    health_monitor.run,
+    trigger="cron",
+    hour="*/6",
+    minute=23,
+    timezone="UTC",
+    id="health_check",
+    replace_existing=True,
+)
 # ---------------------------
 # In-memory OTP storage
 # ---------------------------

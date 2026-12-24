@@ -1,0 +1,264 @@
+"""The health dashboard: what counts as a problem, who may see it, and emails."""
+import json
+import sys
+from datetime import date, datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import health_dashboard as hd  # noqa: E402
+import switch_off_dates as dates  # noqa: E402
+from service_health import CRITICAL, OFF, OK, WARNING, finding  # noqa: E402
+
+TODAY = date(2026, 12, 24)
+FINE = finding(OK, "Fine.")
+
+
+# --- switch-off dates -------------------------------------------------------
+
+def page(extra=""):
+    rows = "".join(
+        f"<tr><td>Jan {day}, 2027</td><td><code>gpt-old-{day}</code></td>"
+        "<td>Upcoming</td><td><code>gpt-new</code></td></tr>" for day in range(1, 26))
+    return ("<table><tr><th>Shutdown date</th><th>Model</th><th>Status</th></tr>"
+            f"{rows}{extra}</table>")
+
+
+def test_reads_openai_page():
+    found = dates.read_openai_list(page(
+        "<tr><td>2026-10-23</td><td><code>gpt-4o-mini-tts</code><br><code>gpt-4.1</code>, "
+        "<code>o1</code></td><td><code>gpt-6-luna</code></td></tr>"))
+    assert found["gpt-old-14"] == "2027-01-14"
+    assert found["gpt-4o-mini-tts"] == found["gpt-4.1"] == found["o1"] == "2026-10-23"
+    assert "gpt-new" not in found and "gpt-6-luna" not in found
+
+
+@pytest.mark.parametrize("text", ["", "<p>Moved</p>", "<table><tr><td>Jan 1, 2027</td>"
+                                  "<td>gpt-a</td><td>gpt-b</td></tr></table>"])
+def test_a_changed_page_is_not_mistaken_for_no_switch_offs(text):
+    assert dates.read_openai_list(text) is None
+
+
+def test_dated_copies_follow_their_model():
+    known = {"gpt-4.1-mini": "2027-01-14"}
+    assert dates.switch_off_day("gpt-4.1-mini-2025-04-14", known) == "2027-01-14"
+    assert dates.switch_off_day("gpt-6-luna", known) is None
+
+
+@pytest.mark.parametrize("backup,offered,switch_off,status", [
+    (False, True, None, OK),
+    (False, True, "2027-12-01", OK),
+    (False, True, "2027-03-01", WARNING),
+    (False, True, "2027-01-14", CRITICAL),
+    (False, True, "2026-12-23", CRITICAL),
+    (False, False, None, CRITICAL),
+    (False, None, None, WARNING),
+    (True, True, None, OK),
+    (True, True, "2027-01-14", WARNING),
+    (True, False, "2026-12-23", WARNING),
+])
+def test_model_status(backup, offered, switch_off, status):
+    model = {"name": "gpt-a", "backup": backup, "offered": offered}
+    assert hd.check_model(model, switch_off, TODAY)["status"] == status
+
+
+@pytest.mark.parametrize("version,status", [
+    ("3.10.12", WARNING), ("3.11.9", OK), ("9.9", OK), (None, OFF)])
+def test_software_status(version, status):
+    assert hd.check_software(dates.PYTHON, version, TODAY)[0]["status"] == status
+
+
+# --- services ---------------------------------------------------------------
+
+def reply(status=200, body=None):
+    return SimpleNamespace(status_code=status, json=lambda: body or {})
+
+
+@pytest.mark.parametrize("code,left,status", [
+    (200, 60, OK), (200, 10, WARNING), (200, 2, CRITICAL), (503, 60, CRITICAL)])
+def test_website_status(code, left, status):
+    result = hd.check_website(["a.test"], lambda url: reply(code), lambda host: left)
+    assert result["status"] == status
+
+
+def test_website_gets_a_second_try():
+    answers = [ConnectionError(), reply()]
+
+    def get(url):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    assert hd.check_website(["a.test"], get, lambda host: 60, pause=0)["status"] == OK
+    answers[:] = [ConnectionError(), ConnectionError()]
+    assert hd.check_website(["a.test"], get, lambda host: 60, pause=0)["status"] == CRITICAL
+
+
+@pytest.mark.parametrize("scopes,credits,status", [
+    (reply(401), None, CRITICAL),
+    (reply(200, {"scopes": []}), None, CRITICAL),
+    (reply(200, {"scopes": ["mail.send"]}), reply(403), OK),
+    (reply(200, {"scopes": ["mail.send"]}), reply(200, {"remain": 900, "total": 1000}), OK),
+    (reply(200, {"scopes": ["mail.send"]}), reply(200, {"remain": 50, "total": 1000}), WARNING),
+    (reply(200, {"scopes": ["mail.send"]}), reply(200, {"remain": 0, "total": 1000}), CRITICAL),
+])
+def test_sendgrid_status(scopes, credits, status):
+    result = hd.check_sendgrid(
+        "SG.secret", lambda url, headers: scopes if url.endswith("scopes") else credits)
+    assert result["status"] == status
+    assert "SG.secret" not in json.dumps(result)
+
+
+def test_meta_error_text_stays_out():
+    status = {"connected": False, "problem": "Meta refused the key: EAAsecret"}
+    result = hd.check_meta(status)
+    assert result["status"] == CRITICAL and "EAAsecret" not in json.dumps(result)
+
+
+# --- the whole thing --------------------------------------------------------
+
+def report(model="gpt-4o-mini", openai=FINE):
+    return {"models": [{"name": model, "backup": False, "offered": True}],
+            "openai": openai, "storage": FINE,
+            "software": {"python": "3.11.9", "langchain": None}}
+
+
+@pytest.fixture
+def world():
+    engine = create_engine("sqlite://", poolclass=StaticPool,
+                           connect_args={"check_same_thread": False})
+    hd.HealthBase.metadata.create_all(engine)
+    state = SimpleNamespace(
+        now=datetime(2026, 12, 24, 12, 0), page=None, emails=[], fail_email=False,
+        found={"main": report(), "chatbot": report("gpt-6-luna"),
+               "database": lambda: hd.check_database(engine)})
+
+    def source(key):
+        def run():
+            value = state.found.get(key, FINE)
+            return value() if callable(value) else value
+        return run
+
+    def send(*email):
+        if state.fail_email:
+            raise RuntimeError
+        state.emails.append(email)
+
+    keys = ["main", "chatbot", "database", "sendgrid", "wordpress", "meta", "quizzes", *hd.WEBSITES]
+    state.monitor = hd.HealthMonitor(
+        sessionmaker(bind=engine), {key: source(key) for key in keys}, send,
+        fetch_dates=lambda: state.page, now=lambda: state.now)
+
+    def require_super_admin(request: Request):
+        if request.headers.get("x-role") != "SUPER_ADMIN":
+            raise HTTPException(status_code=403)
+        return SimpleNamespace(email=request.headers.get("x-email"))
+
+    app = FastAPI()
+    app.include_router(hd.create_router(state.monitor, require_super_admin))
+    state.anyone = TestClient(app)
+    state.boss = TestClient(app, headers={"x-role": "SUPER_ADMIN", "x-email": "boss@example.com"})
+    return state
+
+
+def by_id(body):
+    return {c["id"]: c for c in body["checks"]}
+
+
+def test_only_super_admins(world):
+    for method, url in (("GET", ""), ("POST", "/check"), ("PUT", "/email-alerts")):
+        answer = world.anyone.request(method, "/health-dashboard" + url, json={"on": True})
+        assert answer.status_code == 403
+
+
+def test_empty_before_the_first_check(world):
+    body = world.boss.get("/health-dashboard").json()
+    assert body["ran_at"] is None and body["checks"] == [] and body["history"] == []
+
+
+def test_check_now_reports_the_model_that_is_going(world):
+    body = world.boss.post("/health-dashboard/check").json()
+    model = by_id(body)["model-main-gpt-4o-mini"]
+    assert (model["status"], model["date"]) == (CRITICAL, "2027-01-14")
+    assert "21 days" in model["detail"]
+    assert body["alerts"] == ["model-main-gpt-4o-mini"]
+    assert body["ran_at"] == "2026-12-24T12:00:00Z"
+    assert body["openai_list"]["read_now"] is False
+    assert len(body["history"]) == 1
+
+
+def test_uses_the_list_read_from_openai_even_if_the_next_read_fails(world):
+    world.page = {"gpt-6-luna": "2027-01-01"}
+    world.boss.post("/health-dashboard/check")
+    world.page = None
+    body = world.boss.post("/health-dashboard/check").json()
+    assert body["alerts"] == ["model-chatbot-gpt-6-luna"]
+    assert body["openai_list"]["read_at"] == "2026-12-24T12:00:00Z"
+
+
+@pytest.mark.parametrize("answer", [None, lambda: 1 / 0])
+def test_a_silent_chatbot_backend_is_an_alert(world, answer):
+    world.found["chatbot"] = answer or (lambda: None)
+    body = world.boss.post("/health-dashboard/check").json()
+    assert by_id(body)["report-chatbot"]["status"] == WARNING
+
+
+def test_history_and_clean_up(world):
+    world.boss.post("/health-dashboard/check")
+    world.now = datetime(2027, 1, 20)
+    assert len(world.boss.post("/health-dashboard/check").json()["history"]) == 1
+    db = world.monitor.session_factory()
+    assert db.query(hd.HealthRun).count() == 2
+    world.now = datetime(2027, 4, 1)
+    world.monitor.run()
+    assert db.query(hd.HealthRun).count() == 2  # the December one is gone
+
+
+def test_one_check_at_a_time(world):
+    with world.monitor._busy:
+        assert world.boss.post("/health-dashboard/check").status_code == 409
+
+
+def test_emails_only_when_on_and_only_for_new_problems(world):
+    world.monitor.run()
+    assert world.emails == []
+
+    body = world.boss.put("/health-dashboard/email-alerts", json={"on": True}).json()
+    assert body["email_alerts"] == {"on": True, "email": "boss@example.com"}
+    world.monitor.run()
+    world.monitor.run()
+    assert len(world.emails) == 1
+    to, subject, text = world.emails[0]
+    assert to == "boss@example.com" and "gpt-4o-mini" in subject and "21 days" in text
+
+    world.found["sendgrid"] = finding(CRITICAL, "Refused.")
+    world.fail_email = True
+    world.monitor.run()
+    world.fail_email = False
+    world.monitor.run()
+    assert len(world.emails) == 2 and "SendGrid" in world.emails[1][1]
+
+    # Fixed, then broken again: that is a new problem.
+    world.found["sendgrid"] = FINE
+    world.monitor.run()
+    world.found["sendgrid"] = finding(CRITICAL, "Refused.")
+    world.monitor.run()
+    assert len(world.emails) == 3
+
+    world.boss.put("/health-dashboard/email-alerts", json={"on": False})
+    world.monitor.run()
+    assert len(world.emails) == 3
+
+
+def test_email_alerts_need_an_address(world):
+    answer = world.anyone.put("/health-dashboard/email-alerts", json={"on": True},
+                              headers={"x-role": "SUPER_ADMIN"})
+    assert answer.status_code == 400
