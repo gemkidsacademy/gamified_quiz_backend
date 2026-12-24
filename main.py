@@ -9291,6 +9291,7 @@ health_monitor = health_dashboard.HealthMonitor(
             social_media.meta_status(social_media.meta_token()) if social_media.meta_token() else None
         ),
         "quizzes": lambda: health_dashboard.check_quiz_runs(_centres_with_failed_quiz_runs()),
+        "quiz-writer": health_dashboard.check_quiz_writer,
         **{
             name: lambda hosts=hosts: health_dashboard.check_website(hosts)
             for name, hosts in health_dashboard.WEBSITES.items()
