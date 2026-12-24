@@ -8,6 +8,9 @@ import os
 import time
 from datetime import datetime, timedelta, time as datetime_time
 from zoneinfo import ZoneInfo
+import threading
+
+import quiz_generator
 from academy_time import (
     DEFAULT_TIMEZONE,
     interview_has_started,
@@ -1114,6 +1117,39 @@ def homework_support_scheduler_job(
 
 
 
+def run_scheduled_quizzes(center_code, run_date, run_log_id):
+    db = SessionLocal()
+
+    try:
+
+        try:
+            generate_weekly_quizzes(
+                center_code=center_code,
+                db=db,
+                run_date=run_date,
+                scheduler_trigger="automatic",
+            )
+            status, message = "SUCCESS", "Scheduler completed successfully."
+
+        except Exception as e:
+
+            print(f"Quiz generation failed for {center_code}")
+            print(e)
+
+            db.rollback()
+            status, message = "FAILED", str(e)
+
+        run_log = db.get(SchedulerRunLog, run_log_id)
+        run_log.status = status
+        run_log.message = message
+        run_log.run_completed_at = datetime.utcnow()
+        db.commit()
+
+    finally:
+
+        db.close()
+
+
 #running the scheduler for gamified quiz + homework booking + parent teacher interview 
 def scheduler_job():
     print("\n" + "=" * 70)
@@ -1286,29 +1322,13 @@ def scheduler_job():
             print(f"{today.title()} is a scheduled run day.")
             print("Running quiz generation...")
 
-            try:
-
-                generate_weekly_quizzes(
-                    center_code=center.center_code,
-                    db=db,
-                    run_date=local_now.date(),
-                    scheduler_trigger="automatic",
-                )
-
-                run_log.status = "SUCCESS"
-                run_log.message = "Scheduler completed successfully."
-                run_log.run_completed_at = datetime.utcnow()
-                db.commit()
-
-            except Exception as e:
-
-                print(f"Quiz generation failed for {center.center_code}")
-                print(e)
-
-                run_log.status = "FAILED"
-                run_log.message = str(e)
-                run_log.run_completed_at = datetime.utcnow()
-                db.commit()
+            # Writing and checking a day's quizzes takes minutes. On this loop it
+            # would delay the next centre past the minute it is waiting for.
+            threading.Thread(
+                target=run_scheduled_quizzes,
+                args=(center.center_code, local_now.date(), run_log.id),
+                daemon=True,
+            ).start()
 
     except Exception as e:
 
@@ -20626,160 +20646,28 @@ def generate_gamified_quiz(
         state = ""
 
     # --------------------------------------------------
-    # GPT Prompt
-    # --------------------------------------------------
-
-    system_prompt = f"""
-You are an expert quiz-generating AI and a creative educator.
-
-Create a gamified quiz for {country} {state}
-{request.class_year} students.
-
-Topic:
-{request.topic}
-
-Activity Type:
-{request.activity_type}
-
-Return ONLY a single valid JSON object.
-
-Do NOT wrap the JSON in markdown.
-Do NOT include ```json.
-Do NOT include explanations.
-Do NOT include text before or after the JSON.
-Structure:
-
-{{
-  "quiz_title":"...",
-  "instructions":"...",
-  "questions":[
-    {{
-      "category":"{request.topic}",
-      "prompt":"...",
-      "options":[
-        "...",
-        "...",
-        "...",
-        "..."
-      ],
-      "answer":"..."
-    }}
-  ]
-}}
-
-Rules:
-
-- Exactly 5 questions.
-- Each question has exactly 4 options.
-- Answer must exactly match one option.
-- Questions must be engaging.
-- Questions must suit the activity type.
-- Questions must suit {request.class_year}.
-"""
-
-    # --------------------------------------------------
     # Generate Quiz
     # --------------------------------------------------
 
     try:
 
-        response = client.chat.completions.create(
-
-            model="gpt-4o-mini",
-
-            messages=[
-                {
-                    "role": "system",
-                    "content": system_prompt,
-                }
-            ],
-
-            temperature=0.5,
-
+        quiz_json = quiz_generator.generate_quiz(
+            client,
+            topic=request.topic,
+            activity_type=request.activity_type,
+            category=request.category,
+            class_year=request.class_year,
+            country=country,
+            state=state,
         )
 
-        raw = response.choices[0].message.content.strip()
-
-        print("\nRaw GPT Response")
-        print("---------------------------")
-        print(raw)
-
-        quiz_json = json.loads(raw)
-        print("\n======================================")
-        print("STARTING AI QUALITY REVIEW")
-        print("======================================")
-        qa_prompt = f"""
-        You are an expert educational assessment reviewer.
-
-        Your job is to review the generated quiz.
-
-        Check ALL of the following:
-
-        1. Exactly FIVE questions.
-        2. Every question has FOUR options.
-        3. Exactly ONE objectively correct answer.
-        4. Verify that no other option could also be correct.
-        5. Verify mathematics.
-        6. Verify science facts.
-        7. Verify grammar.
-        8. Verify spelling.
-        9. Verify punctuation.
-        10. Verify that the answer exactly matches one option.
-        11. Verify there are no duplicate options.
-        12. Verify distractors are incorrect.
-        13. Verify the topic is correct.
-        14. Verify the activity type is reflected.
-
-        If any question has a problem,
-        rewrite ONLY that question.
-
-        Return ONLY valid JSON.
-        Return exactly the same JSON schema.
-
-        Quiz:
-
-        {json.dumps(quiz_json, indent=2)}
-        """
-        qa_response = client.chat.completions.create(
-
-            model="gpt-4o-mini",
-
-            messages=[
-                {
-                    "role": "system",
-                    "content": qa_prompt,
-                }
-            ],
-
-            temperature=0,
-        )
-        reviewed_quiz = qa_response.choices[0].message.content.strip()
-
-        print("\n========== QA REVIEW ==========")
-        print(reviewed_quiz)
-        print("================================")
-        if reviewed_quiz.startswith("```"):
-
-            reviewed_quiz = reviewed_quiz.split("```", 1)[1]
-
-            if reviewed_quiz.startswith("json"):
-                reviewed_quiz = reviewed_quiz[4:]
-
-            reviewed_quiz = reviewed_quiz.rsplit("```", 1)[0].strip()
-
-        try:
-            corrected_json = json.loads(reviewed_quiz)
-        except json.JSONDecodeError:
-            print("QA returned invalid JSON.")
-            corrected_json = quiz_json
-
-    except Exception as e:
+    except quiz_generator.QuizGenerationError as e:
 
         print(e)
 
         raise HTTPException(
             status_code=500,
-            detail="Quiz generation failed."
+            detail=f"Quiz generation failed, please try again. {e}."
         )
 
     # --------------------------------------------------
@@ -20822,7 +20710,7 @@ Rules:
 
         existing.activity_type = request.activity_type
         existing.topic = request.topic
-        existing.quiz_json = corrected_json
+        existing.quiz_json = quiz_json
         existing.generated_at = datetime.utcnow()
 
     # --------------------------------------------------
@@ -20853,7 +20741,7 @@ Rules:
 
             topic=request.topic,
 
-            quiz_json=corrected_json,
+            quiz_json=quiz_json,
 
             generated_at=datetime.utcnow(),
 
@@ -24090,7 +23978,7 @@ def generate_weekly_quizzes(
             result_row["activity_type"] = activity_type
             detail_row.selected_activity_type = activity_type
 
-            print("\n----- GPT INPUT -----")
+            print("\n----- QUIZ INPUT -----")
             print(f"Term          : {term.term_name}")
             print(f"Category      : {category}")
             print(f"Year          : {class_year}")
@@ -24100,176 +23988,16 @@ def generate_weekly_quizzes(
             print(f"Activity Type : {activity_type}")
             print("----------------------")
 
-            system_prompt = '''
-            You are an expert quiz-generating AI and a creative educator.
-
-            Create a gamified quiz for {country}, {state}, {category}, {class_year} students.
-
-            Topic:
-            {topic_name}
-
-            Activity Type:
-            {activity_type}
-
-            Return ONLY one valid JSON object.
-
-            The JSON MUST have exactly this structure:
-
-            {{
-                "quiz_title": "Quiz Title",
-                "instructions": "Instructions",
-                "questions": [
-                    {{
-                        "category": "{topic_name}",
-                        "prompt": "Question",
-                        "options": [
-                            "A) Option 1",
-                            "B) Option 2",
-                            "C) Option 3",
-                            "D) Option 4"
-                        ],
-                        "answer": "A) Option 1"
-                    }}
-                ]
-            }}
-
-            Generate exactly FIVE questions.
-
-            Each question must:
-            - contain ONE clear question
-            - have exactly FOUR options
-            - have exactly ONE correct answer
-            - be suitable for {class_year} students
-
-            IMPORTANT:
-            - The "answer" field MUST contain the COMPLETE correct option text
-            - The answer MUST exactly match one of the strings in the "options" array
-            - Do NOT return only the letter such as "A", "B", "C", or "D"
-
-            The activity type MUST influence the style of the questions.
-            '''.format(
-                country=country,
-                state=state,
-                category=category,
-                class_year=class_year,
-                topic_name=topic_name,
-                activity_type=activity_type,
-            )
-
             try:
-                print("\nCalling GPT...")
-
-                response = client.chat.completions.create(
-                    model="gpt-4o-mini",
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": system_prompt
-                        }
-                    ],
-                    temperature=0.5
+                quiz_json = quiz_generator.generate_quiz(
+                    client,
+                    topic=topic_name,
+                    activity_type=activity_type,
+                    category=category,
+                    class_year=class_year,
+                    country=country,
+                    state=state,
                 )
-
-                quiz_text = response.choices[0].message.content.strip()
-
-                print("\n========== RAW GPT RESPONSE ==========")
-                print(quiz_text)
-                print("======================================")
-
-                parsed_json = json.loads(quiz_text)
-
-                print("\n======================================")
-                print("STARTING AI QUALITY REVIEW")
-                print("======================================")
-
-                qa_prompt = f"""
-                You are an expert educational assessment reviewer.
-
-                Your job is to review the generated quiz and ensure it is suitable for students.
-
-                Review EVERY question carefully.
-
-                Verify ALL of the following:
-
-                1. There are exactly FIVE questions.
-
-                2. Every question has exactly FOUR options.
-
-                3. There is EXACTLY ONE objectively correct answer.
-
-                4. Check whether ANY other option could also be considered correct.
-
-                5. Verify ALL mathematical calculations.
-
-                6. Verify fractions.
-
-                7. Verify percentages.
-
-                8. Verify scientific facts.
-
-                9. Verify grammar.
-
-                10. Verify spelling.
-
-                11. Verify punctuation.
-
-                12. Verify that the answer EXACTLY matches one option.
-
-                13. Verify there are no duplicate options.
-
-                14. Verify distractors are incorrect.
-
-                15. Verify the topic is correct.
-
-                16. Verify the activity type is reflected.
-
-                If ANY issue exists:
-
-                Rewrite ONLY the problematic question.
-
-                Leave all correct questions unchanged.
-
-                Return ONLY valid JSON.
-
-                Return EXACTLY the same JSON schema.
-
-                Quiz:
-
-                {json.dumps(parsed_json, indent=2)}
-                """
-
-                qa_response = client.chat.completions.create(
-                    model="gpt-4o-mini",
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": qa_prompt
-                        }
-                    ],
-                    temperature=0
-                )
-
-                reviewed_quiz = qa_response.choices[0].message.content.strip()
-
-                print("\n========== QA REVIEW ==========")
-                print(reviewed_quiz)
-                print("================================")
-
-                # ------------------------------------
-                # Remove markdown code fences if present
-                # ------------------------------------
-                if reviewed_quiz.startswith("```"):
-
-                    reviewed_quiz = reviewed_quiz.split("```", 1)[1]
-
-                    if reviewed_quiz.startswith("json"):
-                        reviewed_quiz = reviewed_quiz[4:]
-
-                    reviewed_quiz = reviewed_quiz.rsplit("```", 1)[0]
-
-                    reviewed_quiz = reviewed_quiz.strip()
-
-                corrected_json = json.loads(reviewed_quiz)
 
                 generated_quiz = GeneratedGamifiedQuiz(
                     center_code=center_code,
@@ -24281,7 +24009,7 @@ def generate_weekly_quizzes(
                     session=current_session,
                     topic=topic_name,
                     activity_type=activity_type,
-                    quiz_json=corrected_json
+                    quiz_json=quiz_json
                 )
 
                 try:
@@ -24330,25 +24058,8 @@ def generate_weekly_quizzes(
 
                 db.add(detail_row)
 
-                print("\n✅ Quiz generated and AI quality review completed.")
-                print(f"Quiz Title : {corrected_json['quiz_title']}")
-                print(f"Questions  : {len(corrected_json['questions'])}")
-
-            except json.JSONDecodeError as e:
-                print("\n❌ JSON parsing failed")
-                print(e)
-
-                failed_generation += 1
-                result_row["status"] = "failed"
-                result_row["message"] = f"JSON parsing failed: {str(e)}"
-
-                detail_row.status = "failed"
-                detail_row.message = f"JSON parsing failed: {str(e)}"
-
-                db.add(detail_row)
-
             except Exception as e:
-                print("\n❌ GPT call failed")
+                print("\n❌ Quiz generation failed")
                 print(e)
 
                 failed_generation += 1
@@ -24361,6 +24072,8 @@ def generate_weekly_quizzes(
                 db.add(detail_row)
 
             results.append(result_row)
+            # Keep finished quizzes even if the run is cut short later.
+            db.commit()
 
         # ------------------------------------
         # Finalise Scheduler Run Header
