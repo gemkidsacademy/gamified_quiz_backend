@@ -8,6 +8,7 @@ correct answer, whatever the question type, plus the passage for Reading.
 
 import re
 
+import ai_models
 from naplan_marking import as_list, is_blank, parse_saved_value, unwrap_correct_answer
 
 EXAMS = {
@@ -285,8 +286,7 @@ def build_messages(request, year=None, with_pictures=True):
 def explain(client, request, year=None):
     """Ask the AI. If it can't open a picture, ask again without the pictures."""
     def ask(messages):
-        reply = client.chat.completions.create(
-            model="gpt-4.1-mini", messages=messages, temperature=0.2)
+        reply = ai_models.chat(client, messages=messages, temperature=0.2)
         text = (reply.choices[0].message.content or "").strip()
         if not text:
             raise ValueError("The AI sent an empty explanation")

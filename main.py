@@ -74,6 +74,7 @@ from googleapiclient.errors import HttpError
 from google.cloud import storage
 
 from fastapi.middleware.cors import CORSMiddleware 
+import ai_models
 from auth import AuthMiddleware, issue_token, request_claims
 from pydantic import BaseModel, EmailStr, Field
 from dotenv import load_dotenv
@@ -9703,8 +9704,8 @@ async def parse_with_gpt(payload: dict, retries: int = 2):
     for attempt in range(retries + 1):
         
 
-        completion = await client_save_questions.chat.completions.create(
-            model="gpt-4o-mini",
+        completion = await ai_models.chat_async(
+            client_save_questions,
             temperature=0,
             response_format={
                 "type": "json_schema",
@@ -9728,7 +9729,7 @@ async def parse_with_gpt(payload: dict, retries: int = 2):
             ]
         )
 
-        raw = completion.choices[0].message.content
+        raw = ai_models.json_text(completion)
 
         
 
@@ -9909,8 +9910,8 @@ async def parse_with_gpt_numeracy_lc(payload: dict, retries: int = 2):
         print("=" * 80)
         print(serialized)
 
-        completion = await client_save_questions.chat.completions.create(
-            model="gpt-4o-mini",
+        completion = await ai_models.chat_async(
+            client_save_questions,
             temperature=0,
             top_p=1,
             response_format={
@@ -9941,7 +9942,7 @@ async def parse_with_gpt_numeracy_lc(payload: dict, retries: int = 2):
             ],
         )
 
-        raw = completion.choices[0].message.content
+        raw = ai_models.json_text(completion)
         print("\n" + "=" * 80)
         print("[GPT-NAPLAN] RAW GPT RESPONSE")
         print("=" * 80)
@@ -18967,8 +18968,8 @@ Return ONLY valid JSON in this exact format:
 }
 """
 
-        response = client.chat.completions.create(
-            model="gpt-4o-mini",
+        response = ai_models.chat(
+            client,
             messages=[
                 {
                     "role": "system",
@@ -18982,7 +18983,7 @@ Return ONLY valid JSON in this exact format:
             temperature=0.8,
         )
 
-        raw_content = response.choices[0].message.content.strip()
+        raw_content = ai_models.json_text(response)
 
         print("Raw GPT quote response:", raw_content)
 
@@ -22548,9 +22549,9 @@ Return ONLY valid JSON in this exact format:
 }
 """
 
-        response = client.chat.completions.create(
+        response = ai_models.chat(
 
-            model="gpt-4o-mini",
+            client,
 
             messages=[
 
@@ -22570,7 +22571,7 @@ Return ONLY valid JSON in this exact format:
 
         )
 
-        raw_content = response.choices[0].message.content.strip()
+        raw_content = ai_models.json_text(response)
 
         print("Raw GPT quote response:", raw_content)
 
@@ -22648,8 +22649,8 @@ Return ONLY valid JSON in this exact format:
         # -----------------------------
         # OPTION A: if you already use the new OpenAI client in your backend
         # -----------------------------
-        response = client.chat.completions.create(
-            model="gpt-4o-mini",
+        response = ai_models.chat(
+            client,
             messages=[
                 {
                     "role": "system",
@@ -22663,7 +22664,7 @@ Return ONLY valid JSON in this exact format:
             temperature=0.8,
         )
 
-        raw_content = response.choices[0].message.content.strip()
+        raw_content = ai_models.json_text(response)
         print("Raw GPT quote response:", raw_content)
 
         parsed = json.loads(raw_content)
@@ -28272,24 +28273,20 @@ Return JSON only:
 """
 
                 response = (
-                    client.chat.completions.create(
-                        model="gpt-4o-mini",
+                    ai_models.chat(
+                        client,
                         messages=[
                             {
                                 "role": "system",
                                 "content": prompt
                             }
                         ],
-                        temperature=0.4
+                        temperature=0.4,
+                        effort="low"
                     )
                 )
 
-                data = json.loads(
-                    response
-                    .choices[0]
-                    .message
-                    .content
-                )
+                data = json.loads(ai_models.json_text(response))
 
                 for item in data:
 
@@ -28593,9 +28590,9 @@ def generate_exam_questions_oc_mr(
                 )
 
                 response = (
-                    client.chat.completions.create(
+                    ai_models.chat(
 
-                        model="gpt-4o-mini",
+                        client,
 
                         messages=[
 
@@ -28606,19 +28603,13 @@ def generate_exam_questions_oc_mr(
 
                         ],
 
-                        temperature=0.4
+                        temperature=0.4,
+                        effort="low"
 
                     )
                 )
 
-                data = json.loads(
-
-                    response
-                    .choices[0]
-                    .message
-                    .content
-
-                )
+                data = json.loads(ai_models.json_text(response))
 
                 if len(data) != ai_count:
 
@@ -29222,8 +29213,8 @@ INPUT TEXT:
 {extracted_text}
 """
 
-    response = client.chat.completions.create(
-        model="gpt-4o-mini",
+    response = ai_models.chat(
+        client,
         messages=[{"role": "user", "content": prompt}],
         temperature=0,
     )
@@ -68582,13 +68573,14 @@ def generate_ai_questions_strict_Mathematical_Reasoning(
             "[{\"question\":\"...\",\"options\":[\"A\",\"B\",\"C\",\"D\"],\"correct\":\"A\"}]"
         )
 
-        response = client.chat.completions.create(
-            model="gpt-4o-mini",
+        response = ai_models.chat(
+            client,
             messages=[{"role": "system", "content": system_prompt}],
-            temperature=0.4
+            temperature=0.4,
+            effort="low"
         )
 
-        raw_output = response.choices[0].message.content.strip()
+        raw_output = ai_models.json_text(response)
 
         try:
             batch = json.loads(raw_output)
@@ -86012,10 +86004,11 @@ def get_unmarked_writing(db, student, attempt_model, snapshot_model):
 
 
 def ask_ai_to_mark_writing(prompt):
-    response = client.responses.create(
-        model="gpt-4o-mini",
+    response = ai_models.respond(
+        client,
         input=prompt,
         temperature=0.4,
+        effort="low",
         timeout=60
     )
     return response.output_text
@@ -89790,8 +89783,8 @@ def parse_and_normalize_writing_with_openai(text: str) -> list[dict]:
     {text}
     """
 
-    response = client.chat.completions.create(
-        model="gpt-4o-mini",
+    response = ai_models.chat(
+        client,
         messages=[
             {"role": "system", "content": "Return valid JSON only."},
             {"role": "user", "content": WRITING_NORMALIZE_PROMPT},
@@ -89799,7 +89792,7 @@ def parse_and_normalize_writing_with_openai(text: str) -> list[dict]:
         temperature=0,
     )
 
-    raw = response.choices[0].message.content.strip()
+    raw = ai_models.json_text(response)
 
     try:
         parsed = json.loads(raw)
@@ -93593,13 +93586,14 @@ RULES:
 """
 
         try:
-            response = client.responses.create(
-                model="gpt-4o-mini",
+            response = ai_models.respond(
+                client,
                 input=prompt,
                 temperature=0.3,
+                effort="low",
             )
 
-            raw = response.output_text
+            raw = ai_models.strip_code_fence(response.output_text)
             print("📥 Raw AI response:", raw)
 
             try:
@@ -101230,8 +101224,8 @@ OUTPUT:
         print("   → Block text length:", len(block_text))
 
         try:
-            response = client.chat.completions.create(
-                model="gpt-4o-mini",
+            response = ai_models.chat(
+                client,
                 temperature=0,
                 messages=[
                     {"role": "system", "content": system_prompt},
@@ -101246,7 +101240,7 @@ OUTPUT:
             print("   → Exception:", str(e))
             continue
 
-        raw_output = response.choices[0].message.content.strip()
+        raw_output = ai_models.json_text(response)
         print("🧠 AI raw response length:", len(raw_output))
 
         if not raw_output.startswith("{"):
@@ -101625,8 +101619,8 @@ OUTPUT:
 - No explanations
 """
 
-    response = client.chat.completions.create(
-        model="gpt-4o-mini",
+    response = ai_models.chat(
+        client,
         temperature=0,
         messages=[
             {"role": "system", "content": system_prompt},
@@ -101637,7 +101631,7 @@ OUTPUT:
         ]
     )
 
-    raw_output = response.choices[0].message.content.strip()
+    raw_output = ai_models.json_text(response)
 
     if not raw_output.startswith("{"):
         raise ValueError("AI returned non-JSON output")
@@ -101779,8 +101773,8 @@ RETURN VALID JSON ONLY.
 """
 
 
-    response = client.chat.completions.create(
-        model="gpt-4o-mini",
+    response = ai_models.chat(
+        client,
         temperature=0,
         messages=[
             {"role": "system", "content": system_prompt},
@@ -101791,7 +101785,7 @@ RETURN VALID JSON ONLY.
         ]
     )
 
-    raw_output = response.choices[0].message.content.strip()
+    raw_output = ai_models.json_text(response)
     if not raw_output.startswith("{"):
         raise ValueError("AI returned non-JSON output")
 
@@ -102495,8 +102489,8 @@ RULES:
 - Otherwise RETURN {}
 """
 
-    response = client.chat.completions.create(
-        model="gpt-4o-mini",
+    response = ai_models.chat(
+        client,
         temperature=0,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -102507,7 +102501,7 @@ RULES:
         ]
     )
 
-    result = json.loads(response.choices[0].message.content.strip())
+    result = json.loads(ai_models.json_text(response))
     if result != {"status": "ok"}:
         raise ValueError("Main idea validation failed")
 
@@ -102712,8 +102706,8 @@ def parse_comparative_block(
     - VALID JSON ONLY
     """
 
-    response = client.chat.completions.create(
-        model="gpt-4o-mini",
+    response = ai_models.chat(
+        client,
         temperature=0,
         messages=[
             {"role": "system", "content": system_prompt},
@@ -102724,7 +102718,7 @@ def parse_comparative_block(
         ]
     )
 
-    raw_output = response.choices[0].message.content.strip()
+    raw_output = ai_models.json_text(response)
 
     if not raw_output.startswith("{"):
         raise ValueError("AI returned non-JSON output")
@@ -103196,8 +103190,8 @@ OUTPUT:
         normalized_block = normalized_block.replace("Reading_Material:", "reading_material:")
 
         try:
-            response = client.chat.completions.create(
-                model="gpt-4o-mini",
+            response = ai_models.chat(
+                client,
                 temperature=0,
                 messages=[
                     {"role": "system", "content": system_prompt},
@@ -103211,7 +103205,7 @@ OUTPUT:
             print("❌ OpenAI API CALL FAILED:", str(e))
             continue
 
-        raw_output = response.choices[0].message.content.strip()
+        raw_output = ai_models.json_text(response)
         print("🧠 AI response length:", len(raw_output))
 
         if not raw_output.startswith("{"):
@@ -105518,8 +105512,8 @@ OUTPUT RULES:
 
         # ---------------- AI integrity validation ----------------
         try:
-            response = client.chat.completions.create(
-                model="gpt-4o-mini",
+            response = ai_models.chat(
+                client,
                 temperature=0,
                 messages=[
                     {"role": "system", "content": system_prompt},
@@ -105534,7 +105528,7 @@ OUTPUT RULES:
             continue
 
         try:
-            ai_result = json.loads(response.choices[0].message.content.strip())
+            ai_result = json.loads(ai_models.json_text(response))
         except Exception:
             print("❌ AI returned invalid JSON")
             continue
@@ -105902,8 +105896,8 @@ async def upload_word_reading_comparative_ai(
 
 
         try:
-            response = client.chat.completions.create(
-                model="gpt-4o-mini",
+            response = ai_models.chat(
+                client,
                 temperature=0,
                 messages=[
                     {"role": "system", "content": system_prompt},
@@ -105918,7 +105912,7 @@ async def upload_word_reading_comparative_ai(
             print("   → Exception:", str(e))
             continue
 
-        raw_output = response.choices[0].message.content.strip()
+        raw_output = ai_models.json_text(response)
         print("🧠 AI response length:", len(raw_output))
 
         if not raw_output.startswith("{"):
@@ -132562,8 +132556,8 @@ Return ONLY valid JSON in this exact format:
 }
 """
 
-        response = client.chat.completions.create(
-            model="gpt-4o-mini",
+        response = ai_models.chat(
+            client,
             messages=[
                 {
                     "role": "system",
@@ -132577,7 +132571,7 @@ Return ONLY valid JSON in this exact format:
             temperature=0.8,
         )
 
-        raw_content = response.choices[0].message.content.strip()
+        raw_content = ai_models.json_text(response)
 
         parsed = json.loads(raw_content)
 
