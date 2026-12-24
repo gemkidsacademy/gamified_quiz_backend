@@ -119,3 +119,51 @@ def test_deleting_an_admin_ends_their_login(client, main, db, people):  # noqa: 
     db.commit()
     response = client.get("/center-admin/get-all-center-admins", headers=boss)
     assert response.status_code == 401
+
+
+def portal_login(client, username, password="pass"):  # noqa: F811
+    response = client.post(
+        "/interview-booking/admin/login", json={"username": username, "password": password}
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_super_admin_logs_in_to_the_portal(client, people):  # noqa: F811
+    for username, role in (("boss", "SUPER_ADMIN"), ("centre", "CENTER_ADMIN")):
+        body = portal_login(client, username)
+        assert body["interview_admin"]["role"] == role
+        headers = {"Authorization": f"Bearer {body['access_token']}"}
+        allowed = client.get("/health-dashboard", headers=headers).status_code
+        assert allowed == (200 if role == "SUPER_ADMIN" else 403)
+    wrong = client.post(
+        "/interview-booking/admin/login", json={"username": "boss", "password": "wrong"}
+    )
+    assert wrong.status_code == 401
+
+
+def test_portal_login_opens_the_exam_site(client, main, db, people):  # noqa: F811
+    db.add(main.CenterTeacher(
+        username="tom", password="pass", full_name="Tom", center_code="SYD"))
+    db.commit()
+    for username in ("boss", "centre", "tom"):
+        token = portal_login(client, username)["access_token"]
+        session = client.get(
+            "/exam-module/staff-session", headers={"Authorization": f"Bearer {token}"})
+        assert session.status_code == 200
+        login_body = client.post(
+            "/login-exam-module", json={"student_id": username, "password": "pass"}).json()
+        login_body.pop("access_token")
+        assert session.json() == login_body
+
+
+def test_exam_staff_session_refuses_everyone_else(client, main, db, people):  # noqa: F811
+    url = "/exam-module/staff-session"
+    assert client.get(url).status_code == 401
+    for kind in ("student", "parent", "guest", "service"):
+        headers = {"Authorization": f"Bearer {main.issue_token(kind, 'boss', 'SUPER_ADMIN')}"}
+        assert client.get(url, headers=headers).status_code == 401
+    headers = {"Authorization": f"Bearer {portal_login(client, 'centre')['access_token']}"}
+    db.query(main.AdminUser).filter_by(username="centre").delete()
+    db.commit()
+    assert client.get(url, headers=headers).status_code == 401
