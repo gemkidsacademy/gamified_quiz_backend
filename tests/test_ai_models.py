@@ -110,10 +110,6 @@ def test_strip_code_fence(reply, expected):
     assert ai_models.strip_code_fence(reply) == expected
 
 
-# Gamified quiz generation is being rebuilt separately. Remove these as they move.
-DIRECT_CALLS = {"generate_quizzes", "generate_weekly_quizzes", "generate_gamified_quiz"}
-
-
 def test_no_call_in_main_names_its_own_model():
     """New AI calls must go through ai_models, so none is missed next time."""
     tree = ast.parse((ROOT / "main.py").read_text(encoding="utf-8"))
@@ -126,4 +122,4 @@ def test_no_call_in_main_names_its_own_model():
                 (".completions.create", ".responses.create", ".speech.create")
             ):
                 found.add(function.name)
-    assert found <= DIRECT_CALLS
+    assert not found

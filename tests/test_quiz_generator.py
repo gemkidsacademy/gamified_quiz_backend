@@ -84,6 +84,7 @@ def test_rejected_questions_are_replaced_in_another_round():
     second_request = ai.requests[3]["messages"][-1]["content"]
     assert "Write 3 questions" in second_request
     assert BAD[0].raw["prompt"] in second_request
+    assert "(answer is" in second_request  # and why it was turned down
 
 
 def test_a_repeated_question_is_used_once():
@@ -231,10 +232,26 @@ def test_claude_is_used_first_once_its_key_is_set(monkeypatch):
     assert claude.call_count == 3
 
 
-def test_a_claude_reply_that_was_cut_short_is_not_used(monkeypatch):
+def test_the_ai_is_not_asked_to_write_out_its_reasoning():
+    """Claude declined all 8 trial quizzes of 24 December 2026 over this."""
+    ai = FakeAI(sums(7))
+    make(ai)
+    for request in ai.requests:
+        assert "working" not in str(request["response_format"])
+        assert "step by step" not in request["messages"][0]["content"]
+
+
+@pytest.mark.parametrize("stop_reason, category", [
+    ("max_tokens", None), ("refusal", "reasoning_extraction"),
+])
+def test_an_unfinished_claude_reply_is_not_used(stop_reason, category):
     anthropic = pytest.importorskip("anthropic")
-    reply = SimpleNamespace(stop_reason="max_tokens", content=[])
+    reply = SimpleNamespace(
+        stop_reason=stop_reason, content=[],
+        stop_details=SimpleNamespace(category=category),
+        usage=SimpleNamespace(input_tokens=1, output_tokens=1),
+    )
     with mock.patch.object(anthropic, "Anthropic") as client:
         client.return_value.messages.create.return_value = reply
-        with pytest.raises(ValueError, match="max_tokens"):
+        with pytest.raises(ValueError, match=category or stop_reason):
             quiz_generator._ask_claude("claude-opus-5-6", "s", "u", {})

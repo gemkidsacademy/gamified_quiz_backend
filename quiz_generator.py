@@ -109,6 +109,9 @@ def _object(**properties):
 
 TEXT = {"type": "string"}
 
+# Neither reply has a place for the working. These models think privately before
+# they answer, and Claude declines requests to write that reasoning out.
+
 QUIZ_SCHEMA = _object(
     quiz_title=TEXT,
     instructions=TEXT,
@@ -116,7 +119,6 @@ QUIZ_SCHEMA = _object(
         "type": "array",
         "items": _object(
             prompt=TEXT,
-            working=TEXT,
             correct_answer=TEXT,
             wrong_answers={"type": "array", "items": TEXT},
         ),
@@ -124,8 +126,8 @@ QUIZ_SCHEMA = _object(
 )
 
 PROBLEMS = [
-    "none", "unclear", "opinion", "off_topic", "wrong_level", "needs_picture",
-    "false_statement",
+    "none", "unclear", "opinion", "off_topic", "too_hard", "too_easy",
+    "needs_picture", "false_statement",
 ]
 
 CHECK_SCHEMA = _object(
@@ -133,7 +135,6 @@ CHECK_SCHEMA = _object(
         "type": "array",
         "items": _object(
             number={"type": "integer"},
-            working=TEXT,
             correct_options={
                 "type": "array",
                 "items": {"type": "string", "enum": list(LETTERS)},
@@ -142,6 +143,10 @@ CHECK_SCHEMA = _object(
         ),
     },
 )
+
+
+def _log_tokens(model, tokens_in, tokens_out):
+    print(f"[QUIZ] {model} tokens: {tokens_in} in, {tokens_out} out")
 
 
 def _ask_claude(model, system, user, schema):
@@ -158,8 +163,11 @@ def _ask_claude(model, system, user, schema):
         },
         timeout=TIMEOUT_SECONDS,
     )
+    _log_tokens(model, response.usage.input_tokens, response.usage.output_tokens)
     if response.stop_reason != "end_turn":
-        raise ValueError(f"no usable answer: {response.stop_reason}")
+        details = getattr(response, "stop_details", None)
+        category = getattr(details, "category", None)
+        raise ValueError(f"no usable answer: {response.stop_reason} {category or ''}".strip())
     return next(b.text for b in reversed(response.content) if b.type == "text")
 
 
@@ -178,6 +186,7 @@ def _ask_openai(client, model, system, user, schema):
         },
         timeout=TIMEOUT_SECONDS,
     )
+    _log_tokens(model, response.usage.prompt_tokens, response.usage.completion_tokens)
     text = response.choices[0].message.content
     if not text:
         raise ValueError("no usable answer")
@@ -211,7 +220,7 @@ def ask(openai_client, models, system, user, schema):
 WRITER = """You write short quizzes for students of a tutoring academy.
 
 Accuracy matters most: children are marked on these questions.
-- In "working", solve the question step by step BEFORE you give correct_answer. If the result surprises you, change the question.
+- Work out the answer to each question yourself before you give correct_answer, and double-check every calculation.
 - Exactly one option may be right. Give exactly 3 wrong_answers. Each must be clearly wrong to a teacher, yet a believable mistake for a student: for maths, use the results of common slips.
 - Use facts and rules, never opinions, preferences or "best" choices that could be argued.
 - Every question must need knowledge of the topic. No general knowledge that is unrelated to it, and no two questions alike.
@@ -222,7 +231,7 @@ Accuracy matters most: children are marked on these questions.
 - Treat Aboriginal and Torres Strait Islander and all other cultures with respect, and only state facts about them that you are sure of."""
 
 
-def _writer_request(details, activity_type, count, used):
+def _writer_request(details, activity_type, count, used, rejected):
     text = (
         f"{details}\n"
         f"Activity type: {activity_type}\n"
@@ -232,6 +241,11 @@ def _writer_request(details, activity_type, count, used):
     )
     if used:
         text += "\n\nDo not repeat or reword these:\n" + "\n".join(f"- {p}" for p in used)
+    if rejected:
+        text += (
+            "\n\nThese of them were turned down. Avoid the same faults:\n"
+            + "\n".join(f"- {p} ({reason})" for p, reason in rejected)
+        )
     return text
 
 
@@ -299,13 +313,14 @@ def build_question(raw, topic, activity_type, rng):
 CHECKER = """You are a careful teacher testing a quiz before students take it. You are not told the intended answers.
 
 For every question:
-1. In "working", solve it yourself from scratch, step by step. Then test EACH option in turn.
+1. Solve it yourself from scratch, then test EACH option in turn.
 2. In correct_options, list the letter of every option that is right or that a student could fairly argue is right. If no option is right, give an empty list. Never pick the nearest one.
 3. In problem, choose:
  - "unclear": it is ambiguous, contradicts itself, lacks information or has a language mistake
  - "opinion": the answer depends on taste or on what someone would do or feel
  - "off_topic": it does not practise the quiz's topic
- - "wrong_level": it is far too hard or far too easy for the year level
+ - "too_hard": it is well beyond the year level
+ - "too_easy": it is well below the year level
  - "needs_picture": it relies on something students cannot see
  - "false_statement": it states something untrue
  - "none": it is fine"""
@@ -364,12 +379,12 @@ def generate_quiz(
         f"Topic: {topic}"
     )
 
-    accepted, used, heading = [], [], None
+    accepted, used, rejected, heading = [], [], [], None
     for _ in range(ROUNDS):
         count = QUESTIONS - len(accepted) + SPARES
         reply = ask(
             openai_client, models, WRITER,
-            _writer_request(details, activity_type, count, used), QUIZ_SCHEMA,
+            _writer_request(details, activity_type, count, used, rejected), QUIZ_SCHEMA,
         )
         heading = heading or (_plain(reply["quiz_title"]), _plain(reply["instructions"]))
 
@@ -384,6 +399,7 @@ def generate_quiz(
                 candidates.append(question)
             else:
                 print(f"[QUIZ] rejected ({reason}): {text}")
+                rejected.append((text, reason))
         if not candidates:
             continue
 
@@ -393,6 +409,7 @@ def generate_quiz(
         for question, reason in zip(candidates, verdicts):
             if reason:
                 print(f"[QUIZ] rejected ({reason}): {question['prompt']}")
+                rejected.append((question["prompt"], reason))
             else:
                 accepted.append(question)
         if len(accepted) >= QUESTIONS:
