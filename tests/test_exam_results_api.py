@@ -172,7 +172,10 @@ def readiness(main, db, client, writing, others=80, earlier=()):
             overall_score=mark, readiness_band="x", school_guidance_level="x",
             created_at=sat))
     db.commit()
+    return view_readiness(main, client)
 
+
+def view_readiness(main, client):
     names = ("build_thinking_skills_topic_report", "build_mathematical_reasoning_topic_report",
              "build_reading_topic_report", "build_writing_topic_report_by_attempt")
     patches = [mock.patch.object(main, name, return_value={}) for name in names]
