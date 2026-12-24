@@ -409,6 +409,19 @@ def require_super_admin(request: Request, db: Session = Depends(get_db)):
     return admin
 
 
+# The quiz pages worked only for this centre at first. It still answers for
+# anyone whose login does not say which centre they belong to.
+DEFAULT_QUIZ_CENTER = "MP001"
+
+
+def staff_quiz_center(http_request: Request) -> str:
+    """The centre of the signed-in admin or teacher."""
+    claims = request_claims(http_request) or {}
+    if claims.get("kind") in ("admin", "teacher") and claims.get("center_code"):
+        return claims["center_code"]
+    return DEFAULT_QUIZ_CENTER
+
+
 def send_parent_teacher_interview_reminder_email(
     to_email: str,
     parent_name: str,
@@ -20530,14 +20543,14 @@ def update_homework_automation(
 def generate_gamified_quiz(
     request: GenerateGamifiedQuizRequest,
     db: Session = Depends(get_db),
+    center_code: str = Depends(staff_quiz_center),
 ):
 
     print("\n==============================")
     print("GENERATE GAMIFIED QUIZ")
     print("==============================")
 
-    CENTER_CODE = "MP001"
-
+    print(f"Centre        : {center_code}")
     print(f"Category      : {request.category}")
     print(f"Class Year    : {request.class_year}")
     print(f"Class Day     : {request.class_day}")
@@ -20552,7 +20565,7 @@ def generate_gamified_quiz(
     term = (
         db.query(AcademicTerm)
         .filter(
-            AcademicTerm.center_code == CENTER_CODE,
+            AcademicTerm.center_code == center_code,
             AcademicTerm.is_active == True,
         )
         .first()
@@ -20573,7 +20586,7 @@ def generate_gamified_quiz(
     # Calculate Current Session
     # --------------------------------------------------
 
-    today = center_today(db, CENTER_CODE)
+    today = center_today(db, center_code)
 
     days_since_start = (today - term.start_date).days
 
@@ -20779,7 +20792,7 @@ Rules:
 
         .filter(
 
-            GeneratedGamifiedQuiz.center_code == CENTER_CODE,
+            GeneratedGamifiedQuiz.center_code == center_code,
 
             GeneratedGamifiedQuiz.term_id == term.id,
 
@@ -20822,7 +20835,7 @@ Rules:
 
         new_quiz = GeneratedGamifiedQuiz(
 
-            center_code=CENTER_CODE,
+            center_code=center_code,
 
             term_id=term.id,
 
@@ -20865,9 +20878,8 @@ Rules:
 def get_gamified_class_days(
     request: GamifiedClassDayRequest,
     db: Session = Depends(get_db),
+    center_code: str = Depends(staff_quiz_center),
 ):
-
-    CENTER_CODE = "MP001"
 
     # ---------------------------------------
     # Active Academic Term
@@ -20876,7 +20888,7 @@ def get_gamified_class_days(
     term = (
         db.query(AcademicTerm)
         .filter(
-            AcademicTerm.center_code == CENTER_CODE,
+            AcademicTerm.center_code == center_code,
             AcademicTerm.is_active == True,
         )
         .first()
@@ -20895,7 +20907,7 @@ def get_gamified_class_days(
     class_days = (
         db.query(ClassConfiguration.class_day)
         .filter(
-            ClassConfiguration.center_code == CENTER_CODE,
+            ClassConfiguration.center_code == center_code,
             ClassConfiguration.term_id == term.id,
             ClassConfiguration.category == request.category,
             ClassConfiguration.class_year == request.class_year,
@@ -20925,9 +20937,8 @@ def get_gamified_class_days(
 )
 def get_gamified_sessions(
     db: Session = Depends(get_db),
+    center_code: str = Depends(staff_quiz_center),
 ):
-
-    CENTER_CODE = "MP001"
 
     # ---------------------------------------
     # Active Academic Term
@@ -20936,7 +20947,7 @@ def get_gamified_sessions(
     term = (
         db.query(AcademicTerm)
         .filter(
-            AcademicTerm.center_code == CENTER_CODE,
+            AcademicTerm.center_code == center_code,
             AcademicTerm.is_active == True,
         )
         .first()
@@ -20969,9 +20980,8 @@ def get_gamified_sessions(
 def get_gamified_class_years(
     request: GamifiedClassYearRequest,
     db: Session = Depends(get_db),
+    center_code: str = Depends(staff_quiz_center),
 ):
-
-    CENTER_CODE = "MP001"
 
     # ---------------------------------------
     # Active Academic Term
@@ -20980,7 +20990,7 @@ def get_gamified_class_years(
     term = (
         db.query(AcademicTerm)
         .filter(
-            AcademicTerm.center_code == CENTER_CODE,
+            AcademicTerm.center_code == center_code,
             AcademicTerm.is_active == True,
         )
         .first()
@@ -20999,7 +21009,7 @@ def get_gamified_class_years(
     class_years = (
         db.query(ClassConfiguration.class_year)
         .filter(
-            ClassConfiguration.center_code == CENTER_CODE,
+            ClassConfiguration.center_code == center_code,
             ClassConfiguration.term_id == term.id,
             ClassConfiguration.category == request.category,
         )
@@ -21022,9 +21032,8 @@ def get_gamified_class_years(
 @app.get("/admin/gamified/categories")
 def get_gamified_categories(
     db: Session = Depends(get_db),
+    center_code: str = Depends(staff_quiz_center),
 ):
-    CENTER_CODE = "MP001"
-
     # ---------------------------------------
     # Active Academic Term
     # ---------------------------------------
@@ -21032,7 +21041,7 @@ def get_gamified_categories(
     term = (
         db.query(AcademicTerm)
         .filter(
-            AcademicTerm.center_code == CENTER_CODE,
+            AcademicTerm.center_code == center_code,
             AcademicTerm.is_active == True,
         )
         .first()
@@ -21051,7 +21060,7 @@ def get_gamified_categories(
     categories = (
         db.query(ClassConfiguration.category)
         .filter(
-            ClassConfiguration.center_code == CENTER_CODE,
+            ClassConfiguration.center_code == center_code,
             ClassConfiguration.term_id == term.id,
         )
         .distinct()
