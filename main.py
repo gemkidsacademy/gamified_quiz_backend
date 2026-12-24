@@ -25,6 +25,7 @@ import exam_explanations
 from exam_answers import hide_answers, reading_label, reading_topic
 import exam_scores
 import naplan_writing
+import selective_profile
 import selective_writing
 import naplan_marking
 from writing_marking import (
@@ -66186,15 +66187,6 @@ def sync_selective_homework_profile_report_record(
     thinking_percent = get_percent("thinking_skills")
     writing_percent = get_percent("writing")
 
-    # All four homework scores are already percentages.
-    profile_score = round(
-        reading_percent * 0.30
-        + maths_percent * 0.30
-        + thinking_percent * 0.25
-        + writing_percent * 0.15,
-        2
-    )
-
     student_gender = student.gender or "Unknown"
     student_year = student.student_year
 
@@ -66209,6 +66201,10 @@ def sync_selective_homework_profile_report_record(
                 SelectiveHomeworkProfileReport.exam_date == exam_date
             )
             .first()
+        )
+
+        profile_score = selective_profile.profile_score(
+            reading_percent, maths_percent, thinking_percent, writing_percent, row
         )
 
         if row is None:
@@ -66355,17 +66351,6 @@ def sync_selective_profile_report_record(
     writing_raw = helper_extract_component_percent("writing")
     writing_percent = round((writing_raw / 25) * 100, 2)
 
-    # --------------------------------------------
-    # Weighted profile score
-    # --------------------------------------------
-    profile_score = round(
-        (reading_percent * 0.30) +
-        (maths_percent * 0.30) +
-        (thinking_percent * 0.25) +
-        (writing_percent * 0.15),
-        2
-    )
-
     student_gender = student.gender or "Unknown"
     student_year = student.student_year
 
@@ -66380,6 +66365,10 @@ def sync_selective_profile_report_record(
                 SelectiveProfileReport.exam_date == exam_date
             )
             .first()
+        )
+
+        profile_score = selective_profile.profile_score(
+            reading_percent, maths_percent, thinking_percent, writing_percent, existing
         )
 
         if existing:

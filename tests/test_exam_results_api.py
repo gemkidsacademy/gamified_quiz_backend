@@ -234,3 +234,22 @@ def test_comparison_finds_students_in_the_same_year(main, db, client):
     report = readiness(main, db, client, writing=20, earlier=[50] * 9)
     for subject in ("reading", "maths", "thinking", "writing"):
         assert report["benchmark_bands"][subject] == {"overall": "top_10", "gender": "top_10"}
+
+
+def test_profile_score_counts_the_four_tests_equally(main, db, client):
+    report = readiness(main, db, client, writing=10)  # 80, 80, 80 and 40
+    assert report["profile_score"] == 70
+
+    # A report made with the earlier weights keeps its score when it is opened.
+    db.query(main.SelectiveProfileReport).one().profile_score = 74
+    db.commit()
+    assert view_readiness(main, client)["profile_score"] == 74
+
+
+def test_homework_profile_score_counts_the_four_tests_equally(main, db):
+    student = db.query(main.Student).filter_by(student_id="SYD_selective").one()
+    components = {"reading": 80, "mathematical_reasoning": 80, "thinking_skills": 80,
+                  "writing": {"score_percent": 40}}
+    metrics = main.sync_selective_homework_profile_report_record(
+        db, student, datetime(2026, 12, 10).date(), components, 70, "x")
+    assert metrics["profile_score"] == 70
