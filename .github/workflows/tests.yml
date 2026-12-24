@@ -39,6 +39,6 @@ jobs:
       # Same system packages as the Dockerfile.
       - run: sudo apt-get update && sudo apt-get install -y libpango-1.0-0 libpangoft2-1.0-0 libcairo2 libgdk-pixbuf-2.0-0 shared-mime-info
       - run: pip install -r requirements.txt pytest
-      - run: pytest tests/test_center_dates_api.py tests/test_exam_results_api.py tests/test_naplan_exams_api.py tests/test_admin_accounts_api.py tests/test_guest_signup_api.py tests/test_old_leaderboard_api.py tests/test_quiz_class_lists_api.py tests/test_quiz_generation_api.py tests/test_centre_place_api.py -v
+      - run: pytest tests/test_*_api.py -v
         env:
           TEST_DATABASE_URL: postgresql://postgres@localhost:5432/postgres
