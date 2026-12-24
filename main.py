@@ -129203,6 +129203,48 @@ def retrieve_week_number(request: WeekRequest, db: Session = Depends(get_db)):
        # "class_day": student.class_day
     #}
 
+def exam_admin_details(admin):
+    """What the exam site needs to know about a signed-in admin."""
+    return {
+        "user_type": admin.role,
+        "username": admin.username,
+        "name": admin.full_name,
+        "center_code": admin.center_code,
+        "email": admin.email,
+    }
+
+
+def exam_teacher_details(teacher):
+    return {
+        "user_type": "CENTER_TEACHER",
+        "role": "CENTER_TEACHER",
+        "username": teacher.username,
+        "name": teacher.full_name,
+        "center_code": teacher.center_code,
+        "email": teacher.email,
+        "phone_number": teacher.phone_number,
+        "redirect_to": "ADMIN_PANEL",
+    }
+
+
+@app.get("/exam-module/staff-session")
+def exam_module_staff_session(request: Request, db: Session = Depends(get_db)):
+    """Who a staff login belongs to, so that the exam site can open already
+    signed in from the Gem AI portal. Same details as /login-exam-module.
+
+    The account is looked up each time, so a deleted one can't get in."""
+    claims = request_claims(request) or {}
+    if claims.get("kind") == "admin":
+        admin = db.query(AdminUser).filter(AdminUser.username == claims["sub"]).first()
+        if admin:
+            return exam_admin_details(admin)
+    if claims.get("kind") == "teacher":
+        teacher = db.query(CenterTeacher).filter(CenterTeacher.username == claims["sub"]).first()
+        if teacher:
+            return exam_teacher_details(teacher)
+    raise HTTPException(status_code=401, detail="Please sign in again")
+
+
 @app.post("/login-exam-module")
 def login_exam_module(
     login_data: StudentLogin,
@@ -129261,11 +129303,7 @@ def login_exam_module(
         print("Admin login successful")
 
         admin_response = {
-            "user_type": admin_user.role,
-            "username": admin_user.username,
-            "name": admin_user.full_name,
-            "center_code": admin_user.center_code,
-            "email": admin_user.email,
+            **exam_admin_details(admin_user),
             "access_token": issue_token("admin", admin_user.username, admin_user.role, admin_user.center_code),
         }
 
@@ -129313,25 +129351,8 @@ def login_exam_module(
         print("Teacher login successful")
 
         teacher_response = {
-
-            "user_type": "CENTER_TEACHER",
-
-            "role": "CENTER_TEACHER",
-
-            "username": teacher.username,
-
-            "name": teacher.full_name,
-
-            "center_code": teacher.center_code,
-
-            "email": teacher.email,
-
-            "phone_number": teacher.phone_number,
-
-            "redirect_to": "ADMIN_PANEL",
-
+            **exam_teacher_details(teacher),
             "access_token": issue_token("teacher", teacher.username, "CENTER_TEACHER", teacher.center_code),
-
         }
 
         print("================ LOGIN REQUEST END ================\n")
@@ -131350,7 +131371,7 @@ def interview_booking_admin_login(
         db.query(AdminUser)
         .filter(
             AdminUser.username == data.username,
-            AdminUser.role == "CENTER_ADMIN"
+            AdminUser.role.in_(["CENTER_ADMIN", "SUPER_ADMIN"])
         )
         .first()
     )
@@ -131358,12 +131379,12 @@ def interview_booking_admin_login(
     if admin and admin.password == data.password:
         return {
             "success": True,
-            "access_token": issue_token("admin", admin.username, "CENTER_ADMIN", admin.center_code),
+            "access_token": issue_token("admin", admin.username, admin.role, admin.center_code),
             "interview_admin": {
                 "id": admin.id,
                 "username": admin.username,
                 "full_name": admin.full_name,
-                "role": "CENTER_ADMIN",
+                "role": admin.role,
                 "center_code": admin.center_code,
                 "email": admin.email,
                 "teacher_id": None,
@@ -131393,7 +131414,7 @@ def interview_booking_admin_login(
 
     raise HTTPException(
         status_code=401,
-        detail="Invalid interview admin username or password"
+        detail="Invalid username or password"
     )
 
 @app.post("/login")
