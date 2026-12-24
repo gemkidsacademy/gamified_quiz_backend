@@ -23,6 +23,7 @@ from academy_time import (
 )
 import exam_explanations
 from exam_answers import hide_answers, reading_label, reading_topic
+import exam_scores
 import naplan_marking
 from writing_marking import (
     JSON_FORMAT as WRITING_JSON_FORMAT,
@@ -46543,7 +46544,7 @@ def build_selective_report_html(report):
     
             obtained = item.get("obtained", 0)
             total = item.get("total", 0)
-            return f"{obtained} / {total}"
+            return f"{obtained} / {total} ({pct(subject)}%)"
     
         # Old float structure
         if subject == "writing":
@@ -46567,7 +46568,6 @@ def build_selective_report_html(report):
         <div class='section'>
             <h2>{title}</h2>
             <p><strong>Score:</strong> {score(key)}</p>
-            <p><strong>Accuracy:</strong> {pct(key)}%</p>
             <p><strong>Performance Level:</strong> {level(pct(key))}</p>
         </div>
         """
@@ -56695,10 +56695,11 @@ def get_homework_cumulative_report(
                 )
 
                 attempted = 1
+                total_questions = 1
                 correct = None
 
             else:
-                attempted = len(responses)
+                attempted = sum(1 for r in responses if exam_scores.was_attempted(r))
 
                 correct = sum(
                     1
@@ -56706,13 +56707,10 @@ def get_homework_cumulative_report(
                     if r.is_correct
                 )
 
-                accuracy = (
-                    round((correct / attempted) * 100, 2)
-                    if attempted > 0
-                    else 0
-                )
+                accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-                score = accuracy
+                total_questions = len(responses)
+                score = exam_scores.score_percent(correct, total_questions)
 
 
             # --------------------------------------------------
@@ -56829,6 +56827,7 @@ def get_homework_cumulative_report(
                 {
                     "date": local_date(attempt_completed_at, center_tz).isoformat(),
                     "questions_attempted": attempted,
+                    "total_questions": total_questions,
                     "correct_answers": correct,
                     "accuracy": accuracy,
                     "score": score,
@@ -56872,9 +56871,9 @@ def get_homework_cumulative_report(
             ),
             "trend": (
                 "improving"
-                if last["accuracy"] > first["accuracy"]
+                if last["score"] > first["score"]
                 else "declining"
-                if last["accuracy"] < first["accuracy"]
+                if last["score"] < first["score"]
                 else "stable"
             ),
         }
@@ -58901,7 +58900,7 @@ def get_student_cumulative_report(
             )
 
             # Questions actually attempted = correct + incorrect
-            attempted = correct + incorrect
+            attempted = sum(1 for r in responses if exam_scores.was_attempted(r))
 
             print("     total_topic_questions:", total_topic_questions)
             print("     questions_attempted:", attempted)
@@ -58915,17 +58914,10 @@ def get_student_cumulative_report(
                 continue
 
             # Accuracy = Correct / Actually Attempted Questions
-            accuracy = (
-                round((correct / attempted) * 100, 2)
-                if attempted > 0
-                else 0.0
-            )
+            accuracy = exam_scores.accuracy_percent(correct, attempted)
 
             # Score = Correct / Total Questions in Selected Topic
-            score = round(
-                (correct / total_topic_questions) * 100,
-                2
-            )
+            score = exam_scores.score_percent(correct, total_topic_questions)
 
             print("     accuracy:", accuracy)
             print("     score:", score)
@@ -58972,9 +58964,9 @@ def get_student_cumulative_report(
             ),
             "trend": (
                 "improving"
-                if last["accuracy"] > first["accuracy"]
+                if last["score"] > first["score"]
                 else "declining"
-                if last["accuracy"] < first["accuracy"]
+                if last["score"] < first["score"]
                 else "stable"
             ),
         }
@@ -59283,6 +59275,7 @@ def get_student_cumulative_report_overall(
 
                 correct = attempt.overall_score
                 attempted = 25
+                total_questions = 25
                 accuracy = round((correct / attempted) * 100, 2)
                 score = accuracy
 
@@ -59362,7 +59355,7 @@ def get_student_cumulative_report_overall(
                     print("⚠️ No responses found")
                     continue
 
-                attempted = len(responses)
+                attempted = sum(1 for r in responses if exam_scores.was_attempted(r))
 
                 correct = sum(
                     1
@@ -59370,12 +59363,10 @@ def get_student_cumulative_report_overall(
                     if r.is_correct
                 )
 
-                accuracy = round(
-                    (correct / attempted) * 100,
-                    2
-                )
+                accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-                score = accuracy
+                total_questions = len(responses)
+                score = exam_scores.score_percent(correct, total_questions)
 
             # --------------------------------------------------
             # Attempt result
@@ -59387,6 +59378,7 @@ def get_student_cumulative_report_overall(
             results.append({
                 "date": local_date(attempt_created_at, center_tz).isoformat(),
                 "questions_attempted": attempted,
+                "total_questions": total_questions,
                 "correct_answers": correct,
                 "accuracy": accuracy,
                 "score": score,
@@ -59422,9 +59414,9 @@ def get_student_cumulative_report_overall(
             ),
             "trend": (
                 "improving"
-                if last["accuracy"] > first["accuracy"]
+                if last["score"] > first["score"]
                 else "declining"
-                if last["accuracy"] < first["accuracy"]
+                if last["score"] < first["score"]
                 else "stable"
             ),
         }
@@ -59462,37 +59454,16 @@ def compute_student_scores_from_responses(raw_rows):
     attempts = {}
 
     for r in raw_rows:
-        key = (r.student_id, r.exam_attempt_id)
-
-        if key not in attempts:
-            attempts[key] = {"total": 0, "correct": 0}
-
-        attempts[key]["total"] += 1
-
-        if r.is_correct:
-            attempts[key]["correct"] += 1
+        attempts.setdefault((r.student_id, r.exam_attempt_id), []).append(r)
 
     results = []
 
-    MINIMUM_ATTEMPT_QUESTIONS = 1
-
-    for (sid, _), v in attempts.items():
-
-        total = v["total"]
-        correct = v["correct"]
-
-        # 🚫 Ignore incomplete / abandoned attempts
-        if total < MINIMUM_ATTEMPT_QUESTIONS:
-            continue
-
-        score = round(
-            (correct / total) * 100
-        ) if total else 0
-
+    for (sid, _), rows in attempts.items():
+        counts = exam_scores.count_answers(rows)
         results.append({
             "student_id": sid,
-            "score": score,
-            "accuracy": score
+            "score": round(counts["score"]),
+            "accuracy": round(counts["accuracy"])
         })
 
     return results
@@ -59711,7 +59682,8 @@ def class_exam_report(
                             StudentExamReportReading.session_id.label(
                                 "exam_attempt_id"
                             ),
-                            StudentExamReportReading.is_correct
+                            StudentExamReportReading.is_correct,
+                            StudentExamReportReading.selected_answer
                         )
                         .filter(
                             StudentExamReportReading.session_id.in_(
@@ -59810,7 +59782,8 @@ def class_exam_report(
                         db.query(
                             ResponseModel.student_id,
                             ResponseModel.exam_attempt_id,
-                            ResponseModel.is_correct
+                            ResponseModel.is_correct,
+                            ResponseModel.selected_option
                         )
                         .filter(
                             ResponseModel.exam_attempt_id.in_(attempt_ids)
@@ -59921,7 +59894,8 @@ def class_exam_report(
                     db.query(
                         StudentExamResponseOCThinkingSkills.student_id,
                         StudentExamResponseOCThinkingSkills.exam_attempt_id,
-                        StudentExamResponseOCThinkingSkills.is_correct
+                        StudentExamResponseOCThinkingSkills.is_correct,
+                        StudentExamResponseOCThinkingSkills.selected_option
                     )
                     .join(
                         StudentExamOCThinkingSkills,
@@ -59991,7 +59965,8 @@ def class_exam_report(
                     db.query(
                         StudentExamResponseOCMathematicalReasoning.student_id,
                         StudentExamResponseOCMathematicalReasoning.exam_attempt_id,
-                        StudentExamResponseOCMathematicalReasoning.is_correct
+                        StudentExamResponseOCMathematicalReasoning.is_correct,
+                        StudentExamResponseOCMathematicalReasoning.selected_option
                     )
                     .join(
                         StudentExamOCMathematicalReasoning,
@@ -60096,7 +60071,8 @@ def class_exam_report(
                             StudentExamReportOCReading.session_id.label(
                                 "exam_attempt_id"
                             ),
-                            StudentExamReportOCReading.is_correct
+                            StudentExamReportOCReading.is_correct,
+                            StudentExamReportOCReading.selected_answer
                         )
                         .filter(
                             StudentExamReportOCReading.session_id.in_(
@@ -60222,7 +60198,8 @@ def class_exam_report(
                     db.query(
                         StudentExamResponseNaplanNumeracy.student_id,
                         StudentExamResponseNaplanNumeracy.exam_attempt_id,
-                        StudentExamResponseNaplanNumeracy.is_correct
+                        StudentExamResponseNaplanNumeracy.is_correct,
+                        StudentExamResponseNaplanNumeracy.selected_option
                     )
                     .join(
                         StudentExamNaplanNumeracy,
@@ -60320,7 +60297,8 @@ def class_exam_report(
                     db.query(
                         StudentExamResponseNaplanLanguageConventions.student_id,
                         StudentExamResponseNaplanLanguageConventions.exam_attempt_id,
-                        StudentExamResponseNaplanLanguageConventions.is_correct
+                        StudentExamResponseNaplanLanguageConventions.is_correct,
+                        StudentExamResponseNaplanLanguageConventions.selected_option
                     )
                     .filter(
                         StudentExamResponseNaplanLanguageConventions.exam_attempt_id.in_(
@@ -60408,7 +60386,8 @@ def class_exam_report(
                     db.query(
                         StudentExamResponseNaplanReading.student_id,
                         StudentExamResponseNaplanReading.exam_attempt_id,
-                        StudentExamResponseNaplanReading.is_correct
+                        StudentExamResponseNaplanReading.is_correct,
+                        StudentExamResponseNaplanReading.selected_option
                     )
                     .filter(
                         StudentExamResponseNaplanReading.exam_attempt_id.in_(
@@ -62979,23 +62958,17 @@ def get_student_exam_report_oc(
     # --------------------------------------------------
     # 4️⃣ Summary
     # --------------------------------------------------
-    total = len(responses)
-    attempted = sum(1 for r in responses if r.is_correct is not None)
-    correct = sum(1 for r in responses if r.is_correct is True)
-    incorrect = sum(1 for r in responses if r.is_correct is False)
-    not_attempted = total - attempted
-
-    accuracy = round((correct / attempted) * 100) if attempted else 0
-    result = "Pass" if accuracy >= 50 else "Fail"
+    counts = exam_scores.count_answers(responses)
+    result = "Pass" if counts["score"] >= 50 else "Fail"
 
     summary = {
-        "total_questions": total,
-        "attempted": attempted,
-        "correct": correct,
-        "incorrect": incorrect,
-        "not_attempted": not_attempted,
-        "accuracy": accuracy,
-        "score": accuracy,
+        "total_questions": counts["total"],
+        "attempted": counts["attempted"],
+        "correct": counts["correct"],
+        "incorrect": counts["incorrect"],
+        "not_attempted": counts["not_attempted"],
+        "accuracy": counts["accuracy"],
+        "score": counts["score"],
         "result": result,
     }
 
@@ -63008,42 +62981,11 @@ def get_student_exam_report_oc(
     else:
         student_filter = Model.student_id == student.id
     
-    topic_rows = (
-        db.query(
-            Model.topic,
-            func.count().label("total"),
-            func.count(case((Model.is_correct.isnot(None), 1))).label("attempted"),
-            func.count(case((Model.is_correct.is_(True), 1))).label("correct"),
-            func.count(case((Model.is_correct.is_(False), 1))).label("incorrect"),
-        )
-        .filter(
-            student_filter,
-            Model.exam_attempt_id == exam_attempt_id
-        )
-        .group_by(Model.topic)
-        .all()
-    )
-
-    topics = []
-    improvement_areas = []
-
-    for row in topic_rows:
-        accuracy_pct = round((row.correct / row.attempted) * 100) if row.attempted else 0
-        weakness = 100 - accuracy_pct
-
-        topics.append({
-            "topic": row.topic,
-            "total": row.total,
-            "attempted": row.attempted,
-            "correct": row.correct,
-            "incorrect": row.incorrect,
-            "accuracy": accuracy_pct,
-        })
-
-        improvement_areas.append({
-            "topic": row.topic,
-            "weakness": weakness,
-        })
+    topics = exam_scores.count_answers_by_topic(responses)
+    improvement_areas = [
+        {"topic": t["topic"], "weakness": round(100 - t["score"], 2)}
+        for t in topics
+    ]
 
     print("✅ OC report generated")
     print("=" * 80 + "\n")
@@ -63145,65 +63087,28 @@ def get_student_exam_report_naplan(
     # --------------------------------------------------
     # 4️⃣ Summary
     # --------------------------------------------------
-    total = len(responses)
-    attempted = sum(1 for r in responses if r.is_correct is not None)
-    correct = sum(1 for r in responses if r.is_correct is True)
-    incorrect = sum(1 for r in responses if r.is_correct is False)
-    not_attempted = total - attempted
-
-    accuracy = round((correct / attempted) * 100) if attempted else 0
-    result = "Pass" if accuracy >= 50 else "Fail"
+    counts = exam_scores.count_answers(responses)
+    result = "Pass" if counts["score"] >= 50 else "Fail"
 
     summary = {
-        "total_questions": total,
-        "attempted": attempted,
-        "correct": correct,
-        "incorrect": incorrect,
-        "not_attempted": not_attempted,
-        "accuracy": accuracy,
-        "score": accuracy,
+        "total_questions": counts["total"],
+        "attempted": counts["attempted"],
+        "correct": counts["correct"],
+        "incorrect": counts["incorrect"],
+        "not_attempted": counts["not_attempted"],
+        "accuracy": counts["accuracy"],
+        "score": counts["score"],
         "result": result,
     }
 
     # --------------------------------------------------
     # 5️⃣ Topic aggregation
     # --------------------------------------------------
-    topic_rows = (
-        db.query(
-            Model.topic,
-            func.count().label("total"),
-            func.count(case((Model.is_correct.isnot(None), 1))).label("attempted"),
-            func.count(case((Model.is_correct.is_(True), 1))).label("correct"),
-            func.count(case((Model.is_correct.is_(False), 1))).label("incorrect"),
-        )
-        .filter(
-            Model.student_id == student.id,
-            Model.exam_attempt_id == exam_attempt_id
-        )
-        .group_by(Model.topic)
-        .all()
-    )
-
-    topics = []
-    improvement_areas = []
-
-    for row in topic_rows:
-        accuracy_pct = round((row.correct / row.attempted) * 100) if row.attempted else 0
-        weakness = 100 - accuracy_pct
-
-        topics.append({
-            "topic": row.topic,
-            "total": row.total,
-            "attempted": row.attempted,
-            "correct": row.correct,
-            "incorrect": row.incorrect,
-            "accuracy": accuracy_pct,
-        })
-
-        improvement_areas.append({
-            "topic": row.topic,
-            "weakness": weakness,
-        })
+    topics = exam_scores.count_answers_by_topic(responses)
+    improvement_areas = [
+        {"topic": t["topic"], "weakness": round(100 - t["score"], 2)}
+        for t in topics
+    ]
 
     print("✅ Naplan report generated")
     print("=" * 80 + "\n")
@@ -63341,65 +63246,28 @@ def get_student_exam_report(
     # --------------------------------------------------
     # 3️⃣ Overall summary
     # --------------------------------------------------
-    total = len(responses)
-    attempted = sum(1 for r in responses if r.is_correct is not None)
-    correct = sum(1 for r in responses if r.is_correct is True)
-    incorrect = sum(1 for r in responses if r.is_correct is False)
-    not_attempted = total - attempted
-
-    accuracy = round((correct / attempted) * 100) if attempted else 0
-    result = "Pass" if accuracy >= 50 else "Fail"
+    counts = exam_scores.count_answers(responses)
+    result = "Pass" if counts["score"] >= 50 else "Fail"
 
     summary = {
-        "total_questions": total,
-        "attempted": attempted,
-        "correct": correct,
-        "incorrect": incorrect,
-        "not_attempted": not_attempted,
-        "accuracy": accuracy,
-        "score": accuracy,
+        "total_questions": counts["total"],
+        "attempted": counts["attempted"],
+        "correct": counts["correct"],
+        "incorrect": counts["incorrect"],
+        "not_attempted": counts["not_attempted"],
+        "accuracy": counts["accuracy"],
+        "score": counts["score"],
         "result": result,
     }
 
     # --------------------------------------------------
     # 4️⃣ Topic-wise aggregation
     # --------------------------------------------------
-    topic_rows = (
-       db.query(
-           ResponseModel.topic,
-           func.count().label("total"),
-           func.count(case((ResponseModel.is_correct.isnot(None), 1))).label("attempted"),
-           func.count(case((ResponseModel.is_correct.is_(True), 1))).label("correct"),
-           func.count(case((ResponseModel.is_correct.is_(False), 1))).label("incorrect"),
-       )
-       .filter(
-           ResponseModel.student_id == student.id,
-           get_attempt_filter(ResponseModel, exam_attempt_id)
-       )
-       .group_by(ResponseModel.topic)
-       .all()
-   )
-
-    topics = []
-    improvement_areas = []
-
-    for row in topic_rows:
-        accuracy_pct = round((row.correct / row.attempted) * 100) if row.attempted else 0
-        weakness = 100 - accuracy_pct
-
-        topics.append({
-            "topic": row.topic,
-            "total": row.total,
-            "attempted": row.attempted,
-            "correct": row.correct,
-            "incorrect": row.incorrect,
-            "accuracy": accuracy_pct,
-        })
-
-        improvement_areas.append({
-            "topic": row.topic,
-            "weakness": weakness,
-        })
+    topics = exam_scores.count_answers_by_topic(responses)
+    improvement_areas = [
+        {"topic": t["topic"], "weakness": round(100 - t["score"], 2)}
+        for t in topics
+    ]
 
     # --------------------------------------------------
     # 5️⃣ Final payload
@@ -74443,20 +74311,11 @@ def build_reading_topic_report(
 
         correct = row.get("correct", 0)
         incorrect = row.get("incorrect", 0)
-        not_attempted = row.get("not_attempted", 0)
 
-        accuracy = (
-            row.get("accuracy_percent")
-            or row.get("percent")
-        )
+        attempted = row.get("attempted", 0)
+        not_attempted = total_questions - attempted
 
-        if accuracy is None:
-            accuracy = (
-                (correct / total_questions) * 100
-                if total_questions else 0
-            )
-
-        accuracy = round(float(accuracy), 2)
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
         if accuracy >= 80:
             feedback = (
@@ -74512,18 +74371,15 @@ def build_reading_topic_report(
     overall = report.get("overall", report)
 
     if isinstance(overall, dict):
-        if overall.get("accuracy_percent") is None:
-            score = overall.get("score", 0)
-            total = overall.get("total_questions", 30)
-
-            # If score already looks like a percent, use directly
-            if score > total:
-                overall["accuracy_percent"] = round(float(score), 2)
-            else:
-                overall["accuracy_percent"] = (
-                    round((score / total) * 100, 2)
-                    if total else 0
-                )
+        overall = {
+            **overall,
+            "accuracy_percent": exam_scores.accuracy_percent(
+                overall.get("correct", 0), overall.get("attempted", 0)
+            ),
+            "score_percent": exam_scores.score_percent(
+                overall.get("correct", 0), overall.get("total_questions", 0)
+            ),
+        }
 
     print("📈 Overall summary keys:",
           list(overall.keys()) if isinstance(overall, dict) else "non-dict")
@@ -74686,20 +74542,11 @@ def build_oc_reading_topic_report(
 
         correct = row.get("correct", 0)
         incorrect = row.get("incorrect", 0)
-        not_attempted = row.get("not_attempted", 0)
 
-        accuracy = (
-            row.get("accuracy_percent")
-            or row.get("percent")
-        )
+        attempted = row.get("attempted", 0)
+        not_attempted = total_questions - attempted
 
-        if accuracy is None:
-            accuracy = (
-                (correct / total_questions) * 100
-                if total_questions else 0
-            )
-
-        accuracy = round(float(accuracy), 2)
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
         if accuracy >= 80:
             feedback = (
@@ -74755,18 +74602,15 @@ def build_oc_reading_topic_report(
     overall = report.get("overall", report)
 
     if isinstance(overall, dict):
-        if overall.get("accuracy_percent") is None:
-            score = overall.get("score", 0)
-            total = overall.get("total_questions", 30)
-
-            # If score already looks like a percent, use directly
-            if score > total:
-                overall["accuracy_percent"] = round(float(score), 2)
-            else:
-                overall["accuracy_percent"] = (
-                    round((score / total) * 100, 2)
-                    if total else 0
-                )
+        overall = {
+            **overall,
+            "accuracy_percent": exam_scores.accuracy_percent(
+                overall.get("correct", 0), overall.get("attempted", 0)
+            ),
+            "score_percent": exam_scores.score_percent(
+                overall.get("correct", 0), overall.get("total_questions", 0)
+            ),
+        }
 
     print("📈 Overall summary keys:",
           list(overall.keys()) if isinstance(overall, dict) else "non-dict")
@@ -74962,15 +74806,9 @@ def get_naplan_reading_report(
 
     not_attempted = total_questions - attempted
 
-    accuracy_percent = (
-        round((attempted / total_questions) * 100, 2)
-        if total_questions else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round((correct / total_questions) * 100, 2)
-        if total_questions else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     print("📊 OVERALL SUMMARY")
     print("   total_questions:", total_questions)
@@ -75042,15 +74880,9 @@ def get_naplan_reading_report(
     for t in topic_wise_performance:
         attempted_t = t["attempted"]
 
-        accuracy_t = (
-            round((attempted_t / t["total"]) * 100, 2)
-            if t["total"] else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
 
-        score_t = (
-            round((t["correct"] / attempted_t) * 100, 2)
-            if attempted_t else 0
-        )
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         topic_accuracy.append({
             "topic": t["topic"],
@@ -75070,21 +74902,17 @@ def get_naplan_reading_report(
     improvement_areas = []
 
     for t in topic_accuracy:
-        improvement_percent = (
-            round((t["correct"] / t["total_questions"]) * 100, 2)
-            if t["total_questions"] else 0
-        )
 
         improvement_areas.append({
             "topic": t["topic"],
-            "accuracy_percent": improvement_percent,   # keep same key so frontend keeps working
-            "score_percent": t["score_percent"],       # optional: keep for debugging / future use
+            "accuracy_percent": t["accuracy_percent"],
+            "score_percent": t["score_percent"],
             "total_questions": t["total_questions"],
             "correct": t["correct"],
             "limited_data": t["total_questions"] < 5
         })
 
-    improvement_areas.sort(key=lambda x: x["accuracy_percent"])
+    improvement_areas.sort(key=lambda x: x["score_percent"])
 
     # --------------------------------------------------
     # 8️⃣ Final response
@@ -75298,15 +75126,9 @@ def get_naplan_reading_homework_report(
         total_questions - attempted
     )
 
-    accuracy_percent = (
-        round(
-            (attempted / total_questions) * 100,
-            2
-        )
-        if total_questions else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = round((correct / total_questions) * 100, 2)
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     print(
         "📊 SUMMARY:",
@@ -75379,21 +75201,9 @@ def get_naplan_reading_homework_report(
 
         attempted_t = t["attempted"]
 
-        accuracy_t = (
-            round(
-                (attempted_t / t["total"]) * 100,
-                2
-            )
-            if t["total"] else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
 
-        score_t = (
-            round(
-                (t["correct"] / t["total"]) * 100,
-                2
-            )
-            if t["total"] else 0
-        )
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         topic_accuracy.append({
             "topic": t["topic"],
@@ -75410,15 +75220,13 @@ def get_naplan_reading_homework_report(
     for t in topic_accuracy:
         improvement_areas.append({
             "topic": t["topic"],
-            "accuracy_percent": t["score_percent"],
+            "accuracy_percent": t["accuracy_percent"],
             "score_percent": t["score_percent"],
             "total_questions": t["total_questions"],
             "limited_data": t["total_questions"] < 5
         })
 
-    improvement_areas.sort(
-        key=lambda x: x["accuracy_percent"]
-    )
+    improvement_areas.sort(key=lambda x: x["score_percent"])
     print(
         "📚 Topics found:",
         len(topic_wise_performance)
@@ -75935,21 +75743,9 @@ def get_naplan_language_conventions_homework_report(
         total_questions - attempted
     )
 
-    accuracy_percent = (
-        round(
-            (attempted / total_questions) * 100,
-            2
-        )
-        if total_questions else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round(
-            (correct / attempted) * 100,
-            2
-        )
-        if attempted else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions":
@@ -76027,11 +75823,8 @@ def get_naplan_language_conventions_homework_report(
         correct_t = t["correct"]
 
         # Topic performance for improvement bars = correct / total questions in topic
-        accuracy_t = (
-            round((correct_t / total_t) * 100, 2)
-            if total_t > 0
-            else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         topic_accuracy.append({
             "topic": t["topic"],
@@ -76041,7 +75834,7 @@ def get_naplan_language_conventions_homework_report(
             "incorrect": t["incorrect"],
             "not_attempted": t["not_attempted"],
             "accuracy_percent": accuracy_t,
-            "score_percent": accuracy_t,
+            "score_percent": score_t,
             "pass": None
         })
 
@@ -76239,21 +76032,9 @@ def get_naplan_language_conventions_report(
         total_questions - attempted
     )
 
-    accuracy_percent = (
-        round(
-            (attempted / total_questions) * 100,
-            2
-        )
-        if total_questions else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round(
-            (correct / attempted) * 100,
-            2
-        )
-        if attempted else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions":
@@ -76330,11 +76111,8 @@ def get_naplan_language_conventions_report(
         correct_t = t["correct"]
 
         # accuracy for improvement areas = correct / attempted
-        accuracy_t = (
-            round((correct_t / attempted_t) * 100, 2)
-            if attempted_t > 0
-            else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         topic_accuracy.append({
             "topic": t["topic"],
@@ -76344,7 +76122,7 @@ def get_naplan_language_conventions_report(
             "incorrect": t["incorrect"],
             "not_attempted": t["not_attempted"],
             "accuracy_percent": accuracy_t,
-            "score_percent": accuracy_t,
+            "score_percent": score_t,
             "pass": None
         })
     # --------------------------------------------------
@@ -76362,11 +76140,7 @@ def get_naplan_language_conventions_report(
             "limited_data": t["total_questions"] < 5
         })
 
-    improvement_areas.sort(
-        key=lambda x: x[
-            "accuracy_percent"
-        ]
-    )
+    improvement_areas.sort(key=lambda x: x["score_percent"])
 
     print(
         "================ END LANGUAGE "
@@ -76510,15 +76284,9 @@ def get_naplan_numeracy_report(
 
     not_attempted = total_questions - attempted
 
-    accuracy_percent = (
-        round((attempted / total_questions) * 100, 2)
-        if total_questions else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round((correct / attempted) * 100, 2)
-        if attempted else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     print("📊 OVERALL SUMMARY")
     print("   total_questions:", total_questions)
@@ -76590,15 +76358,9 @@ def get_naplan_numeracy_report(
     for t in topic_wise_performance:
         attempted_t = t["attempted"]
 
-        accuracy_t = (
-            round((attempted_t / t["total"]) * 100, 2)
-            if t["total"] else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
 
-        score_t = (
-            round((t["correct"] / attempted_t) * 100, 2)
-            if attempted_t else 0
-        )
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         topic_accuracy.append({
             "topic": t["topic"],
@@ -76619,13 +76381,13 @@ def get_naplan_numeracy_report(
     for t in topic_accuracy:
         improvement_areas.append({
             "topic": t["topic"],
-            "accuracy_percent": t["score_percent"],
+            "accuracy_percent": t["accuracy_percent"],
             "score_percent": t["score_percent"],
             "total_questions": t["total_questions"],
             "limited_data": t["total_questions"] < 5
         })
 
-    improvement_areas.sort(key=lambda x: x["accuracy_percent"])
+    improvement_areas.sort(key=lambda x: x["score_percent"])
 
     print("📉 IMPROVEMENT AREAS (sorted by accuracy)")
     for i in improvement_areas:
@@ -76756,15 +76518,9 @@ def get_naplan_numeracy_homework_report(
 
     not_attempted = total_questions - attempted
 
-    accuracy_percent = (
-        round((attempted / total_questions) * 100, 2)
-        if total_questions else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round((correct / attempted) * 100, 2)
-        if attempted else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions": total_questions,
@@ -76820,16 +76576,10 @@ def get_naplan_numeracy_homework_report(
         correct_t = t["correct"]
 
         # attempted / total
-        accuracy_t = (
-            round((attempted_t / total_t) * 100, 2)
-            if total_t else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
 
         # correct / attempted
-        score_t = (
-            round((correct_t / attempted_t) * 100, 2)
-            if attempted_t else 0
-        )
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         # correct / total  <-- use this for Improvement Areas
         mastery_t = (
@@ -76857,7 +76607,7 @@ def get_naplan_numeracy_homework_report(
     for t in topic_accuracy:
         improvement_areas.append({
             "topic": t["topic"],
-            "accuracy_percent": t["mastery_percent"],  # 👈 bar will now show correct / total
+            "accuracy_percent": t["accuracy_percent"],
             "score_percent": t["score_percent"],
             "mastery_percent": t["mastery_percent"],
             "total_questions": t["total_questions"],
@@ -76866,9 +76616,7 @@ def get_naplan_numeracy_homework_report(
             "limited_data": t["total_questions"] < 5
         })
 
-    improvement_areas.sort(
-        key=lambda x: x["accuracy_percent"]
-    )
+    improvement_areas.sort(key=lambda x: x["score_percent"])
 
     # --------------------------------------------------
     # 8. Final response
@@ -76953,8 +76701,8 @@ def get_homework_thinking_skills_report(
     incorrect = sum(1 for r in responses if r.is_correct is False)
     not_attempted = total_questions - attempted
 
-    accuracy_percent = round((attempted / total_questions) * 100, 2) if total_questions else 0
-    score_percent = round((correct / attempted) * 100, 2) if attempted else 0
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
+    score_percent = exam_scores.score_percent(correct, total_questions)
     overall = {
         "total_questions": total_questions,
         "attempted": attempted,
@@ -77005,15 +76753,9 @@ def get_homework_thinking_skills_report(
     for t in topic_wise_performance:
         attempted_t = t["attempted"]
 
-        accuracy_t = (
-            round((attempted_t / t["total"]) * 100, 2)
-            if t["total"] else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
 
-        score_t = (
-            round((t["correct"] / attempted_t) * 100, 2)
-            if attempted_t else 0
-        )
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         topic_accuracy.append({
             "topic": t["topic"],
@@ -77042,7 +76784,7 @@ def get_homework_thinking_skills_report(
             "limited_data": limited_data
         })
 
-    improvement_areas.sort(key=lambda x: x["accuracy_percent"])
+    improvement_areas.sort(key=lambda x: x["score_percent"])
 
     # --------------------------------------------------
     # 8️⃣ Final response
@@ -77174,15 +76916,9 @@ def build_thinking_skills_topic_report(
 
     not_attempted = total_questions - attempted
 
-    accuracy_percent = (
-        round((correct / attempted) * 100, 2)
-        if attempted else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round((correct / total_questions) * 100, 2)
-        if total_questions else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions": total_questions,
@@ -77430,15 +77166,9 @@ def build_oc_thinking_skills_topic_report(
 
     not_attempted = total_questions - attempted
 
-    accuracy_percent = (
-        round((correct / attempted) * 100, 2)
-        if attempted else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round((correct / total_questions) * 100, 2)
-        if total_questions else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions": total_questions,
@@ -77644,8 +77374,8 @@ def get_thinking_skills_report(
     incorrect = sum(1 for r in responses if r.is_correct is False)
     not_attempted = total_questions - attempted
 
-    accuracy_percent = round((correct / total_questions) * 100, 2) if attempted else 0
-    score_percent = round((correct / attempted) * 100, 2) if attempted else 0
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions": total_questions,
@@ -77696,15 +77426,9 @@ def get_thinking_skills_report(
 
     for t in topic_wise_performance:
         attempted_t = t["attempted"]
-        accuracy_t = (
-            round((attempted_t / t["total"]) * 100, 2)
-            if t["total"] else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
 
-        score_t = (
-            round((t["correct"] / attempted_t) * 100, 2)
-            if attempted_t else 0
-        )
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         topic_accuracy.append({
             "topic": t["topic"],
@@ -77733,7 +77457,7 @@ def get_thinking_skills_report(
             "limited_data": limited_data
         })
 
-    improvement_areas.sort(key=lambda x: x["accuracy_percent"])
+    improvement_areas.sort(key=lambda x: x["score_percent"])
 
     # --------------------------------------------------
     # 8️⃣ Final response
@@ -77885,15 +77609,9 @@ def get_oc_thinking_skills_report(
     )
     not_attempted = total_questions - attempted
 
-    accuracy_percent = (
-        round((attempted / total_questions) * 100, 2)
-        if total_questions else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round((correct / attempted) * 100, 2)
-        if attempted else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
     print(f"Total Questions: {total_questions}")
     print(f"Attempted: {attempted}")
     print(f"Correct: {correct}")
@@ -77971,21 +77689,9 @@ def get_oc_thinking_skills_report(
     for t in topic_wise_performance:
         attempted_t = t["attempted"]
 
-        accuracy_t = (
-            round(
-                (attempted_t / t["total"]) * 100,
-                2
-            )
-            if t["total"] else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
 
-        score_t = (
-            round(
-                (t["correct"] / attempted_t) * 100,
-                2
-            )
-            if attempted_t else 0
-        )
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         row = {
             "topic": t["topic"],
@@ -78022,7 +77728,7 @@ def get_oc_thinking_skills_report(
             "topic": t["topic"],
 
             # 🔥 Use performance, not participation
-            "accuracy_percent": t["score_percent"],
+            "accuracy_percent": t["accuracy_percent"],
 
             "score_percent": t["score_percent"],
             "total_questions": t["total_questions"],
@@ -78030,9 +77736,7 @@ def get_oc_thinking_skills_report(
         })
 
     # 🔥 Lowest performing topics first
-    improvement_areas.sort(
-        key=lambda x: x["score_percent"]
-    )
+    improvement_areas.sort(key=lambda x: x["score_percent"])
     # --------------------------------------------------
     # 8️⃣ Final response
     # --------------------------------------------------
@@ -78139,7 +77843,8 @@ def get_homework_report_oc_thinking_skills(
     )
     not_attempted = total - attempted
 
-    score_percent = round((correct / total) * 100, 2) if total else 0
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
+    score_percent = exam_scores.score_percent(correct, total)
 
     print(
         f"📈 Stats | total={total}, attempted={attempted}, "
@@ -78190,25 +77895,18 @@ def get_homework_report_oc_thinking_skills(
 
         topic_attempted = t["attempted"]
 
-        accuracy = (
-            round(
-                (t["correct"] / topic_attempted) * 100,
-                2
-            )
-            if topic_attempted > 0
-            else 0
-        )
+        accuracy = exam_scores.accuracy_percent(t["correct"], topic_attempted)
 
         improvement_areas.append({
             "topic": t["topic"],
             "accuracy_percent": accuracy,
-            "score_percent": accuracy,
+            "score_percent": exam_scores.score_percent(t["correct"], t["total"]),
             "total_questions": t["total"],
             "limited_data": t["total"] < 3
         })
 
     improvement_areas.sort(
-        key=lambda x: x["accuracy_percent"]
+        key=lambda x: x["score_percent"]
     )
 
     print("📉 Improvement areas computed")
@@ -78223,6 +77921,7 @@ def get_homework_report_oc_thinking_skills(
             "correct": correct,
             "incorrect": incorrect,
             "not_attempted": not_attempted,
+            "accuracy_percent": accuracy_percent,
             "score_percent": score_percent
         },
         "topic_wise_performance": topic_wise_performance,
@@ -78324,15 +78023,9 @@ def get_homework_oc_mathematical_reasoning_report(
     incorrect = sum(1 for r in responses if r.is_correct is False)
     not_attempted = total_questions - attempted
 
-    accuracy_percent = (
-        round((attempted / total_questions) * 100, 2)
-        if total_questions else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round((correct / attempted) * 100, 2)
-        if attempted else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions": total_questions,
@@ -78384,15 +78077,9 @@ def get_homework_oc_mathematical_reasoning_report(
     for t in topic_wise_performance:
         attempted_t = t["attempted"]
 
-        accuracy_t = (
-            round((attempted_t / t["total"]) * 100, 2)
-            if t["total"] else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
 
-        score_t = (
-            round((t["correct"] / attempted_t) * 100, 2)
-            if attempted_t else 0
-        )
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         topic_accuracy.append({
             "topic": t["topic"],
@@ -78417,7 +78104,7 @@ def get_homework_oc_mathematical_reasoning_report(
             "topic": t["topic"],
 
             # use actual performance
-            "accuracy_percent": t["score_percent"],
+            "accuracy_percent": t["accuracy_percent"],
 
             "score_percent": t["score_percent"],
 
@@ -78426,9 +78113,7 @@ def get_homework_oc_mathematical_reasoning_report(
             "limited_data": limited_data
         })
 
-    improvement_areas.sort(
-        key=lambda x: x["score_percent"]
-    )
+    improvement_areas.sort(key=lambda x: x["score_percent"])
 
     # --------------------------------------------------
     # 8️⃣ Final response
@@ -78538,15 +78223,9 @@ def get_oc_mathematical_reasoning_report(
     incorrect = sum(1 for r in responses if r.is_correct is False)
     not_attempted = total_questions - attempted
 
-    accuracy_percent = (
-        round((attempted / total_questions) * 100, 2)
-        if total_questions else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round((correct / attempted) * 100, 2)
-        if attempted else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions": total_questions,
@@ -78598,15 +78277,9 @@ def get_oc_mathematical_reasoning_report(
     for t in topic_wise_performance:
         attempted_t = t["attempted"]
 
-        accuracy_t = (
-            round((attempted_t / t["total"]) * 100, 2)
-            if t["total"] else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
 
-        score_t = (
-            round((t["correct"] / attempted_t) * 100, 2)
-            if attempted_t else 0
-        )
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         topic_accuracy.append({
             "topic": t["topic"],
@@ -78634,7 +78307,7 @@ def get_oc_mathematical_reasoning_report(
             "topic": t["topic"],
 
             # use actual score
-            "accuracy_percent": t["score_percent"],
+            "accuracy_percent": t["accuracy_percent"],
 
             "score_percent": t["score_percent"],
 
@@ -78643,9 +78316,7 @@ def get_oc_mathematical_reasoning_report(
             "limited_data": limited_data
         })
 
-    improvement_areas.sort(
-        key=lambda x: x["score_percent"]
-    )
+    improvement_areas.sort(key=lambda x: x["score_percent"])
     # --------------------------------------------------
     # 8️⃣ Final response
     # --------------------------------------------------
@@ -78787,8 +78458,8 @@ def get_homework_mathematical_reasoning_report(
     incorrect = attempted - correct
     not_attempted = total_questions - attempted
 
-    accuracy_percent = round((correct /total_questions ) * 100, 2) if attempted else 0
-    score_percent = round((correct / attempted) * 100, 2) if attempted else 0
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions": total_questions,
@@ -78841,12 +78512,9 @@ def get_homework_mathematical_reasoning_report(
     for t in topic_wise_performance:
         attempted_t = t["attempted"]
 
-        accuracy_t = (
-            round((t["correct"] / attempted_t) * 100, 2)
-            if attempted_t else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
 
-        score_t = round((t["correct"] / t["total"]) * 100, 2)
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         topic_accuracy.append({
             "topic": t["topic"],
@@ -78868,21 +78536,17 @@ def get_homework_mathematical_reasoning_report(
     for t in topic_accuracy:
         limited_data = t["total_questions"] < 5
 
-        improvement_percent = (
-            round((t["correct"] / t["total_questions"]) * 100, 2)
-            if t["total_questions"] else 0
-        )
 
         improvement_areas.append({
             "topic": t["topic"],
-            "accuracy_percent": improvement_percent,   # keep key for frontend compatibility
+            "accuracy_percent": t["accuracy_percent"],
             "score_percent": t["score_percent"],
             "total_questions": t["total_questions"],
             "correct": t["correct"],
             "limited_data": limited_data
         })
 
-    improvement_areas.sort(key=lambda x: x["accuracy_percent"])
+    improvement_areas.sort(key=lambda x: x["score_percent"])
 
     # --------------------------------------------------
     # 9️⃣ Final response
@@ -79019,15 +78683,9 @@ def build_mathematical_reasoning_topic_report(
 
     not_attempted = total_questions - attempted
 
-    accuracy_percent = (
-        round((correct / attempted) * 100, 2)
-        if attempted else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round((correct / total_questions) * 100, 2)
-        if total_questions else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions": total_questions,
@@ -79265,15 +78923,9 @@ def build_oc_mathematical_reasoning_topic_report(
 
     not_attempted = total_questions - attempted
 
-    accuracy_percent = (
-        round((correct / attempted) * 100, 2)
-        if attempted else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round((correct / total_questions) * 100, 2)
-        if total_questions else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions": total_questions,
@@ -79469,8 +79121,8 @@ def get_mathematical_reasoning_report(
     incorrect = sum(1 for r in responses if r.is_correct is False)
     not_attempted = total_questions - attempted
 
-    accuracy_percent = round((attempted / total_questions) * 100, 2) if total_questions else 0
-    score_percent = round((correct / attempted) * 100, 2) if attempted else 0
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions": total_questions,
@@ -79521,15 +79173,9 @@ def get_mathematical_reasoning_report(
 
     for t in topic_wise_performance:
         attempted_t = t["attempted"]
-        accuracy_t = (
-            round((attempted_t / t["total"]) * 100, 2)
-            if t["total"] else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
 
-        score_t = (
-            round((t["correct"] / attempted_t) * 100, 2)
-            if attempted_t else 0
-        )
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         topic_accuracy.append({
             "topic": t["topic"],
@@ -79554,24 +79200,20 @@ def get_mathematical_reasoning_report(
         total_q = t["total_questions"]
         correct_q = t["correct"]
 
-        improvement_percent = (
-            round((correct_q / total_q) * 100, 2)
-            if total_q else 0
-        )
 
         limited_data = total_q < 5
 
         improvement_areas.append({
             "topic": t["topic"],
-            "accuracy_percent": improvement_percent,   # keep key name so frontend doesn't break
-            "score_percent": t["score_percent"],       # optional: keep if you still want it for debugging
+            "accuracy_percent": t["accuracy_percent"],
+            "score_percent": t["score_percent"],
             "correct": correct_q,
             "total_questions": total_q,
             "limited_data": limited_data
         })
 
     # lower to higher representation stays the same
-    improvement_areas.sort(key=lambda x: x["accuracy_percent"])
+    improvement_areas.sort(key=lambda x: x["score_percent"])
 
     # --------------------------------------------------
     # 8️⃣ Final response
@@ -80489,17 +80131,13 @@ def generate_admin_exam_report_reading(
     # 3️⃣ Create section (topic) results
     # -------------------------------
     for topic, stats in topic_stats.items():
-        attempted = stats.get("attempted", 0)
         correct = stats.get("correct", 0)
 
-        accuracy = (
-            round((correct / attempted) * 100, 2)
-            if attempted > 0 else 0.0
-        )
+        section_score = exam_scores.score_percent(correct, stats.get("total", 0))
 
-        if accuracy >= 80:
+        if section_score >= 80:
             band = "A"
-        elif accuracy >= 60:
+        elif section_score >= 60:
             band = "B"
         else:
             band = "C"
@@ -80507,7 +80145,7 @@ def generate_admin_exam_report_reading(
         section_result = AdminExamSectionResult(
             admin_report_id=admin_report.id,
             section_name=topic,
-            raw_score=accuracy,
+            raw_score=section_score,
             performance_band=band,
             strengths_summary=None,
             improvement_summary=None
@@ -80960,7 +80598,8 @@ def submit_oc_reading_homework(payload: dict, db: Session = Depends(get_db)):
                 "correct": stats["correct"],
                 "incorrect": stats["incorrect"],
                 "not_attempted": stats["not_attempted"],
-                "accuracy": accuracy
+                "accuracy": accuracy,
+                "score": exam_scores.score_percent(stats["correct"], stats["total"])
             })
 
         accuracy = (
@@ -80990,7 +80629,7 @@ def submit_oc_reading_homework(payload: dict, db: Session = Depends(get_db)):
             "topics": topics_report,
             "has_sufficient_data": has_sufficient_data,
             "improvement_order": (
-                [t["topic"] for t in sorted(topics_report, key=lambda x: x["accuracy"])]
+                [t["topic"] for t in sorted(topics_report, key=lambda x: x["score"])]
                 if has_sufficient_data else []
             )
         }
@@ -81185,15 +80824,9 @@ def submit_oc_reading_exam(payload: dict, db: Session = Depends(get_db)):
 
         topics_report = []
         for topic, stats in topic_stats.items():
-            accuracy = (
-                round((stats["correct"] / stats["total"]) * 100, 2)
-                if stats["total"] > 0 else 0.0
-            )
+            accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
 
-            topic_score = (
-                round((stats["correct"] / stats["attempted"]) * 100, 2)
-                if stats["attempted"] > 0 else 0.0
-            )
+            topic_score = exam_scores.score_percent(stats["correct"], stats["total"])
 
             topics_report.append({
                 "topic": topic,
@@ -81234,7 +80867,7 @@ def submit_oc_reading_exam(payload: dict, db: Session = Depends(get_db)):
             "topics": topics_report,
             "has_sufficient_data": has_sufficient_data,
             "improvement_order": (
-                [t["topic"] for t in sorted(topics_report, key=lambda x: x["accuracy"])]
+                [t["topic"] for t in sorted(topics_report, key=lambda x: x["score"])]
                 if has_sufficient_data else []
             )
         }
@@ -81433,9 +81066,9 @@ def submit_homework_reading(payload: dict, db: Session = Depends(get_db)):
                 "score": topic_score
             })
 
-        accuracy = round((attempted / total_questions) * 100, 2) if total_questions > 0 else 0.0
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
         coverage = round((attempted / total_questions) * 100, 2) if total_questions > 0 else 0.0
-        score_percent = round((correct / attempted) * 100, 2) if attempted > 0 else 0.0
+        score_percent = exam_scores.score_percent(correct, total_questions)
 
         result = "Pass" if score_percent >= 50 else "Fail"
 
@@ -81457,7 +81090,7 @@ def submit_homework_reading(payload: dict, db: Session = Depends(get_db)):
             "topics": topics_report,
             "has_sufficient_data": has_sufficient_data,
             "improvement_order": (
-                [t["topic"] for t in sorted(topics_report, key=lambda x: x["accuracy"])]
+                [t["topic"] for t in sorted(topics_report, key=lambda x: x["score"])]
                 if has_sufficient_data else []
             )
         }
@@ -81752,7 +81385,7 @@ def submit_reading_exam(payload: dict, db: Session = Depends(get_db)):
             "topics": topics_report,
             "has_sufficient_data": has_sufficient_data,
             "improvement_order": (
-                [t["topic"] for t in sorted(topics_report, key=lambda x: x["accuracy"])]
+                [t["topic"] for t in sorted(topics_report, key=lambda x: x["score"])]
                 if has_sufficient_data else []
             )
         }
@@ -91832,7 +91465,7 @@ def finish_homework_math_reasoning(
                 wrong=wrong,
                 attempted=saved_responses,
                 not_attempted=not_attempted,
-                accuracy=accuracy,
+                accuracy=exam_scores.accuracy_percent(correct, saved_responses),
                 score_percent=accuracy,
                 completed_at=attempt.completed_at
             )
@@ -92511,7 +92144,7 @@ def finish_homework_oc_mathematical_reasoning(
         wrong=wrong,
         attempted=saved_responses,
         not_attempted=not_attempted,
-        accuracy=accuracy,
+        accuracy=exam_scores.accuracy_percent(correct, saved_responses),
         score_percent=accuracy,
         completed_at=attempt.completed_at,
         center_code=student.center_code
@@ -113971,7 +113604,7 @@ def generate_admin_exam_report(
     student: Student,
     exam_attempt: StudentExamThinkingSkills,
     subject: str,
-    accuracy: float,
+    score_percent: float,
     correct: int,
     wrong: int,
     total_questions: int
@@ -113988,7 +113621,7 @@ def generate_admin_exam_report(
         "student_internal_id": student.id,
         "exam_attempt_id": exam_attempt.id,
         "exam_subject": subject,
-        "accuracy": accuracy,
+        "score_percent": score_percent,
         "correct": correct,
         "wrong": wrong,
         "total_questions": total_questions
@@ -114025,11 +113658,11 @@ def generate_admin_exam_report(
     # --------------------------------------------------
     print("📊 Determining performance and readiness bands")
 
-    if accuracy >= 80:
+    if score_percent >= 80:
         performance_band = "A"
         readiness_band = "Strong Selective Potential"
         school_guidance = "Mid-tier Selective"
-    elif accuracy >= 60:
+    elif score_percent >= 60:
         performance_band = "B"
         readiness_band = "Borderline Selective"
         school_guidance = "Selective Preparation Required"
@@ -114053,10 +113686,10 @@ def generate_admin_exam_report(
         student_id=student.student_id,
         exam_attempt_id=exam_attempt.id,
         exam_type=subject,
-        overall_score=accuracy,
+        overall_score=score_percent,
         readiness_band=readiness_band,
         school_guidance_level=school_guidance,
-        summary_notes=f"Thinking Skills accuracy: {accuracy}%"
+        summary_notes=f"Thinking Skills score: {score_percent}%"
     )
 
     db.add(admin_report)
@@ -114078,7 +113711,7 @@ def generate_admin_exam_report(
     section_result = AdminExamSectionResult(
         admin_report_id=admin_report.id,
         section_name="thinking",
-        raw_score=accuracy,
+        raw_score=score_percent,
         performance_band=performance_band,
         strengths_summary="Logical reasoning applied correctly",
         improvement_summary="Improve speed and multi-step reasoning"
@@ -114089,7 +113722,7 @@ def generate_admin_exam_report(
     print("✅ Section result staged", {
         "admin_report_id": admin_report.id,
         "section_name": "thinking",
-        "raw_score": accuracy,
+        "raw_score": score_percent,
         "performance_band": performance_band
     })
 
@@ -114098,7 +113731,7 @@ def generate_admin_exam_report(
     # --------------------------------------------------
     print("📜 Recording applied readiness rule")
 
-    rule_result = "passed" if accuracy >= 60 else "failed"
+    rule_result = "passed" if score_percent >= 60 else "failed"
 
     rule_applied = AdminReadinessRuleApplied(
         admin_report_id=admin_report.id,
@@ -116106,7 +115739,9 @@ def finish_naplan_numeracy_homework_exam(
             wrong=wrong_count - not_attempted,
             attempted=total_questions - not_attempted,
             not_attempted=not_attempted,
-            accuracy=accuracy,
+            accuracy=exam_scores.accuracy_percent(
+                correct_count, total_questions - not_attempted
+            ),
             score_percent=accuracy,
             completed_at=attempt.completed_at,
         )
@@ -117606,36 +117241,22 @@ def get_student_homework_exam_report(
 
         total = len(responses)
 
-        attempted = sum(
-            1 for r in responses
-            if r.is_correct is not None
-        )
+        attempted = sum(1 for r in responses if exam_scores.was_attempted(r))
 
         correct = sum(
             1 for r in responses
             if r.is_correct is True
         )
 
-        incorrect = sum(
-            1 for r in responses
-            if r.is_correct is False
-        )
+        incorrect = attempted - correct
 
         not_attempted = total - attempted
 
-        accuracy = (
-            round((correct / attempted) * 100, 2)
-            if attempted
-            else 0
-        )
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-        score = (
-            round((correct / total) * 100, 2)
-            if total
-            else 0
-        )
+        score = exam_scores.score_percent(correct, total)
 
-        result = "Pass" if accuracy >= 50 else "Fail"
+        result = "Pass" if score >= 50 else "Fail"
 
         summary = {
             "total_questions": total,
@@ -117676,13 +117297,9 @@ def get_student_homework_exam_report(
         improvement_areas = []
 
         for topic, stats in topic_stats.items():
-            topic_accuracy = (
-                round((stats["correct"] / stats["attempted"]) * 100)
-                if stats["attempted"]
-                else 0
-            )
+            topic_accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
 
-            weakness = 100 - topic_accuracy
+            weakness = 100 - exam_scores.score_percent(stats["correct"], stats["total"])
 
             topics.append({
                 "topic": topic,
@@ -117799,19 +117416,11 @@ def get_student_homework_exam_report(
 
         not_attempted = total - attempted
 
-        accuracy = (
-            round((correct / attempted) * 100, 2)
-            if attempted
-            else 0
-        )
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-        score = (
-            round((correct / total) * 100, 2)
-            if total
-            else 0
-        )
+        score = exam_scores.score_percent(correct, total)
 
-        result = "Pass" if accuracy >= 50 else "Fail"
+        result = "Pass" if score >= 50 else "Fail"
 
         summary = {
             "total_questions": total,
@@ -117855,15 +117464,9 @@ def get_student_homework_exam_report(
         improvement_areas = []
 
         for topic, stats in topic_stats.items():
-            topic_accuracy = (
-                round(
-                    (stats["correct"] / stats["attempted"]) * 100
-                )
-                if stats["attempted"]
-                else 0
-            )
+            topic_accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
 
-            weakness = 100 - topic_accuracy
+            weakness = 100 - exam_scores.score_percent(stats["correct"], stats["total"])
 
             topics.append({
                 "topic": topic,
@@ -117968,17 +117571,11 @@ def get_student_homework_exam_report(
         )
         not_attempted = total - attempted
 
-        accuracy = (
-            round((correct / attempted) * 100, 2)
-            if attempted else 0
-        )
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-        score = (
-            round((correct / total) * 100, 2)
-            if total else 0
-        )
+        score = exam_scores.score_percent(correct, total)
 
-        result = "Pass" if accuracy >= 50 else "Fail"
+        result = "Pass" if score >= 50 else "Fail"
 
         summary = {
             "total_questions": total,
@@ -118022,15 +117619,9 @@ def get_student_homework_exam_report(
         improvement_areas = []
 
         for topic, stats in topic_stats.items():
-            topic_accuracy = (
-                round(
-                    (stats["correct"] / stats["attempted"]) * 100
-                )
-                if stats["attempted"]
-                else 0
-            )
+            topic_accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
 
-            weakness = 100 - topic_accuracy
+            weakness = 100 - exam_scores.score_percent(stats["correct"], stats["total"])
 
             topics.append({
                 "topic": topic,
@@ -118143,19 +117734,11 @@ def get_student_homework_exam_report(
 
         not_attempted = total - attempted
 
-        accuracy = (
-            round((correct / attempted) * 100, 2)
-            if attempted
-            else 0
-        )
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-        score = (
-            round((correct / total) * 100, 2)
-            if total
-            else 0
-        )
+        score = exam_scores.score_percent(correct, total)
 
-        result = "Pass" if accuracy >= 50 else "Fail"
+        result = "Pass" if score >= 50 else "Fail"
 
         summary = {
             "total_questions": total,
@@ -118199,15 +117782,9 @@ def get_student_homework_exam_report(
         improvement_areas = []
 
         for topic, stats in topic_stats.items():
-            topic_accuracy = (
-                round(
-                    (stats["correct"] / stats["attempted"]) * 100
-                )
-                if stats["attempted"]
-                else 0
-            )
+            topic_accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
 
-            weakness = 100 - topic_accuracy
+            weakness = 100 - exam_scores.score_percent(stats["correct"], stats["total"])
 
             topics.append({
                 "topic": topic,
@@ -118304,8 +117881,9 @@ def get_student_homework_exam_report(
         )
         not_attempted = total - attempted
 
-        accuracy = round((correct / attempted) * 100) if attempted else 0
-        result = "Pass" if accuracy >= 50 else "Fail"
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
+        score = exam_scores.score_percent(correct, total)
+        result = "Pass" if score >= 50 else "Fail"
 
         summary = {
             "total_questions": total,
@@ -118314,7 +117892,7 @@ def get_student_homework_exam_report(
             "incorrect": incorrect,
             "not_attempted": not_attempted,
             "accuracy": accuracy,
-            "score": accuracy,
+            "score": score,
             "result": result,
         }
 
@@ -118346,12 +117924,8 @@ def get_student_homework_exam_report(
         improvement_areas = []
 
         for topic, stats in topic_stats.items():
-            topic_accuracy = (
-                round((stats["correct"] / stats["attempted"]) * 100)
-                if stats["attempted"]
-                else 0
-            )
-            weakness = 100 - topic_accuracy
+            topic_accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
+            weakness = 100 - exam_scores.score_percent(stats["correct"], stats["total"])
 
             topics.append({
                 "topic": topic,
@@ -118650,17 +118224,9 @@ def get_student_homework_exam_report(
 
         not_attempted = total - attempted
 
-        accuracy = (
-            round((correct / attempted) * 100, 2)
-            if attempted
-            else 0
-        )
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-        score = (
-            round((correct / total) * 100, 2)
-            if total
-            else 0
-        )
+        score = exam_scores.score_percent(correct, total)
 
         result = "Pass" if score >= 50 else "Fail"
 
@@ -118706,15 +118272,9 @@ def get_student_homework_exam_report(
         improvement_areas = []
 
         for topic, stats in topic_stats.items():
-            topic_accuracy = (
-                round(
-                    (stats["correct"] / stats["attempted"]) * 100
-                )
-                if stats["attempted"]
-                else 0
-            )
+            topic_accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
 
-            weakness = 100 - topic_accuracy
+            weakness = 100 - exam_scores.score_percent(stats["correct"], stats["total"])
 
             topics.append({
                 "topic": topic,
@@ -118823,17 +118383,9 @@ def get_student_homework_exam_report(
 
         not_attempted = total - attempted
 
-        accuracy = (
-            round((correct / attempted) * 100, 2)
-            if attempted
-            else 0
-        )
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-        score = (
-            round((correct / total) * 100, 2)
-            if total
-            else 0
-        )
+        score = exam_scores.score_percent(correct, total)
 
         result = "Pass" if score >= 50 else "Fail"
 
@@ -118879,15 +118431,9 @@ def get_student_homework_exam_report(
         improvement_areas = []
 
         for topic, stats in topic_stats.items():
-            topic_accuracy = (
-                round(
-                    (stats["correct"] / stats["attempted"]) * 100
-                )
-                if stats["attempted"]
-                else 0
-            )
+            topic_accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
 
-            weakness = 100 - topic_accuracy
+            weakness = 100 - exam_scores.score_percent(stats["correct"], stats["total"])
 
             topics.append({
                 "topic": topic,
@@ -118996,17 +118542,9 @@ def get_student_homework_exam_report(
 
         not_attempted = total - attempted
 
-        accuracy = (
-            round((correct / attempted) * 100, 2)
-            if attempted
-            else 0
-        )
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-        score = (
-            round((correct / total) * 100, 2)
-            if total
-            else 0
-        )
+        score = exam_scores.score_percent(correct, total)
 
         result = "Pass" if score >= 50 else "Fail"
 
@@ -119052,15 +118590,9 @@ def get_student_homework_exam_report(
         improvement_areas = []
 
         for topic, stats in topic_stats.items():
-            topic_accuracy = (
-                round(
-                    (stats["correct"] / stats["attempted"]) * 100
-                )
-                if stats["attempted"]
-                else 0
-            )
+            topic_accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
 
-            weakness = 100 - topic_accuracy
+            weakness = 100 - exam_scores.score_percent(stats["correct"], stats["total"])
 
             topics.append({
                 "topic": topic,
@@ -119149,15 +118681,9 @@ def get_student_homework_exam_report(
         )
         not_attempted = total - attempted
 
-        accuracy = (
-            round((attempted / total) * 100)
-            if total else 0
-        )
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-        score = (
-            round((correct / attempted) * 100, 2)
-            if attempted else 0
-        )
+        score = exam_scores.score_percent(correct, total)
 
         result = "Pass" if score >= 50 else "Fail"
 
@@ -119203,13 +118729,9 @@ def get_student_homework_exam_report(
         improvement_areas = []
 
         for topic, stats in topic_stats.items():
-            topic_accuracy = (
-                round((stats["correct"] / stats["attempted"]) * 100)
-                if stats["attempted"]
-                else 0
-            )
+            topic_accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
 
-            weakness = 100 - topic_accuracy
+            weakness = 100 - exam_scores.score_percent(stats["correct"], stats["total"])
 
             topics.append({
                 "topic": topic,
@@ -119317,17 +118839,9 @@ def get_student_homework_exam_report(
 
         not_attempted = total - attempted
 
-        accuracy = (
-            round((correct / attempted) * 100, 2)
-            if attempted
-            else 0
-        )
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-        score = (
-            round((correct / total) * 100, 2)
-            if total
-            else 0
-        )
+        score = exam_scores.score_percent(correct, total)
 
         result = "Pass" if score >= 50 else "Fail"
 
@@ -119373,15 +118887,9 @@ def get_student_homework_exam_report(
         improvement_areas = []
 
         for topic, stats in topic_stats.items():
-            topic_accuracy = (
-                round(
-                    (stats["correct"] / stats["attempted"]) * 100
-                )
-                if stats["attempted"]
-                else 0
-            )
+            topic_accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
 
-            weakness = 100 - topic_accuracy
+            weakness = 100 - exam_scores.score_percent(stats["correct"], stats["total"])
 
             topics.append({
                 "topic": topic,
@@ -119441,13 +118949,14 @@ def get_student_homework_exam_report(
         )
 
     total = len(responses)
-    attempted = sum(1 for r in responses if r.is_correct is not None)
+    attempted = sum(1 for r in responses if exam_scores.was_attempted(r))
     correct = sum(1 for r in responses if r.is_correct is True)
-    incorrect = sum(1 for r in responses if r.is_correct is False)
+    incorrect = attempted - correct
     not_attempted = total - attempted
 
-    accuracy = round((correct / attempted) * 100) if attempted else 0
-    result = "Pass" if accuracy >= 50 else "Fail"
+    accuracy = exam_scores.accuracy_percent(correct, attempted)
+    score = exam_scores.score_percent(correct, total)
+    result = "Pass" if score >= 50 else "Fail"
 
     summary = {
         "total_questions": total,
@@ -119456,7 +118965,7 @@ def get_student_homework_exam_report(
         "incorrect": incorrect,
         "not_attempted": not_attempted,
         "accuracy": accuracy,
-        "score": accuracy,
+        "score": score,
         "result": result,
     }
 
@@ -119488,12 +118997,8 @@ def get_student_homework_exam_report(
     improvement_areas = []
 
     for topic, stats in topic_stats.items():
-        topic_accuracy = (
-            round((stats["correct"] / stats["attempted"]) * 100)
-            if stats["attempted"]
-            else 0
-        )
-        weakness = 100 - topic_accuracy
+        topic_accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
+        weakness = 100 - exam_scores.score_percent(stats["correct"], stats["total"])
 
         topics.append({
             "topic": topic,
@@ -120029,15 +119534,11 @@ def get_class_homework_report(
 
             not_attempted = total - attempted
 
-            accuracy = (
-                round((correct / attempted) * 100)
-                if attempted
-                else 0
-            )
+            accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-            score = accuracy
+            score = exam_scores.score_percent(correct, total)
 
-            result = "Pass" if accuracy >= 50 else "Fail"
+            result = "Pass" if score >= 50 else "Fail"
 
             results.append(
                 {
@@ -120178,17 +119679,9 @@ def get_class_homework_report(
 
             not_attempted = total - attempted
 
-            accuracy = (
-                round((attempted / total) * 100)
-                if total
-                else 0
-            )
+            accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-            score = (
-                round((correct / attempted) * 100, 2)
-                if attempted
-                else 0
-            )
+            score = exam_scores.score_percent(correct, total)
 
             result = "Pass" if score >= 50 else "Fail"
 
@@ -120433,19 +119926,11 @@ def get_class_homework_report(
 
             not_attempted = total - attempted
 
-            accuracy = (
-                round((correct / attempted) * 100, 2)
-                if attempted
-                else 0
-            )
+            accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-            score = (
-                round((correct / total) * 100, 2)
-                if total
-                else 0
-            )
+            score = exam_scores.score_percent(correct, total)
 
-            result = "Pass" if accuracy >= 50 else "Fail"
+            result = "Pass" if score >= 50 else "Fail"
 
             results.append(
                 {
@@ -120573,19 +120058,11 @@ def get_class_homework_report(
 
             not_attempted = total - attempted
 
-            accuracy = (
-                round((correct / attempted) * 100, 2)
-                if attempted
-                else 0
-            )
+            accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-            score = (
-                round((correct / total) * 100, 2)
-                if total
-                else 0
-            )
+            score = exam_scores.score_percent(correct, total)
 
-            result = "Pass" if accuracy >= 50 else "Fail"
+            result = "Pass" if score >= 50 else "Fail"
 
             results.append(
                 {
@@ -120717,17 +120194,9 @@ def get_class_homework_report(
 
             not_attempted = total - attempted
 
-            accuracy = (
-                round((correct / total) * 100, 2)
-                if total
-                else 0
-            )
+            accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-            score = (
-                round((correct / attempted) * 100, 2)
-                if attempted
-                else 0
-            )
+            score = exam_scores.score_percent(correct, total)
 
             result = "Pass" if score >= 50 else "Fail"
 
@@ -120952,17 +120421,9 @@ def get_class_homework_report(
 
             not_attempted = total - attempted
 
-            accuracy = (
-                round((correct / attempted) * 100, 2)
-                if attempted
-                else 0
-            )
+            accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-            score = (
-                round((correct / total) * 100, 2)
-                if total
-                else 0
-            )
+            score = exam_scores.score_percent(correct, total)
 
             result = "Pass" if score >= 50 else "Fail"
 
@@ -121091,17 +120552,9 @@ def get_class_homework_report(
 
             not_attempted = total - attempted
 
-            accuracy = (
-                round((correct / attempted) * 100, 2)
-                if attempted
-                else 0
-            )
+            accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-            score = (
-                round((correct / total) * 100, 2)
-                if total
-                else 0
-            )
+            score = exam_scores.score_percent(correct, total)
 
             result = "Pass" if score >= 50 else "Fail"
 
@@ -121223,17 +120676,9 @@ def get_class_homework_report(
 
             not_attempted = total - attempted
 
-            accuracy = (
-                round((correct / attempted) * 100, 2)
-                if attempted
-                else 0
-            )
+            accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-            score = (
-                round((correct / total) * 100, 2)
-                if total
-                else 0
-            )
+            score = exam_scores.score_percent(correct, total)
 
             result = "Pass" if score >= 50 else "Fail"
 
@@ -121431,11 +120876,7 @@ def get_class_homework_report(
 
         total = len(responses)
 
-        attempted = sum(
-            1
-            for response in responses
-            if response.is_correct is not None
-        )
+        attempted = sum(1 for r in responses if exam_scores.was_attempted(r))
 
         correct = sum(
             1
@@ -121443,25 +120884,13 @@ def get_class_homework_report(
             if response.is_correct is True
         )
 
-        incorrect = sum(
-            1
-            for response in responses
-            if response.is_correct is False
-        )
+        incorrect = attempted - correct
 
         not_attempted = total - attempted
 
-        accuracy = (
-            round((correct / attempted) * 100, 2)
-            if attempted
-            else 0
-        )
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-        score = (
-            round((correct / total) * 100, 2)
-            if total
-            else 0
-        )
+        score = exam_scores.score_percent(correct, total)
 
         results.append({
             "student_id": student.id,
@@ -121985,7 +121414,7 @@ def finish_thinking_skills_exam(
             student=student,
             exam_attempt=attempt,
             subject="thinking_skills",
-            accuracy=accuracy,
+            score_percent=exam_scores.score_percent(correct, total_questions),
             correct=correct,
             wrong=wrong,
             total_questions=total_questions
