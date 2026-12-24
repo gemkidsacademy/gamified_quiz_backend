@@ -44,6 +44,25 @@ def get_center_time_zone(db, center_code):
     return (center.time_zone if center and center.time_zone else DEFAULT_TIMEZONE)
 
 
+def place_for_centre(db, center_code):
+    """(country, state) of the centre that quizzes and questions are for, from
+    its time zone and address. The one franchise location is the backup for a
+    centre that isn't known."""
+    center = (
+        db.query(Center)
+        .filter(
+            func.upper(func.trim(Center.center_code))
+            == (center_code or "").strip().upper()
+        )
+        .first()
+    )
+    place = center and centre_place(center.time_zone, center.address)
+    if place:
+        return place
+    row = db.query(FranchiseLocation).first()
+    return (row.country, row.state) if row else ("Australia", "")
+
+
 def get_student_time_zone(db, student_id):
     """The IANA timezone of a student's centre, from the external student ID
     (e.g. Gem002). Falls back to DEFAULT_TIMEZONE like get_center_time_zone."""
@@ -77,6 +96,7 @@ from google.cloud import storage
 
 from fastapi.middleware.cors import CORSMiddleware 
 import ai_models
+from centre_place import centre_place, place_rule
 from auth import AuthMiddleware, issue_token, request_claims
 from pydantic import BaseModel, EmailStr, Field
 from dotenv import load_dotenv
@@ -20451,16 +20471,7 @@ def generate_gamified_quiz(
     # Load Centre
     # --------------------------------------------------
 
-    row = db.execute(
-        select(FranchiseLocation)
-    ).scalar_one_or_none()
-
-    if row:
-        country = row.country
-        state = row.state
-    else:
-        country = "Australia"
-        state = ""
+    country, state = place_for_centre(db, center_code)
 
     # --------------------------------------------------
     # Generate Quiz
@@ -23652,16 +23663,7 @@ def generate_weekly_quizzes(
         # ------------------------------------
         # Load Location Context
         # ------------------------------------
-        row = db.execute(
-            select(FranchiseLocation)
-        ).scalar_one_or_none()
-
-        if row:
-            country = row.country
-            state = row.state
-        else:
-            country = "Australia"
-            state = "NSW"
+        country, state = place_for_centre(db, center_code)
 
         # ------------------------------------
         # Scheduler run stats
@@ -27780,12 +27782,12 @@ def generate_exam_questions_oc_thinking_skills(
                     f"{ai_count} AI questions"
                 )
 
-                location = (
-                    db.query(
-                        FranchiseLocation
-                    )
-                    .first()
+                centre_code = (
+                    db.query(Center.center_code)
+                    .filter(Center.id == center_id)
+                    .scalar()
                 )
+                country, state = place_for_centre(db, centre_code)
 
                 prompt = f"""
 Generate {ai_count} {level} difficulty MCQs.
@@ -27793,6 +27795,7 @@ Generate {ai_count} {level} difficulty MCQs.
 Class: {quiz.class_name}
 Subject: {quiz.subject}
 Topic: {topic_name}
+{place_rule(country, state)}
 
 Return JSON only:
 [{{"question":"...","options":["A","B","C","D"],"correct":"A"}}]
@@ -28095,12 +28098,12 @@ def generate_exam_questions_oc_mr(
                     f"({level})"
                 )
 
-                location = (
-                    db.query(
-                        FranchiseLocation
-                    )
-                    .first()
+                centre_code = (
+                    db.query(Center.center_code)
+                    .filter(Center.id == center_id)
+                    .scalar()
                 )
+                country, state = place_for_centre(db, centre_code)
 
                 system_prompt = (
 
@@ -28110,6 +28113,8 @@ def generate_exam_questions_oc_mr(
                     f"Topic: {topic_name}\n"
 
                     f"Difficulty: {level}\n"
+
+                    f"{place_rule(country, state)}\n"
 
                     "Return JSON array only."
 
@@ -68391,9 +68396,7 @@ def generate_ai_questions_strict_Mathematical_Reasoning(
     collected = []
     attempts = 0
 
-    location = db.query(FranchiseLocation).first()
-    if not location:
-        raise HTTPException(500, "No franchise location found")
+    country, state = place_for_centre(db, quiz.center_code)
 
     while len(collected) < ai_count and attempts < max_attempts:
         remaining = ai_count - len(collected)
@@ -68412,8 +68415,7 @@ def generate_ai_questions_strict_Mathematical_Reasoning(
             f"Class: {quiz.class_name}\n"
             f"Subject: {quiz.subject}\n"
             f"Topic: {topic_name}\n"
-            f"Country: {location.country}\n"
-            f"State: {location.state}\n\n"
+            f"{place_rule(country, state)}\n\n"
             "Rules:\n"
             "- Exactly one correct option\n"
             "- 4 options per question\n\n"
