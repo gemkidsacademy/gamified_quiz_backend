@@ -24,11 +24,14 @@ from academy_time import (
 import exam_explanations
 from exam_answers import hide_answers, reading_label, reading_topic
 import exam_scores
+import naplan_writing
 import naplan_marking
 from writing_marking import (
     JSON_FORMAT as WRITING_JSON_FORMAT,
     MarkingError,
     mark_writing,
+    category_marks as writing_category_marks,
+    max_score as writing_max_score,
     writing_percent as get_writing_percent,
 )
 
@@ -32509,7 +32512,7 @@ def get_writing_result_by_attempt(
     return {
         "exam_type": "Writing",
         "score": snapshot.writing_score,
-        "max_score": 25,
+        "max_score": writing_max_score(snapshot.ai_evaluation_json),
         "selective_readiness_band": snapshot.readiness_band,
         "evaluation": snapshot.ai_evaluation_json,
         "attempt_id": attempt_id,
@@ -32547,7 +32550,7 @@ def get_homework_writing_result_by_attempt(
     return {
         "exam_type": "Writing",
         "score": snapshot.writing_score,
-        "max_score": 25,
+        "max_score": writing_max_score(snapshot.ai_evaluation_json),
         "selective_readiness_band": snapshot.readiness_band,
         "evaluation": snapshot.ai_evaluation_json,
         "attempt_id": attempt_id,
@@ -32685,6 +32688,7 @@ def get_history_by_attempt(
             "attempt_id": s.exam_attempt_id,
             "date": local_date(s.created_at, center_tz).strftime("%d %b %Y"),
             "score": s.writing_score,              # ✅ from snapshot
+            "max_score": writing_max_score(s.ai_evaluation_json),
             "band": s.readiness_band               # optional
         }
         for s in snapshots
@@ -32738,6 +32742,7 @@ def get_homework_history_by_attempt(
             "attempt_id": s.exam_attempt_id,
             "date": local_date(s.created_at, center_tz).strftime("%d %b %Y"),
             "score": s.writing_score,
+            "max_score": writing_max_score(s.ai_evaluation_json),
             "band": s.readiness_band
         }
         for s in snapshots
@@ -56684,15 +56689,14 @@ def get_homework_cumulative_report(
                     )
                     continue
 
+                evaluation = responses[0].ai_evaluation_json
+                max_score = writing_max_score(evaluation)
                 score = round(
                     sum(writing_scores) / len(writing_scores),
                     2
                 )
 
-                accuracy = round(
-                    (score / 25) * 100,
-                    2
-                )
+                accuracy = get_writing_percent(score, evaluation)
 
                 attempted = 1
                 total_questions = 1
@@ -56707,6 +56711,7 @@ def get_homework_cumulative_report(
                     if r.is_correct
                 )
 
+                max_score = None
                 accuracy = exam_scores.accuracy_percent(correct, attempted)
 
                 total_questions = len(responses)
@@ -56831,6 +56836,7 @@ def get_homework_cumulative_report(
                     "correct_answers": correct,
                     "accuracy": accuracy,
                     "score": score,
+                    "max_score": max_score,
                 }
             )
 
@@ -56856,6 +56862,10 @@ def get_homework_cumulative_report(
         first = results[0]
         last = results[-1]
 
+        # Essays can be out of different totals, so compare percentages.
+        measure = (
+            "accuracy" if subject.lower() in ("writing", "naplan_writing") else "score"
+        )
         summary = {
             "first_attempt_score": first["score"],
             "latest_attempt_score": last["score"],
@@ -56871,9 +56881,9 @@ def get_homework_cumulative_report(
             ),
             "trend": (
                 "improving"
-                if last["score"] > first["score"]
+                if last[measure] > first[measure]
                 else "declining"
-                if last["score"] < first["score"]
+                if last[measure] < first[measure]
                 else "stable"
             ),
         }
@@ -59235,13 +59245,6 @@ def get_student_cumulative_report_overall(
             ResponseModel.__name__,
         )
 
-        attempt_column = ResponseModel.exam_attempt_id
-
-        print(
-            "🔎 ATTEMPT COLUMN:",
-            attempt_column.key
-        )
-
         # --------------------------------------------------
         # 4️⃣ Process each attempt
         # --------------------------------------------------
@@ -59273,11 +59276,16 @@ def get_student_cumulative_report_overall(
                     print("⚠️ Writing score missing in admin report")
                     continue
 
+                writing_attempt = db.get(StudentExamWriting, exam_attempt_id)
+                evaluation = writing_attempt.ai_evaluation_json if writing_attempt else None
+                max_score = writing_max_score(evaluation)
+
                 correct = attempt.overall_score
-                attempted = 25
-                total_questions = 25
+                attempted = max_score
+                total_questions = max_score
                 accuracy = round((correct / attempted) * 100, 2)
-                score = accuracy
+                # Marks, as in the homework report. The percentage is in accuracy.
+                score = correct
 
                 print("writing_score:", correct)
 
@@ -59363,6 +59371,7 @@ def get_student_cumulative_report_overall(
                     if r.is_correct
                 )
 
+                max_score = None
                 accuracy = exam_scores.accuracy_percent(correct, attempted)
 
                 total_questions = len(responses)
@@ -59382,6 +59391,7 @@ def get_student_cumulative_report_overall(
                 "correct_answers": correct,
                 "accuracy": accuracy,
                 "score": score,
+                "max_score": max_score,
             })
 
         # --------------------------------------------------
@@ -59403,6 +59413,8 @@ def get_student_cumulative_report_overall(
         first = results[0]
         last = results[-1]
 
+        # Essays can be out of different totals, so compare percentages.
+        measure = "accuracy" if exam == "writing" else "score"
         summary = {
             "first_attempt_score": first["score"],
             "latest_attempt_score": last["score"],
@@ -59414,9 +59426,9 @@ def get_student_cumulative_report_overall(
             ),
             "trend": (
                 "improving"
-                if last["score"] > first["score"]
+                if last[measure] > first[measure]
                 else "declining"
-                if last["score"] < first["score"]
+                if last[measure] < first[measure]
                 else "stable"
             ),
         }
@@ -63371,7 +63383,7 @@ def get_homework_writing_report(
     return {
         "exam_type": "Writing",
         "score": score,
-        "max_score": 25,
+        "max_score": writing_max_score(evaluation),
 
         "selective_readiness_band": band,
 
@@ -63434,7 +63446,7 @@ def get_oc_writing_result(
     return {
         "exam_type": "Writing",
         "score": admin_report.overall_score,
-        "max_score": 25,
+        "max_score": writing_max_score(snapshot.ai_evaluation_json),
         "selective_readiness_band": admin_report.readiness_band,
         "evaluation": snapshot.ai_evaluation_json,
         "attempt_id": attempt_id,
@@ -63499,7 +63511,7 @@ def get_writing_result(
     return {
         "exam_type": "Writing",
         "score": admin_report.overall_score,
-        "max_score": 25,
+        "max_score": writing_max_score(snapshot.ai_evaluation_json),
 
         "selective_readiness_band": admin_report.readiness_band,
 
@@ -63553,19 +63565,21 @@ def get_student_writing_report(
     if not exam_state or not exam_state.ai_evaluation_json:
         raise HTTPException(500, "Writing evaluation not available")
 
+    evaluation = exam_state.ai_evaluation_json
+
     # 4️⃣ Return data in SAME SHAPE as MCQ reports
     return {
         "exam": "writing",
         "date": local_date(report.created_at, center_tz).isoformat(),
 
         "summary": {
-            "total_questions": 25,
-            "attempted": 25,
+            "total_questions": writing_max_score(evaluation),
+            "attempted": writing_max_score(evaluation),
             "correct": report.overall_score,
-            "incorrect": 25 - report.overall_score,
+            "incorrect": writing_max_score(evaluation) - report.overall_score,
             "not_attempted": 0,
-            "accuracy": round((report.overall_score / 25) * 100),
-            "score": round((report.overall_score / 25) * 100),
+            "accuracy": round(get_writing_percent(report.overall_score, evaluation)),
+            "score": round(get_writing_percent(report.overall_score, evaluation)),
             "result": report.readiness_band,
         },
 
@@ -63605,7 +63619,8 @@ def get_student_writing_cumulative(
         query = (
             db.query(
                 AdminExamResponseWriting.created_at,
-                AdminExamResponseWriting.writing_score
+                AdminExamResponseWriting.writing_score,
+                AdminExamResponseWriting.ai_evaluation_json
             )
             .filter(
                 func.lower(AdminExamResponseWriting.student_id)
@@ -63632,7 +63647,12 @@ def get_student_writing_cumulative(
         query = (
             db.query(
                 AdminExamReport.created_at,
-                AdminExamReport.overall_score
+                AdminExamReport.overall_score,
+                StudentExamWriting.ai_evaluation_json
+            )
+            .outerjoin(
+                StudentExamWriting,
+                StudentExamWriting.id == AdminExamReport.exam_attempt_id
             )
             .filter(
                 func.lower(AdminExamReport.student_id)
@@ -63657,9 +63677,10 @@ def get_student_writing_cumulative(
         {
             "date": local_date(created_at, center_tz).isoformat(),
             "score": score,
-            "accuracy": round((score / 25) * 100)
+            "max_score": writing_max_score(evaluation),
+            "accuracy": round(get_writing_percent(score, evaluation))
         }
-        for created_at, score in rows
+        for created_at, score, evaluation in rows
     ]
 
     return {
@@ -67163,6 +67184,15 @@ def generate_overall_selective_report(
             "percent": report.overall_score
         }
 
+    # Readiness counts writing as a mark out of 25, whatever it was marked out of.
+    writing_attempt = db.get(
+        StudentExamWriting, reports_by_subject["writing"].exam_attempt_id
+    )
+    evaluation = writing_attempt.ai_evaluation_json if writing_attempt else None
+    writing_mark = components["writing"]["percent"]
+    if writing_mark is not None and writing_max_score(evaluation) != 25:
+        components["writing"]["percent"] = get_writing_percent(writing_mark, evaluation) / 4
+
     # --------------------------------------------------
     # 6️⃣ Compute overall %
     # --------------------------------------------------
@@ -67469,6 +67499,15 @@ db: Session = Depends(get_db)
     # --------------------------------------------------
     # 5️⃣ Shape final response
     # --------------------------------------------------
+    writing_attempt_ids = [
+        r.exam_attempt_id for r in reports if r.exam_type.lower() == "writing"
+    ]
+    writing_maximums = {
+        attempt.id: writing_max_score(attempt.ai_evaluation_json)
+        for attempt in db.query(StudentExamWriting).filter(
+            StudentExamWriting.id.in_(writing_attempt_ids)
+        )
+    }
     response = []
     
     for report in reports:
@@ -67502,6 +67541,10 @@ db: Session = Depends(get_db)
             "exam_attempt_id": report.exam_attempt_id,
     
             "overall_score": report.overall_score,
+            "max_score": (
+                writing_maximums.get(report.exam_attempt_id, 25)
+                if exam_type == "writing" else None
+            ),
     
             # ⭐ NEW FIELDS FOR FRONTEND
             "obtained_marks": obtained_marks,
@@ -85398,10 +85441,16 @@ def submit_homework_writing(
     """
 
     try:
-        evaluation = mark_writing(
-            lambda: ask_ai_to_mark_writing(prompt),
-            exam_short_name
-        )
+        if class_name == "naplan":
+            evaluation = naplan_writing.mark(
+                ask_ai_to_mark_writing, topic, homework.question_text,
+                essay_text, homework.class_year
+            )
+        else:
+            evaluation = mark_writing(
+                lambda: ask_ai_to_mark_writing(prompt),
+                exam_short_name
+            )
     except MarkingError:
         return {
             "message": "Your writing is saved but has not been marked yet",
@@ -85488,7 +85537,7 @@ def submit_homework_writing(
             homework_exam_id=attempt.homework_id,
             homework_attempt_id=attempt.id,
             writing_score=writing_score,
-            score_percent=(writing_score / 25) * 100 if writing_score is not None else None,
+            score_percent=get_writing_percent(writing_score, evaluation),
             readiness_band=band,
             completed_at=attempt.completed_at,
         )
@@ -85785,7 +85834,7 @@ def submit_writing_exam(
     """
     is_low_quality = word_count < 5
 
-    if is_low_quality:
+    if is_low_quality and class_name != "naplan":
         evaluation = {
             "overall_score": 0,
             "selective_readiness_band": f"Well below {exam_short_name} standard at this stage",
@@ -85803,10 +85852,16 @@ def submit_writing_exam(
     
     else:
         try:
-            evaluation = mark_writing(
-                lambda: ask_ai_to_mark_writing(prompt),
-                exam_short_name
-            )
+            if class_name == "naplan":
+                evaluation = naplan_writing.mark(
+                    ask_ai_to_mark_writing, topic, generated_exam.question_text,
+                    essay_text, generated_exam.class_year
+                )
+            else:
+                evaluation = mark_writing(
+                    lambda: ask_ai_to_mark_writing(prompt),
+                    exam_short_name
+                )
         except MarkingError:
             return {
                 "message": "Your writing is saved but has not been marked yet",
@@ -85894,14 +85949,15 @@ def submit_writing_exam(
     # --------------------------------------------------
     print("📊 Creating AdminExamRawScore snapshot...")
 
+    max_score = writing_max_score(evaluation)
     admin_raw_score = AdminExamRawScore(
         student_id=exam_state.student_id,
         exam_attempt_id=exam_state.id,
         subject="writing",
-        total_questions=25,
+        total_questions=max_score,
         correct_answers=writing_score,
-        wrong_answers=25 - writing_score,
-        accuracy_percent=round((writing_score / 25) * 100, 2)
+        wrong_answers=max_score - writing_score,
+        accuracy_percent=get_writing_percent(writing_score, evaluation)
 
     )
 
@@ -85953,7 +86009,11 @@ def submit_writing_exam(
         # --------------------------------------------------
         # B) Determine performance band & readiness
         # --------------------------------------------------
-        if writing_score >= 22:
+        if class_name == "naplan":
+            performance_band = band
+            readiness_status = band
+            guidance_text = f"NAPLAN writing level for {generated_exam.class_year}: {band}."
+        elif writing_score >= 22:
             performance_band = "Strong"
             readiness_status = "Very Competitive"
             guidance_text = "Student demonstrates strong writing skills and is highly competitive for selective placement."
@@ -85988,7 +86048,7 @@ def submit_writing_exam(
             overall_score=writing_score,
             readiness_band=readiness_status,
             school_guidance_level=guidance_text,
-            summary_notes=f"Writing score: {writing_score}/25"
+            summary_notes=f"Writing score: {writing_score}/{max_score}"
         )
         if marking_again:
             # Reports are grouped by the day the exam was sat.
@@ -86032,7 +86092,7 @@ def submit_writing_exam(
            admin_report_id=admin_report.id,
            rule_code="writing_score_threshold",
            rule_result=readiness_status,
-           rule_description=f"Writing score {writing_score}/25 classified as {performance_band}"
+           rule_description=f"Writing score {writing_score}/{max_score} classified as {performance_band}"
         )
 
     
@@ -86101,7 +86161,7 @@ def get_homework_writing_report(
     return {
         "exam_type": "Writing",
         "score": score,
-        "max_score": 25,
+        "max_score": writing_max_score(evaluation),
         "selective_readiness_band": band,
         "evaluation": evaluation,
         "attempt_id": snapshot.exam_attempt_id,   # ✅ IMPORTANT
@@ -86133,32 +86193,10 @@ def build_writing_topic_report_by_attempt(
         )
 
     evaluation = snapshot.ai_evaluation_json or {}
-    categories = evaluation.get("categories", {})
-
-    label_map = {
-        "audience_purpose_form":
-            "Audience, Purpose & Form",
-
-        "ideas_content":
-            "Ideas & Content",
-
-        "structure_organisation":
-            "Structure & Organisation",
-
-        "language_vocabulary":
-            "Language & Vocabulary",
-
-        "grammar_spelling_punctuation":
-            "Grammar, Spelling & Punctuation"
-    }
 
     topic_breakdown = []
 
-    for key, label in label_map.items():
-
-        item = categories.get(key, {})
-        score = item.get("score", 0)
-        max_score = 5
+    for label, score, max_score, item in writing_category_marks(evaluation):
 
         accuracy = round(
             (score / max_score) * 100, 2
@@ -86197,17 +86235,16 @@ def build_writing_topic_report_by_attempt(
         snapshot.writing_score or 0
     )
 
+    max_score = writing_max_score(evaluation)
+    percent = get_writing_percent(score, evaluation)
+
     overall = {
-        "total_questions": 25,
-        "attempted": 25,
+        "total_questions": max_score,
+        "attempted": max_score,
         "correct": score,
-        "incorrect": 25 - score,
-        "accuracy_percent": round(
-            (score / 25) * 100, 2
-        ),
-        "score_percent": round(
-            (score / 25) * 100, 2
-        ),
+        "incorrect": max_score - score,
+        "accuracy_percent": percent,
+        "score_percent": percent,
         "readiness_band":
             evaluation.get(
                 "selective_readiness_band",
@@ -86331,40 +86368,12 @@ def build_oc_writing_topic_report_by_attempt(
 
     evaluation = response.ai_evaluation_json or {}
 
-    categories = evaluation.get(
-        "categories",
-        {}
-    )
-
-    label_map = {
-        "audience_purpose_form":
-            "Audience, Purpose & Form",
-
-        "ideas_content":
-            "Ideas & Content",
-
-        "structure_organisation":
-            "Structure & Organisation",
-
-        "language_vocabulary":
-            "Language & Vocabulary",
-
-        "grammar_spelling_punctuation":
-            "Grammar, Spelling & Punctuation"
-    }
-
     topic_breakdown = []
 
     # --------------------------------------------------
     # Build category report
     # --------------------------------------------------
-    for key, label in label_map.items():
-
-        item = categories.get(key, {})
-
-        score = item.get("score", 0)
-
-        max_score = 5
+    for label, score, max_score, item in writing_category_marks(evaluation):
 
         accuracy = round(
             (score / max_score) * 100,
@@ -86425,26 +86434,16 @@ def build_oc_writing_topic_report_by_attempt(
         response.writing_score or 0
     )
 
+    max_score = writing_max_score(evaluation)
+    percent = get_writing_percent(score, evaluation)
+
     overall = {
-
-        "total_questions": 25,
-
-        "attempted": 25,
-
+        "total_questions": max_score,
+        "attempted": max_score,
         "correct": score,
-
-        "incorrect": 25 - score,
-
-        "accuracy_percent": round(
-            (score / 25) * 100,
-            2
-        ),
-
-        "score_percent": round(
-            (score / 25) * 100,
-            2
-        ),
-
+        "incorrect": max_score - score,
+        "accuracy_percent": percent,
+        "score_percent": percent,
         "readiness_band": response.readiness_band,
 
         "teacher_feedback": evaluation.get(
@@ -118043,7 +118042,7 @@ def get_student_homework_exam_report(
                 if improvements:
                     improvement_areas.append(
                         {
-                            "topic": category_name,
+                            "topic": category_data.get("label", category_name),
                             "weakness": "; ".join(
                                 str(item) for item in improvements
                             ),
@@ -118088,7 +118087,7 @@ def get_student_homework_exam_report(
         not_attempted = 0 if snapshot.essay_text else 1
 
         score_percent = (
-            (snapshot.writing_score / 25) * 100
+            get_writing_percent(snapshot.writing_score, evaluation)
             if snapshot.writing_score is not None
             else 0
         )
@@ -118128,7 +118127,7 @@ def get_student_homework_exam_report(
             if improvements:
                 improvement_areas.append(
                     {
-                        "topic": category_name,
+                        "topic": category_data.get("label", category_name),
                         "weakness": "; ".join(
                             str(item) for item in improvements
                         ),
@@ -118141,6 +118140,7 @@ def get_student_homework_exam_report(
             "summary": summary,
             "topics": topics,
             "improvement_areas": improvement_areas,
+            "evaluation": evaluation,
         }
 
     # --------------------------------------------------
@@ -119784,9 +119784,8 @@ def get_class_homework_report(
             not_attempted = 0 if snapshot.essay_text else 1
 
             score = (
-                round(
-                    (snapshot.writing_score / 25) * 100,
-                    2,
+                get_writing_percent(
+                    snapshot.writing_score, snapshot.ai_evaluation_json
                 )
                 if snapshot.writing_score is not None
                 else 0
@@ -119807,6 +119806,7 @@ def get_class_homework_report(
                     "accuracy": score,
                     "score": score,
                     "writing_score": snapshot.writing_score,
+                    "max_score": writing_max_score(snapshot.ai_evaluation_json),
                     "result": snapshot.readiness_band or "Pending",
                 }
             )
@@ -120777,7 +120777,7 @@ def get_class_homework_report(
             writing_score = response.writing_score or 0
 
             score = (
-                round((writing_score / 25) * 100, 2)
+                get_writing_percent(writing_score, response.ai_evaluation_json)
                 if response.writing_score is not None
                 else 0
             )
@@ -120789,6 +120789,7 @@ def get_class_homework_report(
                 "homework_attempt_id": admin_report.homework_attempt_id,
                 "completed_at": admin_report.completed_at,
                 "writing_score": writing_score,
+                "max_score": writing_max_score(response.ai_evaluation_json),
                 "score": score,
                 "result": response.readiness_band or "Pending",
             })
