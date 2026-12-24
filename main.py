@@ -22,6 +22,7 @@ from academy_time import (
     to_local,
 )
 import exam_explanations
+from exam_answers import hide_answers, reading_label, reading_topic
 import naplan_marking
 from writing_marking import (
     JSON_FORMAT as WRITING_JSON_FORMAT,
@@ -38693,6 +38694,7 @@ def normalize_questions_for_homework(raw_questions, db: Session):
  
 
 @app.post("/api/student/start-homework-mr")
+@hide_answers
 def start_homework_mr(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -39735,6 +39737,7 @@ def get_homework_review_thinking_skills(
     }
  
 @app.post("/api/student/start-homework-thinkingskills")
+@hide_answers
 def start_homework_exam(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -67442,9 +67445,8 @@ def generate_overall_selective_report(
     # --------------------------------------------------
     # 8️⃣ Store snapshot (optional improvement)
     # --------------------------------------------------
-    overall_report = AdminOverallSelectiveReport(
-        student_id=student_id,
-        exam_date=exam_date,
+    # Opening the report again must not save another copy of the same result.
+    report_values = dict(
         overall_percent=overall_percent,
         readiness_band=band,
         school_recommendation=recommended_schools,
@@ -67452,9 +67454,24 @@ def generate_overall_selective_report(
         override_message=override_message,
         components=components
     )
-
-    db.add(overall_report)
-    db.commit()
+    overall_report = (
+        db.query(AdminOverallSelectiveReport)
+        .filter(
+            AdminOverallSelectiveReport.student_id == student_id,
+            AdminOverallSelectiveReport.exam_date == exam_date
+        )
+        .order_by(AdminOverallSelectiveReport.id.desc())
+        .first()
+    )
+    if not overall_report or any(
+        getattr(overall_report, name) != value
+        for name, value in report_values.items()
+    ):
+        overall_report = AdminOverallSelectiveReport(
+            student_id=student_id, exam_date=exam_date, **report_values
+        )
+        db.add(overall_report)
+        db.commit()
     db.refresh(overall_report)
 
     print(overall_report.__dict__)
@@ -78288,14 +78305,14 @@ def get_homework_report_oc_thinking_skills(
 
     for t in topic_wise_performance:
 
-        attempted = t["attempted"]
+        topic_attempted = t["attempted"]
 
         accuracy = (
             round(
-                (t["correct"] / attempted) * 100,
+                (t["correct"] / topic_attempted) * 100,
                 2
             )
-            if attempted > 0
+            if topic_attempted > 0
             else 0
         )
 
@@ -80971,13 +80988,6 @@ def submit_oc_reading_homework(payload: dict, db: Session = Depends(get_db)):
         # --------------------------------------------------
         # 3️⃣ Evaluate questions
         # --------------------------------------------------
-        CANONICAL_TOPICS = {
-            "main_idea": "main_idea",
-            "main_idea_and_summary": "main_idea",
-            "comparative_analysis": "comparative_analysis",
-            "gapped_text": "gapped_text",
-        }
-
         topic_stats = {}
         total_questions = attempted = correct = incorrect = not_attempted = 0
 
@@ -80985,7 +80995,7 @@ def submit_oc_reading_homework(payload: dict, db: Session = Depends(get_db)):
 
         for section in sections:
             raw_topic = section.get("question_type")
-            topic = CANONICAL_TOPICS.get(raw_topic, "other")
+            topic = reading_topic(section)
 
             questions = (
                 section.get("questions")
@@ -81220,19 +81230,12 @@ def submit_oc_reading_exam(payload: dict, db: Session = Depends(get_db)):
         # --------------------------------------------------
         print("🟡 STEP 3: Evaluating answers")
 
-        CANONICAL_TOPICS = {
-            "main_idea": "main_idea",
-            "main_idea_and_summary": "main_idea",
-            "comparative_analysis": "comparative_analysis",
-            "gapped_text": "gapped_text",
-        }
-
         topic_stats = {}
         total_questions = attempted = correct = incorrect = not_attempted = 0
 
         for section in sections:
             raw_topic = section.get("question_type")
-            topic = CANONICAL_TOPICS.get(raw_topic, "other")
+            topic = reading_topic(section)
 
             print("🧪 OC TOPIC RESOLVED:", {
                 "section_id": section.get("section_id"),
@@ -81458,19 +81461,12 @@ def submit_homework_reading(payload: dict, db: Session = Depends(get_db)):
         # --------------------------------------------------
         # 4️⃣ Evaluate answers
         # --------------------------------------------------
-        CANONICAL_TOPICS = {
-            "main_idea": "main_idea",
-            "main_idea_and_summary": "main_idea",
-            "comparative_analysis": "comparative_analysis",
-            "gapped_text": "gapped_text",
-        }
-
         topic_stats = {}
         total_questions = attempted = correct = incorrect = not_attempted = 0
 
         for section in sections:
             raw_topic = section.get("question_type")
-            topic = CANONICAL_TOPICS.get(raw_topic, "other")
+            topic = reading_topic(section)
 
             questions = section.get("questions", [])
 
@@ -81727,14 +81723,6 @@ def submit_reading_exam(payload: dict, db: Session = Depends(get_db)):
         # 4️⃣ Evaluate questions
         # --------------------------------------------------
         print("🟡 STEP 4: Evaluating answers")
-        # Canonical topic keys only (NO labels here)
-        CANONICAL_TOPICS = {
-            "main_idea": "main_idea",
-            "main_idea_and_summary": "main_idea",
-            "comparative_analysis": "comparative_analysis",
-            "gapped_text": "gapped_text",
-        }
-
 
         topic_stats = {}
         total_questions = attempted = correct = incorrect = not_attempted = 0
@@ -81742,7 +81730,7 @@ def submit_reading_exam(payload: dict, db: Session = Depends(get_db)):
 
         for section in sections:
             raw_topic = section.get("question_type")
-            topic = CANONICAL_TOPICS.get(raw_topic, "other")
+            topic = reading_topic(section)
             
 
             print("🧪 CANONICAL TOPIC RESOLVED:", {
@@ -81994,13 +81982,6 @@ def auto_submit_homework_reading(session: StudentHomeworkReading, db: Session):
 
     sections = exam.exam_json.get("sections", [])
 
-    TOPIC_LABELS = {
-        "main_idea": "Main Idea and Summary",
-        "main_idea_and_summary": "Main Idea and Summary",
-        "comparative_analysis": "Comparative Analysis",
-        "gapped_text": "Gapped Text",
-    }
-
     topic_stats = {}
     total = attempted = correct = incorrect = not_attempted = 0
 
@@ -82008,8 +81989,7 @@ def auto_submit_homework_reading(session: StudentHomeworkReading, db: Session):
     # PROCESS QUESTIONS
     # --------------------------------------------------
     for section in sections:
-        raw_topic = section.get("topic") or section.get("question_type")
-        topic = TOPIC_LABELS.get(raw_topic, "Other")
+        topic = reading_label(section)
         questions = section.get("questions", [])
 
         topic_stats.setdefault(topic, {
@@ -82119,19 +82099,11 @@ def auto_submit_reading_exam(session: StudentExamReading, db: Session):
         raise Exception("Exam data missing during auto-submit")
 
     sections = exam.exam_json.get("sections", [])
-    TOPIC_LABELS = {
-        "main_idea": "Main Idea and Summary",
-        "main_idea_and_summary": "Main Idea and Summary",
-        "comparative_analysis": "Comparative Analysis",
-        "gapped_text": "Gapped Text",
-    }
-
     topic_stats = {}
     total = attempted = correct = incorrect = not_attempted = 0
 
     for section in sections:
-        raw_topic = section.get("topic") or section.get("question_type")
-        topic = TOPIC_LABELS.get(raw_topic, "Other")
+        topic = reading_label(section)
         questions = section.get("questions", [])
 
         topic_stats.setdefault(topic, {
@@ -82231,19 +82203,11 @@ def auto_submit_oc_reading_exam(session: StudentExamReading, db: Session):
         raise Exception("Exam data missing during auto-submit")
 
     sections = exam.exam_json.get("sections", [])
-    TOPIC_LABELS = {
-        "main_idea": "Main Idea and Summary",
-        "main_idea_and_summary": "Main Idea and Summary",
-        "comparative_analysis": "Comparative Analysis",
-        "gapped_text": "Gapped Text",
-    }
-
     topic_stats = {}
     total = attempted = correct = incorrect = not_attempted = 0
 
     for section in sections:
-        raw_topic = section.get("topic") or section.get("question_type")
-        topic = TOPIC_LABELS.get(raw_topic, "Other")
+        topic = reading_label(section)
         questions = section.get("questions", [])
 
         topic_stats.setdefault(topic, {
@@ -82350,13 +82314,6 @@ def auto_submit_oc_reading_homework(session: StudentHomeworkReadingOC, db: Sessi
 
     sections = exam.exam_json.get("sections", [])
 
-    TOPIC_LABELS = {
-        "main_idea": "Main Idea and Summary",
-        "main_idea_and_summary": "Main Idea and Summary",
-        "comparative_analysis": "Comparative Analysis",
-        "gapped_text": "Gapped Text",
-    }
-
     topic_stats = {}
     total = attempted = correct = incorrect = not_attempted = 0
 
@@ -82364,8 +82321,7 @@ def auto_submit_oc_reading_homework(session: StudentHomeworkReadingOC, db: Sessi
     # 🧠 Process all questions (no answers → all unattempted)
     # --------------------------------------------------
     for section in sections:
-        raw_topic = section.get("topic") or section.get("question_type")
-        topic = TOPIC_LABELS.get(raw_topic, "Other")
+        topic = reading_label(section)
 
         questions = section.get("questions", [])
 
@@ -84026,6 +83982,7 @@ def start_exam_reading(
     return payload
 
 @app.get("/api/student/homework-reading-content/{exam_id}")
+@hide_answers
 def get_homework_reading_content(exam_id: int, db: Session = Depends(get_db)):
     print("\n📘 GET HOMEWORK READING CONTENT")
     print("➡ exam_id:", exam_id)
@@ -84087,6 +84044,7 @@ def get_homework_reading_content(exam_id: int, db: Session = Depends(get_db)):
 
 
 @app.get("/api/exams/reading-content-homework/{exam_id}")
+@hide_answers
 def get_reading_content_homework(exam_id: int, db: Session = Depends(get_db)):
     print("\n📘 GET READING CONTENT (HOMEWORK)")
     print("➡ exam_id:", exam_id)
@@ -84149,6 +84107,7 @@ def get_reading_content_homework(exam_id: int, db: Session = Depends(get_db)):
     }
 
 @app.get("/api/exams/reading-content/{exam_id}")
+@hide_answers
 def get_reading_content(exam_id: int, db: Session = Depends(get_db)):
     print("\n📘 GET READING CONTENT")
     print("➡ exam_id:", exam_id)
@@ -90433,6 +90392,7 @@ def normalize_type6_image_option_question(question: dict):
     return question
 
 @app.post("/api/student/start-exam/naplan-language-conventions")
+@hide_answers
 def start_naplan_language_conventions_exam(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -90989,6 +90949,7 @@ def start_naplan_language_conventions_exam(
     }     
 
 @app.post("/api/student/start-homework/naplan-language-conventions")
+@hide_answers
 def start_naplan_language_conventions_homework(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -91775,6 +91736,23 @@ def advance_foundational_section(
     }
 
 
+def already_submitted(db: Session, attempt_model, student_id, message: str):
+    """What a finish endpoint answers when no attempt is open. Sending the same
+    exam again, such as after a lost connection, is not an error."""
+    done = (
+        db.query(attempt_model)
+        .filter(
+            attempt_model.student_id == student_id,
+            attempt_model.completed_at.isnot(None)
+        )
+        .order_by(attempt_model.started_at.desc())
+        .first()
+    )
+    if not done:
+        raise HTTPException(status_code=400, detail=message)
+    return {"status": "already_completed", "exam_attempt_id": done.id, "attempt_id": done.id}
+
+
 @app.post("/api/student/finish-homework-math-reasoning")
 def finish_homework_math_reasoning(
     req: FinishExamRequest,
@@ -92471,10 +92449,7 @@ def finish_homework_oc_mathematical_reasoning(
         print("🚫 Homework already submitted")
         print("🕒 completed_at:", attempt.completed_at)
 
-        raise HTTPException(
-            status_code=400,
-            detail="Homework already submitted"
-        )
+        return {"status": "already_completed", "attempt_id": attempt.id}
 
     print("✅ Attempt is active")
 
@@ -92723,7 +92698,10 @@ def finish_exam_oc_mathematical_reasoning(
 
     if not attempt:
         print("⚠️ No active OC MR attempt found")
-        return {"status": "completed"}
+        return already_submitted(
+            db, StudentExamOCMathematicalReasoning, student.id,
+            "No active exam attempt to finish"
+        )
 
     print("✅ Active OC MR attempt found → id:", attempt.id)
 
@@ -106739,6 +106717,7 @@ def extract_numeric_year_from_student(student_year_str: str) -> int:
  
 
 @app.post("/api/student/start-exam")
+@hide_answers
 def start_exam(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -107214,6 +107193,7 @@ def start_exam(
 
 
 @app.post("/api/student/start-homework-oc-mathematical-reasoning")
+@hide_answers
 def start_homework_oc_mathematical_reasoning(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -107840,6 +107820,7 @@ def start_homework_oc_mathematical_reasoning(
     }
 
 @app.post("/api/student/start-exam-oc-mathematical-reasoning")
+@hide_answers
 def start_exam_oc_mathematical_reasoning(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -108845,6 +108826,7 @@ def get_exam_duration(student_year):
     return 40  # fallback
  
 @app.post("/api/student/start-exam/naplan-reading")
+@hide_answers
 def start_naplan_reading_exam(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -109453,6 +109435,7 @@ def start_naplan_reading_exam(
     }
 
 @app.post("/api/student/start-homework-exam/naplan-reading")
+@hide_answers
 def start_naplan_reading_homework_exam(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -110158,6 +110141,7 @@ def student_year_to_int_naplan(student_year):
     return None
 
 @app.post("/api/student/start-homework-exam/naplan-numeracy")
+@hide_answers
 def start_naplan_numeracy_homework_exam(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -110637,6 +110621,7 @@ def start_naplan_numeracy_homework_exam(
 
 
 @app.post("/api/student/start-exam/naplan-numeracy")
+@hide_answers
 def start_naplan_numeracy_exam(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -111334,6 +111319,7 @@ def extract_class_year_numeric(raw_year):
     raise ValueError("Invalid class_year format")
  
 @app.post("/api/student/start-exam-thinkingskills")
+@hide_answers
 def start_exam(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -111683,6 +111669,7 @@ def start_exam(
     }
 
 @app.post("/api/student/start-homework-oc-thinking-skills")
+@hide_answers
 def start_homework_oc_thinking_skills(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -112268,6 +112255,7 @@ def start_homework_oc_thinking_skills(
     }
 
 @app.post("/api/student/start-exam-oc-thinking-skills")
+@hide_answers
 def start_exam_oc_thinking_skills(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -114587,12 +114575,9 @@ def finish_naplan_language_conventions_homework_exam(
     )
 
     if not attempt:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "No active homework "
-                "attempt to finish"
-            )
+        return already_submitted(
+            db, StudentExamNaplanLanguageConventionsHomework, student.id,
+            "No active homework attempt to finish"
         )
 
     # --------------------------------------------------
@@ -114891,9 +114876,9 @@ def finish_naplan_language_conventions_exam(
     )
     if not attempt:
         print("❌ No active exam attempt to finish for student.id =", student.id)
-        raise HTTPException(
-            status_code=400,
-            detail="No active exam attempt to finish"
+        return already_submitted(
+            db, StudentExamNaplanLanguageConventions, student.id,
+            "No active exam attempt to finish"
         )
 
     print(f"📌 Found attempt ID: {attempt.id}")
@@ -115121,9 +115106,9 @@ def finish_naplan_reading_exam(
 
     if not attempt:
         print("❌ No active Reading attempt to finish for student.id =", student.id)
-        raise HTTPException(
-            status_code=400,
-            detail="No active NAPLAN Reading exam attempt to finish"
+        return already_submitted(
+            db, StudentExamNaplanReading, student.id,
+            "No active NAPLAN Reading exam attempt to finish"
         )
 
     print(f"📌 Found attempt ID: {attempt.id}")
@@ -115351,13 +115336,9 @@ def finish_naplan_reading_homework_exam(
             "homework attempt found"
         )
 
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "No active NAPLAN "
-                "Reading homework "
-                "attempt to finish"
-            )
+        return already_submitted(
+            db, StudentExamNaplanReadingHomework, student.id,
+            "No active NAPLAN Reading homework attempt to finish"
         )
 
     print(
@@ -115700,9 +115681,9 @@ def finish_naplan_numeracy_exam(payload: dict, db: Session = Depends(get_db)):
 
     if not attempt:
         print("❌ No active exam attempt found")
-        raise HTTPException(
-            status_code=400,
-            detail="No active exam attempt to finish"
+        return already_submitted(
+            db, StudentExamNaplanNumeracy, student.id,
+            "No active exam attempt to finish"
         )
 
     print(f"📌 Found attempt ID: {attempt.id}")
@@ -116094,9 +116075,9 @@ def finish_naplan_numeracy_homework_exam(
     )
 
     if not attempt:
-        raise HTTPException(
-            status_code=400,
-            detail="No active homework attempt to finish"
+        return already_submitted(
+            db, StudentExamNaplanNumeracyHomework, student.id,
+            "No active homework attempt to finish"
         )
 
     # --------------------------------------------------
@@ -121973,6 +121954,10 @@ def finish_thinking_skills_exam(
         "completed_at": attempt.completed_at
     })
 
+    # An exam that has been handed in keeps its first score.
+    if attempt.completed_at is not None:
+        return {"status": "completed", "exam_attempt_id": attempt.id}
+
     # --------------------------------------------------
     # 3️⃣ Load exam definition
     # --------------------------------------------------
@@ -122367,6 +122352,10 @@ def submit_homework_oc_thinking_skills(
         "completed_at": attempt.completed_at
     })
 
+    # An exam that has been handed in keeps its first score.
+    if attempt.completed_at is not None:
+        return {"status": "completed", "exam_attempt_id": attempt.id}
+
     # --------------------------------------------------
     # 3️⃣ Load homework exam definition
     # --------------------------------------------------
@@ -122457,18 +122446,6 @@ def submit_homework_oc_thinking_skills(
 
     # --------------------------------------------------
     # 6️⃣ (Optional) Admin snapshot
-    # --------------------------------------------------
-    try:
-        copy_to_admin_snapshot_oc_thinking_skills(
-            db,
-            attempt.id
-        )
-        db.commit()
-    except Exception as e:
-        print("⚠️ Snapshot skipped:", repr(e))
-
-    # --------------------------------------------------
-    # 7️⃣ Create OC homework admin report
     # --------------------------------------------------
     center_code = student.center_code
 
@@ -123211,6 +123188,10 @@ def finish_oc_thinking_skills_exam(
         "started_at": attempt.started_at,
         "completed_at": attempt.completed_at
     })
+
+    # An exam that has been handed in keeps its first score.
+    if attempt.completed_at is not None:
+        return {"status": "completed", "exam_attempt_id": attempt.id}
 
     # --------------------------------------------------
     # 3️⃣ Load exam definition
