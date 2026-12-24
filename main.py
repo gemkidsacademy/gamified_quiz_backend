@@ -9297,6 +9297,12 @@ health_monitor = health_dashboard.HealthMonitor(
             name: lambda hosts=hosts: health_dashboard.check_website(hosts)
             for name, hosts in health_dashboard.WEBSITES.items()
         },
+        # Its firewall can turn this server away while the site is fine.
+        "Main website": lambda: health_dashboard.check_website(
+            health_dashboard.WEBSITES["Main website"],
+            answers_elsewhere=lambda: health_dashboard.check_wordpress(
+                student_wins.wordpress_client_from_env())["status"] == health_dashboard.OK,
+        ),
     },
 )
 

@@ -77,14 +77,14 @@ def test_software_status(version, status):
 
 # --- services ---------------------------------------------------------------
 
-def reply(status=200, body=None):
-    return SimpleNamespace(status_code=status, json=lambda: body or {})
+def reply(status=200, body=None, text=""):
+    return SimpleNamespace(status_code=status, json=lambda: body or {}, text=text)
 
 
 @pytest.mark.parametrize("code,left,status", [
     (200, 60, OK), (200, 10, WARNING), (200, 2, CRITICAL), (503, 60, CRITICAL)])
 def test_website_status(code, left, status):
-    result = hd.check_website(["a.test"], lambda url: reply(code), lambda host: left)
+    result = hd.check_website(["a.test"], lambda url: reply(code), lambda host: left, pause=0)
     assert result["status"] == status
 
 
@@ -100,6 +100,28 @@ def test_website_gets_a_second_try():
     assert hd.check_website(["a.test"], get, lambda host: 60, pause=0)["status"] == OK
     answers[:] = [ConnectionError(), ConnectionError()]
     assert hd.check_website(["a.test"], get, lambda host: 60, pause=0)["status"] == CRITICAL
+
+
+WORDFENCE = "<p>Your access to this site has been limited by the site owner</p>"
+
+
+@pytest.mark.parametrize("answer,elsewhere,status,words", [
+    (reply(503, text=WORDFENCE), None, WARNING, "Wordfence"),
+    (reply(503), lambda: True, WARNING, "is up"),
+    (reply(503), lambda: False, CRITICAL, "error 503"),
+    (reply(503), None, CRITICAL, "error 503"),
+    (reply(500, text="wordfence.css"), lambda: False, CRITICAL, "error 500"),
+])
+def test_a_site_that_only_turns_this_server_away_is_not_down(answer, elsewhere, status, words):
+    result = hd.check_website(["a.test"], lambda url: answer, lambda host: 60, pause=0,
+                              answers_elsewhere=elsewhere)
+    assert result["status"] == status and words in result["detail"]
+
+
+def test_a_passing_server_error_is_not_reported():
+    answers = [reply(502), reply()]
+    result = hd.check_website(["a.test"], lambda url: answers.pop(0), lambda host: 60, pause=0)
+    assert result["status"] == OK
 
 
 @pytest.mark.parametrize("scopes,credits,status", [
