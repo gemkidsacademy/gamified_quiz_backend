@@ -9,6 +9,7 @@ Emails are off until a super admin turns them on from the page.
 """
 import html
 import json
+import os
 import socket
 import ssl
 import threading
@@ -20,6 +21,7 @@ from pydantic import BaseModel
 from sqlalchemy import Boolean, Column, DateTime, Integer, String, Text, text
 from sqlalchemy.orm import declarative_base
 
+import quiz_generator
 import switch_off_dates as dates
 from service_health import CRITICAL, OFF, OK, WARNING, backend_report, finding, run_together
 
@@ -261,6 +263,50 @@ def check_quiz_runs(failed_centres):
     return finding(OK, "No failed runs.")
 
 
+def ask_claude_one_word(model):
+    import anthropic
+
+    anthropic.Anthropic(timeout=20, max_retries=1).messages.create(
+        model=model, max_tokens=200, output_config={"effort": "low"},
+        messages=[{"role": "user", "content": "Reply with the word OK."}],
+    )
+
+
+def check_quiz_writer(ask=ask_claude_one_word, environ=os.environ):
+    """Which AI writes the quizzes, and whether Claude's key works.
+
+    OpenAI steps in whenever Claude fails, so nothing here is more than a
+    warning. OpenAI's own key is checked under "OpenAI account".
+    """
+    backup = quiz_generator.OPENAI_MODELS[0]
+    if not environ.get("ANTHROPIC_API_KEY"):
+        return finding(OK, f"OpenAI ({backup}) writes the quizzes. Claude is not set up: "
+                       "there is no ANTHROPIC_API_KEY in Railway.")
+    model = quiz_generator.CLAUDE_MODELS[0]
+    try:
+        ask(model)
+    except Exception as error:
+        kind = type(error).__name__
+        words = str(error).lower()  # only searched, never shown
+        if (getattr(error, "status_code", None) == 402 or "credit balance" in words
+                or "usage limit" in words):
+            problem = "the Anthropic account is out of credit or at its spending limit"
+            action = "Add credit or raise the limit in the Claude Console's billing page."
+        elif kind in ("AuthenticationError", "PermissionDeniedError"):
+            problem = "Anthropic refused Gem AI's key"
+            action = "Check ANTHROPIC_API_KEY in Railway."
+        elif kind == "NotFoundError":
+            problem = f"Anthropic doesn't offer {model} to this account"
+            action = "The model needs to be changed in the code."
+        else:
+            problem = f"Claude didn't answer a test question ({kind})"
+            action = "Check status.claude.com, then check again."
+        return finding(WARNING, f"OpenAI ({backup}) writes the quizzes for now, because "
+                       f"{problem}.", action)
+    return finding(OK, f"Claude ({model}) writes the quizzes, and its key works. "
+                   f"OpenAI ({backup}) is the backup.")
+
+
 def ask_chatbot(token, get=_get):
     """The chatbot backend's own report, or None if it gives none."""
     if not token:
@@ -325,6 +371,7 @@ def collect(sources, openai_dates, today):
         ("wordpress", "WordPress login", "Student wins on the website"),
         ("meta", "Facebook and Instagram", "Social media posts"),
         ("quizzes", "Automatic quiz runs", "Weekly gamified quizzes"),
+        ("quiz-writer", "Quiz AI", "Writing and checking gamified quizzes"),
     ):
         checks.append(check(key, "services", name, used_for, found[key]))
 

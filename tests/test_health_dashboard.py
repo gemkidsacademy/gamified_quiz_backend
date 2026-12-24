@@ -152,7 +152,8 @@ def world():
             raise RuntimeError
         state.emails.append(email)
 
-    keys = ["main", "chatbot", "database", "sendgrid", "wordpress", "meta", "quizzes", *hd.WEBSITES]
+    keys = ["main", "chatbot", "database", "sendgrid", "wordpress", "meta", "quizzes",
+            "quiz-writer", *hd.WEBSITES]
     state.monitor = hd.HealthMonitor(
         sessionmaker(bind=engine), {key: source(key) for key in keys}, send,
         fetch_dates=lambda: state.page, now=lambda: state.now)
@@ -167,6 +168,51 @@ def world():
     state.anyone = TestClient(app)
     state.boss = TestClient(app, headers={"x-role": "SUPER_ADMIN", "x-email": "boss@example.com"})
     return state
+
+
+# --- which AI writes the quizzes ---------------------------------------------
+
+KEY = {"ANTHROPIC_API_KEY": "sk-ant-secret"}
+
+
+def failing(kind, words="", **extra):
+    def ask(model):
+        raise type(kind, (Exception,), extra)(f"{words} sk-ant-secret")
+    return ask
+
+
+def test_quiz_writer_without_a_claude_key_asks_nothing():
+    found = hd.check_quiz_writer(ask=failing("ShouldNotBeCalled"), environ={})
+    assert found["status"] == OK and found["detail"].startswith("OpenAI (gpt-")
+    assert "no ANTHROPIC_API_KEY" in found["detail"]
+
+
+def test_quiz_writer_with_a_working_claude_key():
+    asked = []
+    found = hd.check_quiz_writer(ask=asked.append, environ=KEY)
+    assert found["status"] == OK and "its key works" in found["detail"]
+    assert len(asked) == 1 and asked[0].startswith("claude-")
+
+
+@pytest.mark.parametrize("ask,words", [
+    (failing("AuthenticationError"), "refused Gem AI's key"),
+    (failing("BadRequestError", "Your credit balance is too low"), "out of credit"),
+    (failing("APIStatusError", status_code=402), "out of credit"),
+    (failing("NotFoundError"), "doesn't offer"),
+    (failing("APITimeoutError"), "didn't answer"),
+])
+def test_quiz_writer_warns_and_never_shows_the_key(ask, words):
+    found = hd.check_quiz_writer(ask=ask, environ=KEY)
+    assert found["status"] == WARNING and words in found["detail"]
+    assert "OpenAI" in found["detail"] and found["action"]
+    assert "secret" not in str(found)
+
+
+def test_quiz_writer_is_on_the_dashboard(world):
+    world.found["quiz-writer"] = lambda: hd.check_quiz_writer(ask=lambda model: None, environ=KEY)
+    shown = by_id(world.boss.post("/health-dashboard/check").json())["quiz-writer"]
+    assert shown["name"] == "Quiz AI" and shown["group"] == "services"
+    assert "Claude" in shown["detail"]
 
 
 def by_id(body):
