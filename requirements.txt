@@ -114,3 +114,8 @@ yarl==1.22.0
 zopfli==0.4.1
 zstandard==0.25.0
 boto3==1.45.5
+anthropic==2.25.0
+docstring_parser==0.18.0
+httpcore2==2.3.0
+httpx2==2.3.0
+truststore==0.10.5

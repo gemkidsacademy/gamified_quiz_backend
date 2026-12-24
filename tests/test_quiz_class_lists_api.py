@@ -2,13 +2,12 @@
 
 Runs the real app against PostgreSQL, like test_center_dates_api.py.
 """
-import json
 from datetime import date
-from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 
+from fake_quiz_ai import FakeAI, sums
 from test_center_dates_api import (  # noqa: F401  (fixtures)
     client, db, main, saturday_morning,
 )
@@ -117,16 +116,9 @@ def test_a_centre_without_a_term_gets_no_other_centres_classes(client, people): 
 def test_a_generated_quiz_belongs_to_the_admins_centre(
     client, main, db, people, saturday_morning, centre, day, week,  # noqa: F811
 ):
-    quiz = {"questions": [{
-        "question": "1 + 1?", "options": ["1", "2", "3", "4"], "answer": "2",
-    }]}
-    reply = SimpleNamespace(choices=[
-        SimpleNamespace(message=SimpleNamespace(content=json.dumps(quiz)))
-    ])
     headers = login(client, f"{centre}-admin")
     chosen = {"category": "Selective", "class_year": "Year 5", "class_day": day}
-    with mock.patch.object(main, "client") as openai:
-        openai.chat.completions.create.return_value = reply
+    with mock.patch.object(main, "client", FakeAI(sums(7))):
         response = client.post(
             "/admin/gamified/generate-quiz", headers=headers,
             json={**chosen, "topic": "Sums", "activity_type": "Riddle"},
