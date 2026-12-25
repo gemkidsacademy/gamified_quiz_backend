@@ -225,18 +225,20 @@ def test_setup_is_checked(world):
     assert world.on_page()["courses"] is None
 
 
-def test_who_may_do_what(world, client):
+def test_who_may_do_what(world, client, mode):
     world.open()
+    # With enforce, access_rules.py already turns families away from staff pages.
+    student = 403 if mode == "enforce" else 401
     stranger = portal_world.Visitor(client)
     amy = portal_world.student_login(client, portal_world.AMY)
-    for person in (stranger, amy, world.admin, world.boss):
-        person.get("/training/me", 401)
-    for person in (stranger, amy, world.teacher):
-        person.get("/training/centre", 401, center_code="SYD")
-        world.set_up(401, who=person)
-        person.get("/training/overview", 401)
-        person.post("/training/open", 401, open=False)
-        person.get("/training/modules/about", 401)
+    for person, refused in ((stranger, 401), (amy, student), (world.admin, 401), (world.boss, 401)):
+        person.get("/training/me", refused)
+    for person, refused in ((stranger, 401), (amy, student), (world.teacher, 401)):
+        person.get("/training/centre", refused, center_code="SYD")
+        world.set_up(refused, who=person)
+        person.get("/training/overview", refused)
+        person.post("/training/open", refused, open=False)
+        person.get("/training/modules/about", refused)
     world.admin.get("/training/centre", 403, center_code="MEL")
     world.set_up(403, teacher=world.vic_id)
     world.admin.get("/training/overview", 403)
