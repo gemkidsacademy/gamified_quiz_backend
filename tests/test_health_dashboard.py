@@ -392,3 +392,18 @@ def test_stays_off_when_the_test_email_fails(world):
     assert answer.status_code == 502 and "nothing was changed" in answer.json()["detail"]
     body = world.boss.get("/health-dashboard").json()
     assert body["email_alerts"] == {"on": False, "email": "boss@example.com"}
+
+
+def test_the_deleted_old_sites_are_not_checked_or_trusted():
+    """The old quiz, homework and leaderboard sites were deleted in Dec 2026."""
+    from pathlib import Path
+
+    main_py = (Path(__file__).parent.parent / "main.py").read_text(encoding="utf-8")
+    block = main_py.split("allow_origins=[", 1)[1].split("]", 1)[0]
+    checked = " ".join(host for hosts in hd.WEBSITES.values() for host in hosts)
+    for old in ("gamifiedquiz.", "homework.", "leaderboard."):
+        assert old + "gemkidsacademy" not in block
+        assert old not in checked
+    for kept in ("gemai", "exam", "chatbot"):
+        for ending in ("com.au", "com"):
+            assert f'"https://{kept}.gemkidsacademy.{ending}"' in block
