@@ -9452,6 +9452,38 @@ health_monitor = health_dashboard.HealthMonitor(
 app.include_router(health_dashboard.create_router(health_monitor, require_super_admin))
 app.include_router(up_check.create_router(engine))
 
+# ---------------------------
+# Teacher training (guides, quizzes, agreement and safety checks)
+# ---------------------------
+import training
+
+training.TrainingBase.metadata.create_all(bind=engine)
+
+
+def _classes_of_teachers(db, center_code):
+    """{teacher id: {(class name, year name), ...}} from the interview allocations."""
+    allocation = ParentTeacherInterviewTeacherAllocation
+    rows = db.query(allocation.teacher_id, Class.class_name, ClassYearExamModule.year_name).join(
+        Class, Class.id == allocation.class_id,
+    ).join(
+        ClassYearExamModule, ClassYearExamModule.id == allocation.class_year_id,
+    ).filter(allocation.center_code == center_code)
+    classes = {}
+    for teacher_id, class_name, year_name in rows:
+        classes.setdefault(teacher_id, set()).add((class_name, year_name))
+    return classes
+
+
+app.include_router(training.create_router(
+    session_factory=SessionLocal,
+    Teacher=CenterTeacher,
+    Centre=Center,
+    place_of=lambda centre: centre and centre_place(centre.time_zone, centre.address),
+    require_centre_admin=lambda request, db, center_code: require_centre_admin(request, db, center_code),
+    require_super_admin=require_super_admin,
+    classes_of=_classes_of_teachers,
+))
+
 scheduler.add_job(
     health_monitor.run_scheduled,
     trigger="cron",
