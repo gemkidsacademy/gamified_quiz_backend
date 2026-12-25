@@ -33,8 +33,9 @@ def test_a_quiz_made_by_hand_is_for_the_next_class(today, day, expected):
     assert quiz_dates.date_to_prepare(TERM, day, today) == expected
 
 
-def test_a_run_makes_the_quizzes_of_ticked_days_up_to_two_days_ahead():
-    ticked = SimpleNamespace(saturday=True, monday=True)
-    assert quiz_dates.dates_to_run(ticked, date(2026, 12, 19)) == [date(2026, 12, 19), date(2026, 12, 21)]
-    assert quiz_dates.dates_to_run(ticked, date(2026, 12, 17)) == [date(2026, 12, 19)]
-    assert quiz_dates.dates_to_run(ticked, date(2026, 12, 22)) == []
+def test_a_run_makes_the_quizzes_of_class_days_up_to_two_days_ahead():
+    days = ["Saturday", "Monday", None]
+    assert quiz_dates.dates_to_run(TERM, days, date(2026, 12, 19)) == [date(2026, 12, 19), date(2026, 12, 21)]
+    assert quiz_dates.dates_to_run(TERM, days, date(2026, 12, 17)) == [date(2026, 12, 19)]
+    assert quiz_dates.dates_to_run(TERM, days, date(2026, 12, 22)) == []
+    assert quiz_dates.dates_to_run(TERM, days, date(2027, 1, 28)) == []  # after the term

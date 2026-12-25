@@ -3,7 +3,7 @@
 Runs the real app against PostgreSQL, like test_center_dates_api.py.
 """
 import threading
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from unittest import mock
 
 import pytest
@@ -99,10 +99,17 @@ def test_finished_quizzes_stay_when_a_run_is_cut_short(main, db, term, saturday_
 def test_slow_quiz_writing_does_not_hold_up_the_other_centres(main, db):  # noqa: F811
     for centre in ("SYD", "MEL"):
         now = datetime.now(main.center_zone(db, centre))
-        days = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+        term = main.AcademicTerm(
+            center_code=centre, term_name="T", start_date=now.date(),
+            end_date=now.date() + timedelta(days=30), number_of_weeks=4, is_active=True)
+        db.add(term)
+        db.flush()
+        db.add(main.ClassConfiguration(
+            center_code=centre, term_id=term.id, term_name="T", category="oc",
+            class_year="Year 5", class_day=now.strftime("%A")))
         db.add(main.SchedulerConfiguration(
             center_code=centre, scheduler_enabled=True, run_time=now.time().replace(second=0),
-            timezone="Australia/Sydney", **dict.fromkeys(days, True),
+            timezone="Australia/Sydney",
         ))
     db.commit()
 

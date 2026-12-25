@@ -11,8 +11,6 @@ import pytest
 from fake_quiz_ai import FakeAI, sums
 from test_center_dates_api import at, client, db, main  # noqa: F401  (fixtures)
 
-DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
-
 
 @pytest.fixture(autouse=True)
 def no_claude_key(monkeypatch):
@@ -55,12 +53,12 @@ def on():
         patches.pop().stop()
 
 
-def scheduler_tick(main, db, day, ai=None, days=DAYS):  # noqa: F811
+def scheduler_tick(main, db, day, ai=None):  # noqa: F811
     """The minute the centre's scheduler is set to, on that day."""
     db.query(main.SchedulerConfiguration).delete()
     db.add(main.SchedulerConfiguration(
         center_code="SYD", scheduler_enabled=True, timezone="Australia/Sydney",
-        run_time=datetime(2026, 1, 1, 10, 0).time(), **{d: d in days for d in DAYS},
+        run_time=datetime(2026, 1, 1, 10, 0).time(),
     ))
     db.commit()
     moment = datetime(2026, 12, day - 1, 23, 0, tzinfo=timezone.utc)
@@ -85,13 +83,29 @@ def test_quizzes_are_made_two_days_before_the_class(main, db, term, on):  # noqa
     assert scheduler_tick(main, db, 24)[-1] == ("Saturday", 2)
 
 
-def test_only_ticked_class_days_get_quizzes(main, db, term, on):  # noqa: F811
-    on(19)
-    assert scheduler_tick(main, db, 19, days=("saturday",)) == [("Saturday", 1)]
+def test_class_days_come_from_the_class_list(client, main, db, term, on):  # noqa: F811
+    """Nobody ticks days: a class added to the list is enough."""
+    def last_log():
+        return db.query(main.SchedulerRunLog).filter_by(center_code="SYD").order_by(
+            main.SchedulerRunLog.id.desc()).first()
+
+    def shown():
+        return client.post("/scheduler/configuration/load", json={"center_code": "SYD"}).json()["class_days"]
+
     on(22)
-    scheduler_tick(main, db, 22, days=("saturday",))
-    assert db.query(main.SchedulerRunLog).order_by(main.SchedulerRunLog.id.desc()).filter_by(
-        center_code="SYD").first().status == "SKIPPED"
+    assert scheduler_tick(main, db, 22) == [] and last_log().status == "SKIPPED"
+    assert shown() == ["Monday", "Saturday"]
+    same = dict(center_code="SYD", term_id=term.id, term_name="Term 1", category="oc",
+                class_year="Year 6", class_day="Thursday")
+    db.add(main.ClassConfiguration(**same))
+    db.add(main.SessionTopic(**same, session=1, topic="Sums"))
+    db.commit()
+    assert scheduler_tick(main, db, 22) == [("Thursday", 1)]
+    assert shown() == ["Monday", "Thursday", "Saturday"]
+    db.query(main.AcademicTerm).update({"is_active": False})
+    db.commit()
+    scheduler_tick(main, db, 22)
+    assert last_log().message == "No active academic term." and shown() == []
 
 
 def test_a_quiz_that_failed_is_tried_again_the_next_day_and_then_left(main, db, term, on):  # noqa: F811

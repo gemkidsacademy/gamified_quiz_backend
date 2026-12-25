@@ -5,7 +5,7 @@ Quizzes are made LEAD_DAYS before the class so that the teacher has time to
 check them, and students can open them from the day of the class.
 """
 from datetime import date, timedelta
-from typing import List, Optional
+from typing import Iterable, List, Optional
 
 LEAD_DAYS = 2
 
@@ -35,9 +35,14 @@ def date_to_prepare(term, class_day: Optional[str], today: date) -> date:
     return today
 
 
-def dates_to_run(configuration, today: date) -> List[date]:
+def dates_to_run(term, class_days: Iterable[str], today: date) -> List[date]:
     """The class dates to make quizzes for in today's scheduler run, today
-    first. The ticked days are the days of the classes. Today and tomorrow are
-    there to retry quizzes that could not be made earlier."""
+    first. class_days are the weekdays of the centre's classes this term.
+    Today and tomorrow are there to retry quizzes that could not be made
+    earlier."""
+    wanted = {(day or "").strip().lower() for day in class_days}
     days = [today + timedelta(days=ahead) for ahead in range(LEAD_DAYS + 1)]
-    return [day for day in days if getattr(configuration, WEEKDAYS[day.weekday()], False)]
+    return [
+        day for day in days
+        if WEEKDAYS[day.weekday()] in wanted and term.start_date <= day <= term.end_date
+    ]

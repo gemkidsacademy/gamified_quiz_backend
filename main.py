@@ -1157,6 +1157,28 @@ def homework_support_scheduler_job(
 
 
 
+def quiz_class_days(db, center_code):
+    """The active term, and the weekdays of its classes in the centre's class
+    list (Monday first). The term is None if the centre has no active one."""
+    term = (
+        db.query(AcademicTerm)
+        .filter(AcademicTerm.center_code == center_code, AcademicTerm.is_active == True)
+        .first()
+    )
+    if not term:
+        return None, []
+    days = {
+        (day or "").strip().lower() for day, in
+        db.query(ClassConfiguration.class_day)
+        .filter(
+            ClassConfiguration.center_code == center_code,
+            ClassConfiguration.term_id == term.id,
+        )
+        .distinct()
+    }
+    return term, [day.title() for day in quiz_dates.WEEKDAYS if day in days]
+
+
 def quizzes_are_ready(db, center_code, class_date):
     """True when an earlier run left no quiz to make for that date."""
     return (
@@ -1361,17 +1383,20 @@ def scheduler_job():
             # Find the class days to make quizzes for
             # ------------------------------------
 
-            class_dates = quiz_dates.dates_to_run(configuration, local_now.date())
+            term, class_days = quiz_class_days(db, center.center_code)
+            class_dates = (
+                quiz_dates.dates_to_run(term, class_days, local_now.date()) if term else []
+            )
 
             if not class_dates:
 
-                print("No class day is ticked for today or the next days.")
+                print("No classes today or in the next days.")
                 print("Skipping center.")
 
                 run_log.status = "SKIPPED"
                 run_log.message = (
-                    f"No class day is ticked from {today.title()} "
-                    f"to {quiz_dates.LEAD_DAYS} days later."
+                    f"No classes from {today.title()} to {quiz_dates.LEAD_DAYS} days later."
+                    if term else "No active academic term."
                 )
                 run_log.run_completed_at = datetime.utcnow()
                 db.commit()
@@ -3323,6 +3348,8 @@ class SchedulerConfiguration(Base):
         nullable=False
     )
 
+    # Not used since quizzes follow the class list. Kept because the live
+    # table has these columns.
     monday = Column(
         Boolean,
         default=False
@@ -3378,20 +3405,6 @@ class SchedulerConfigurationRequest(BaseModel):
     run_time: str
 
     timezone: str
-
-    monday: bool
-
-    tuesday: bool
-
-    wednesday: bool
-
-    thursday: bool
-
-    friday: bool
-
-    saturday: bool
-
-    sunday: bool
 
 class ActivityTypeListRequest(BaseModel):
 
@@ -24148,20 +24161,6 @@ def save_scheduler_configuration(
 
         configuration.timezone = center_time_zone
 
-        configuration.monday = request.monday
-
-        configuration.tuesday = request.tuesday
-
-        configuration.wednesday = request.wednesday
-
-        configuration.thursday = request.thursday
-
-        configuration.friday = request.friday
-
-        configuration.saturday = request.saturday
-
-        configuration.sunday = request.sunday
-
         db.commit()
 
         db.refresh(configuration)
@@ -24179,20 +24178,6 @@ def save_scheduler_configuration(
         run_time=run_time,
 
         timezone=center_time_zone,
-
-        monday=request.monday,
-
-        tuesday=request.tuesday,
-
-        wednesday=request.wednesday,
-
-        thursday=request.thursday,
-
-        friday=request.friday,
-
-        saturday=request.saturday,
-
-        sunday=request.sunday,
 
     )
 
@@ -24212,6 +24197,9 @@ def load_scheduler_configuration(
 ):
     center_time_zone = get_center_time_zone(db, request.center_code)
 
+    # Read from the class list, so nobody has to tick them.
+    class_days = quiz_class_days(db, request.center_code)[1]
+
     configuration = (
 
         db.query(SchedulerConfiguration)
@@ -24228,12 +24216,15 @@ def load_scheduler_configuration(
 
         return {
             "center_time_zone": center_time_zone,
+            "class_days": class_days,
             "configuration": None
         }
 
     return {
 
         "center_time_zone": center_time_zone,
+
+        "class_days": class_days,
 
         "configuration": {
 
@@ -24242,20 +24233,6 @@ def load_scheduler_configuration(
             "run_time": configuration.run_time.strftime("%H:%M"),
 
             "timezone": center_time_zone,
-
-            "monday": configuration.monday,
-
-            "tuesday": configuration.tuesday,
-
-            "wednesday": configuration.wednesday,
-
-            "thursday": configuration.thursday,
-
-            "friday": configuration.friday,
-
-            "saturday": configuration.saturday,
-
-            "sunday": configuration.sunday,
 
         }
 

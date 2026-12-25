@@ -563,7 +563,8 @@ def test_scheduler_settings_take_the_timezone_of_the_centre(main, db, client, ce
     )
     # The page has always sent Australia/Sydney.
     unsaved = client.post("/scheduler/configuration/load", json={"center_code": centre}).json()
-    assert unsaved == {"center_time_zone": CENTRES[centre][0], "configuration": None}
+    assert unsaved == {
+        "center_time_zone": CENTRES[centre][0], "class_days": [], "configuration": None}
     for _ in range(2):  # create, then update
         response = client.post("/scheduler/configuration", json={
             "center_code": centre, "scheduler_enabled": True, "run_time": "18:00",
