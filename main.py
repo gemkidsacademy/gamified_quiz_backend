@@ -21175,102 +21175,50 @@ def get_gamified_categories(
         ]
     }
 
+# Guests take the quizzes of this centre.
+GUEST_QUIZ_CENTER = "MP001"
+
+
+def guest_quizzes(db):
+    """The newest quiz that has opened for each program and year, so that a
+    guest can play on any day, also between terms. Quizzes from before the
+    answers were checked are left out: their questions have no explanation."""
+    today = center_today(db, GUEST_QUIZ_CENTER)
+    rows = (
+        db.query(GeneratedGamifiedQuiz, AcademicTerm.start_date)
+        .join(AcademicTerm, AcademicTerm.id == GeneratedGamifiedQuiz.term_id)
+        .filter(GeneratedGamifiedQuiz.center_code == GUEST_QUIZ_CENTER)
+        .all()
+    )
+    newest = {}
+    for quiz, term_start in rows:
+        opened = quiz_dates.class_date(term_start, quiz.class_day, quiz.session)
+        questions = (quiz.quiz_json or {}).get("questions") or []
+        if (
+            not opened or opened > today
+            or not questions or any("explanation" not in q for q in questions)
+        ):
+            continue
+        key = (quiz.category.strip().lower(), quiz.class_year.strip().lower())
+        if key not in newest or (opened, quiz.id) > newest[key][0]:
+            newest[key] = ((opened, quiz.id), quiz)
+    return {key: quiz for key, (_, quiz) in newest.items()}
+
+
 @app.get("/guest/login-options")
 def guest_login_options(
     db: Session = Depends(get_db)
 ):
-
-    CENTER_CODE = "MP001"
-
-    # ------------------------------------
-    # Active Academic Term
-    # ------------------------------------
-
-    term = (
-        db.query(AcademicTerm)
-        .filter(
-            AcademicTerm.center_code == CENTER_CODE,
-            AcademicTerm.is_active == True,
-        )
-        .first()
+    """The programs and years a guest can take a quiz for."""
+    return sorted(
+        (
+            {"category": quiz.category, "class_year": quiz.class_year}
+            for quiz in guest_quizzes(db).values()
+        ),
+        key=lambda option: (option["category"], option["class_year"]),
     )
 
-    if not term:
-        raise HTTPException(
-            status_code=404,
-            detail="No active academic term found."
-        )
 
-    # ------------------------------------
-    # Current date at the centre
-    # ------------------------------------
-
-    now_at_center = center_now(db, CENTER_CODE)
-
-    today = now_at_center.date()
-
-    if today < term.start_date or today > term.end_date:
-
-        return []
-
-    days_since_start = (
-        today - term.start_date
-    ).days
-
-    current_session = (
-        days_since_start // 7
-    ) + 1
-
-    class_day = now_at_center.strftime("%A")
-
-    # ------------------------------------
-    # Load Today's Available Quizzes
-    # ------------------------------------
-
-    quizzes = (
-        db.query(GeneratedGamifiedQuiz)
-        .filter(
-            GeneratedGamifiedQuiz.center_code == CENTER_CODE,
-            GeneratedGamifiedQuiz.term_id == term.id,
-            GeneratedGamifiedQuiz.class_day == class_day,
-            GeneratedGamifiedQuiz.session == current_session,
-        )
-        .order_by(
-            GeneratedGamifiedQuiz.category,
-            GeneratedGamifiedQuiz.class_year,
-        )
-        .all()
-    )
-
-    # ------------------------------------
-    # Remove Duplicates
-    # ------------------------------------
-
-    seen = set()
-
-    results = []
-
-    for quiz in quizzes:
-
-        key = (
-            quiz.category,
-            quiz.class_year,
-        )
-
-        if key in seen:
-            continue
-
-        seen.add(key)
-
-        results.append({
-
-            "category": quiz.category,
-
-            "class_year": quiz.class_year,
-
-        })
-
-    return results
 @app.post("/guest/submit-quiz-answer")
 def guest_submit_quiz_answer(
     request: GuestSubmitQuizAnswerRequest,
@@ -21282,8 +21230,6 @@ def guest_submit_quiz_answer(
     print("==============================")
 
 
-    CENTER_CODE = "MP001"
-    
     contact = request.contact.strip()
 
     if "@" in contact:
@@ -21320,69 +21266,15 @@ def guest_submit_quiz_answer(
     print(f"Category   : {guest.category}")
     print(f"Class Year : {guest.class_year}")
 
-    # --------------------------------------------------
-    # Load Active Term
-    # --------------------------------------------------
-
-    term = (
-        db.query(AcademicTerm)
-        .filter(
-            AcademicTerm.center_code == CENTER_CODE,
-            AcademicTerm.is_active == True,
-        )
-        .first()
-    )
-
-    if not term:
-        raise HTTPException(
-            status_code=404,
-            detail="No active academic term."
-        )
-
-    now_at_center = center_now(db, CENTER_CODE)
-
-    today = now_at_center.date()
-
-    current_session = (
-        (today - term.start_date).days // 7
-    ) + 1
-
-    class_day = now_at_center.strftime("%A")
-
-    print(f"\nCurrent Session : {current_session}")
-    print(f"Class Day       : {class_day}")
-
-    # --------------------------------------------------
-    # Load Generated Quiz
-    # --------------------------------------------------
-
-    generated_quiz = (
-        db.query(GeneratedGamifiedQuiz)
-        .filter(
-            GeneratedGamifiedQuiz.center_code == CENTER_CODE,
-            GeneratedGamifiedQuiz.term_id == term.id,
-            GeneratedGamifiedQuiz.category == guest.category,
-            GeneratedGamifiedQuiz.class_year == guest.class_year,
-            GeneratedGamifiedQuiz.class_day == class_day,
-            GeneratedGamifiedQuiz.session == current_session,
-        )
-        .first()
-    )
-
-    if not generated_quiz:
-        raise HTTPException(
-            status_code=404,
-            detail="Generated quiz not found."
-        )
-
-    print("\nGenerated Quiz Loaded")
-
+    # The quiz the guest opened, even if a newer one has opened since.
     attempt = (
         db.query(GuestGamifiedQuizAttempt)
         .filter(
             GuestGamifiedQuizAttempt.contact == guest.contact,
-            GuestGamifiedQuizAttempt.generated_quiz_id == generated_quiz.id,
+            GuestGamifiedQuizAttempt.category == guest.category,
+            GuestGamifiedQuizAttempt.class_year == guest.class_year,
         )
+        .order_by(GuestGamifiedQuizAttempt.id.desc())
         .first()
     )
 
@@ -21391,6 +21283,8 @@ def guest_submit_quiz_answer(
             status_code=404,
             detail="Quiz attempt not found. Please fetch the quiz first."
         )
+
+    generated_quiz = db.get(GeneratedGamifiedQuiz, attempt.generated_quiz_id)
 
     reply = quiz_delivery.record_answer(
         attempt, generated_quiz.quiz_json, request.question_index, request.selected_option
@@ -21416,114 +21310,15 @@ def get_current_guest_quiz(
     if "@" in contact:
         contact = contact.lower()
 
-    # --------------------------------------------------
-    # Guest Centre
-    # --------------------------------------------------
-
-    CENTER_CODE = "MP001"
-
-    # --------------------------------------------------
-    # Load Active Academic Term
-    # --------------------------------------------------
-
-    term = (
-        db.query(AcademicTerm)
-        .filter(
-            AcademicTerm.center_code == CENTER_CODE,
-            AcademicTerm.is_active == True,
-        )
-        .first()
-    )
-
-    if not term:
-
-        raise HTTPException(
-            status_code=400,
-            detail="No active academic term found."
-        )
-
-    print("\nActive Academic Term")
-    print("--------------------------------")
-    print(f"Term ID    : {term.id}")
-    print(f"Term Name  : {term.term_name}")
-
-    # --------------------------------------------------
-    # Determine Current Session
-    # --------------------------------------------------
-
-    now_at_center = center_now(db, CENTER_CODE)
-
-    today = now_at_center.date()
-
-    if today < term.start_date or today > term.end_date:
-
-        raise HTTPException(
-            status_code=400,
-            detail="There is no active quiz today."
-        )
-
-    days_since_start = (today - term.start_date).days
-
-    current_session = (days_since_start // 7) + 1
-
-    if current_session < 1 or current_session > term.number_of_weeks:
-
-        raise HTTPException(
-            status_code=400,
-            detail="Current session is outside the academic term."
-        )
-
-    class_day = now_at_center.strftime("%A")
-
-    print("\nCurrent Session")
-    print("--------------------------------")
-    print(f"Today      : {today}")
-    print(f"Class Day  : {class_day}")
-    print(f"Session    : {current_session}")
-
-    # --------------------------------------------------
-    # Find Generated Quiz
-    # --------------------------------------------------
-
-    generated_quiz = (
-
-        db.query(GeneratedGamifiedQuiz)
-
-        .filter(
-
-            GeneratedGamifiedQuiz.center_code == CENTER_CODE,
-
-            GeneratedGamifiedQuiz.term_id == term.id,
-
-            GeneratedGamifiedQuiz.category == request.category,
-
-            GeneratedGamifiedQuiz.class_year == request.class_year,
-
-            GeneratedGamifiedQuiz.class_day == class_day,
-
-            GeneratedGamifiedQuiz.session == current_session,
-
-        )
-
-        .first()
-
+    generated_quiz = guest_quizzes(db).get(
+        (request.category.strip().lower(), request.class_year.strip().lower())
     )
 
     if not generated_quiz:
-
         raise HTTPException(
-
             status_code=404,
-
-            detail="No quiz has been generated for this class."
-
+            detail="There is no free quiz for this year right now."
         )
-
-    print("\nGenerated Quiz Found")
-    print("--------------------------------")
-    print(f"Quiz ID     : {generated_quiz.id}")
-    print(f"Topic       : {generated_quiz.topic}")
-    print(f"Activity    : {generated_quiz.activity_type}")
 
     # --------------------------------------------------
     # Existing Attempt
@@ -21574,17 +21369,17 @@ def get_current_guest_quiz(
 
             generated_quiz_id=generated_quiz.id,
 
-            center_code=CENTER_CODE,
+            center_code=generated_quiz.center_code,
 
             category=request.category,
 
             class_year=request.class_year,
 
-            class_day=class_day,
+            class_day=generated_quiz.class_day,
 
-            term_id=term.id,
+            term_id=generated_quiz.term_id,
 
-            session=current_session,
+            session=generated_quiz.session,
 
             current_score=0,
 
