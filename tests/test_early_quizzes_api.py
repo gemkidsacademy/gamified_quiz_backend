@@ -69,6 +69,7 @@ def scheduler_tick(main, db, day, ai=None):  # noqa: F811
         clock.now = lambda tz=None: moment.astimezone(tz)
         main.scheduler_job()
         for thread in set(threading.enumerate()) - before:
+            thread._started.wait(5)  # listed a moment before it can be joined
             thread.join(timeout=60)
     db.expire_all()
     return sorted((q.class_day, q.session) for q in db.query(main.GeneratedGamifiedQuiz))
