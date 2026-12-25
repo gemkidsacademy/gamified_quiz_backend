@@ -128,8 +128,8 @@ OPEN_TO_EVERYONE = {
     "POST /student-login", "POST /login-exam-module", "POST /login",
     "POST /send-otp", "POST /verify-otp", "POST /interview-booking/admin/login",
     "GET /guest/login-options", "POST /guest/send-otp",
-    "POST /guest/send-whatsapp-otp", "POST /guest/verify-otp",
-    "GET /",
+    "POST /guest/verify-otp",
+    "GET /", "GET /up",
 }
 
 

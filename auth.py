@@ -45,6 +45,8 @@ TOKEN_ISSUER = "gemkids"
 PUBLIC_PATHS = {
     "/",
     "/auth/audit",
+    # Opened by the outside monitor (see up_check.py)
+    "/up",
     # Logins and one-time codes
     "/student-login",
     "/login-exam-module",
@@ -55,7 +57,6 @@ PUBLIC_PATHS = {
     # Guest sign-up on the Gem AI portal
     "/guest/login-options",
     "/guest/send-otp",
-    "/guest/send-whatsapp-otp",
     "/guest/verify-otp",
 }
 
@@ -140,6 +141,11 @@ def _token_from_scope(scope) -> Optional[str]:
 
             return unquote(part[len("access_token="):]) or None
     return None
+
+
+def request_claims(request) -> Optional[dict]:
+    """The login claims a request carries, or None without a valid login."""
+    return decode_token(_token_from_scope(request.scope))
 
 
 def is_public(path: str) -> bool:

@@ -8,7 +8,9 @@ from unittest import mock
 
 import pytest
 
-from test_center_dates_api import db  # noqa: F401
+from test_center_dates_api import client, db, main  # noqa: F401
+from test_naplan_writing import naplan_reply
+from test_selective_writing import selective_reply
 from test_writing_marking import reply
 
 ESSAY = "It rained all day and we went out to play in it."
@@ -33,6 +35,13 @@ def says(text):
     return mock.Mock(output_text=text)
 
 
+def marks(program, score):
+    """The AI's reply that gives this score."""
+    if program == "naplan":
+        return naplan_reply(only=score)
+    return selective_reply(score) if program == "selective" else reply(score)
+
+
 def start(main, db, client, program):
     class_year, url = PROGRAMS[program]
     db.add(main.GeneratedExamWriting(
@@ -55,7 +64,7 @@ def submit(client, program, text=ESSAY, url="/api/exams/writing/submit"):
 @each_program
 def test_badly_formatted_marks_do_not_stop_a_submission(main, db, client, ai, program):
     start(main, db, client, program)
-    ai.side_effect = [says("```json\n" + reply(20, selective_readiness_band="?") + "\n```")]
+    ai.side_effect = [says("```json\n" + marks(program, 20) + "\n```")]
     assert submit(client, program)["writing_score"] == 20
 
     attempt = db.query(main.StudentExamWriting).one()
@@ -87,7 +96,7 @@ def test_essay_is_kept_and_can_be_marked_later(main, db, client, ai, program):
     sat = datetime(2026, 12, 10, 1, 0, tzinfo=timezone.utc)
     attempt.completed_at = sat
     db.commit()
-    ai.side_effect = [says(reply(18))]
+    ai.side_effect = [says(marks(program, 18))]
     assert submit(client, program, text="A different essay")["writing_score"] == 18
     assert ESSAY in ai.call_args.kwargs["input"]
     db.expire_all()
@@ -129,14 +138,30 @@ def test_homework_essay_is_not_given_zero_when_marking_fails(main, db, client, a
                          params={"student_id": "SYD_selective"})
     assert waiting.json()["detail"] == main.WRITING_NOT_MARKED
 
-    ai.side_effect = [says(reply(20))]
+    ai.side_effect = [says(selective_reply(20))]
     assert submit(client, "selective", url=url)["writing_score"] == 20
     db.expire_all()
     report = db.query(main.AdminHomeworkExamReportsWriting).one()
     assert (report.writing_score, report.score_percent) == (20, 80)
     assert db.query(main.AdminHomeworkExamResponseWriting).one().essay_text == ESSAY
     marks = db.query(main.StudentHomeworkWriting).one().report_json["categories"]
-    assert marks["ideas_content"]["score"] == 4
+    assert [(part["score"], part["max_score"]) for part in marks.values()] == [(15, 15), (5, 10)]
+
+
+def test_selective_essay_in_the_printed_report(main, db, client, ai):
+    start(main, db, client, "selective")
+    ai.side_effect = [says(selective_reply(18))]
+    submit(client, "selective")
+    attempt = db.query(main.StudentExamWriting).one()
+    report = main.build_writing_topic_report_by_attempt(attempt_id=attempt.id, db=db)
+    assert [(row["topic"], row["correct"], row["total_questions"])
+            for row in report["topic_breakdown"]] == [
+        ("Content, Form, Organisation and Style", 15, 15),
+        ("Sentences, Punctuation and Spelling", 3, 10)]
+    assert report["overall"]["score_percent"] == 72
+    # One part is the strength and the other the area to improve, never both.
+    assert [row["correct"] for row in report["top_strengths"]] == [15]
+    assert [row["correct"] for row in report["improvement_areas"]] == [3]
 
 
 # ------------------------------------------------------ selective readiness
@@ -172,7 +197,10 @@ def readiness(main, db, client, writing, others=80, earlier=()):
             overall_score=mark, readiness_band="x", school_guidance_level="x",
             created_at=sat))
     db.commit()
+    return view_readiness(main, client)
 
+
+def view_readiness(main, client):
     names = ("build_thinking_skills_topic_report", "build_mathematical_reasoning_topic_report",
              "build_reading_topic_report", "build_writing_topic_report_by_attempt")
     patches = [mock.patch.object(main, name, return_value={}) for name in names]
@@ -206,3 +234,22 @@ def test_comparison_finds_students_in_the_same_year(main, db, client):
     report = readiness(main, db, client, writing=20, earlier=[50] * 9)
     for subject in ("reading", "maths", "thinking", "writing"):
         assert report["benchmark_bands"][subject] == {"overall": "top_10", "gender": "top_10"}
+
+
+def test_profile_score_counts_the_four_tests_equally(main, db, client):
+    report = readiness(main, db, client, writing=10)  # 80, 80, 80 and 40
+    assert report["profile_score"] == 70
+
+    # A report made with the earlier weights keeps its score when it is opened.
+    db.query(main.SelectiveProfileReport).one().profile_score = 74
+    db.commit()
+    assert view_readiness(main, client)["profile_score"] == 74
+
+
+def test_homework_profile_score_counts_the_four_tests_equally(main, db):
+    student = db.query(main.Student).filter_by(student_id="SYD_selective").one()
+    components = {"reading": 80, "mathematical_reasoning": 80, "thinking_skills": 80,
+                  "writing": {"score_percent": 40}}
+    metrics = main.sync_selective_homework_profile_report_record(
+        db, student, datetime(2026, 12, 10).date(), components, 70, "x")
+    assert metrics["profile_score"] == 70

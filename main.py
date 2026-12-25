@@ -1,14 +1,22 @@
 # main.py (new feature branch)
-from fastapi import FastAPI, HTTPException, Depends, Response, Query, Path, File, UploadFile, Body, Request    
+from fastapi import FastAPI, HTTPException, Depends, Response, Query, Path, File, UploadFile, Body, Form, Request    
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from passlib.context import CryptContext     
 import uvicorn       
 import os
-from twilio.rest import Client
 import time
 from datetime import datetime, timedelta, time as datetime_time
 from zoneinfo import ZoneInfo
+import threading
+
+import html
+
+import quiz_dates
+import academy_bookings
+from session_topics import TopicsFileError, read_topics
+import quiz_delivery
+import quiz_generator
 from academy_time import (
     DEFAULT_TIMEZONE,
     interview_has_started,
@@ -19,11 +27,19 @@ from academy_time import (
     sql_local_date,
     to_local,
 )
+import exam_explanations
+from exam_answers import hide_answers, reading_label, reading_topic
+import exam_scores
+import naplan_writing
+import selective_profile
+import selective_writing
 import naplan_marking
 from writing_marking import (
     JSON_FORMAT as WRITING_JSON_FORMAT,
     MarkingError,
     mark_writing,
+    category_marks as writing_category_marks,
+    max_score as writing_max_score,
     writing_percent as get_writing_percent,
 )
 
@@ -40,6 +56,25 @@ def get_center_time_zone(db, center_code):
         .first()
     )
     return (center.time_zone if center and center.time_zone else DEFAULT_TIMEZONE)
+
+
+def place_for_centre(db, center_code):
+    """(country, state) of the centre that quizzes and questions are for, from
+    its time zone and address. The one franchise location is the backup for a
+    centre that isn't known."""
+    center = (
+        db.query(Center)
+        .filter(
+            func.upper(func.trim(Center.center_code))
+            == (center_code or "").strip().upper()
+        )
+        .first()
+    )
+    place = center and centre_place(center.time_zone, center.address)
+    if place:
+        return place
+    row = db.query(FranchiseLocation).first()
+    return (row.country, row.state) if row else ("Australia", "")
 
 
 def get_student_time_zone(db, student_id):
@@ -74,7 +109,9 @@ from googleapiclient.errors import HttpError
 from google.cloud import storage
 
 from fastapi.middleware.cors import CORSMiddleware 
-from auth import AuthMiddleware, issue_token
+import ai_models
+from centre_place import centre_place, place_rule
+from auth import AuthMiddleware, issue_token, request_claims
 from pydantic import BaseModel, EmailStr, Field
 from dotenv import load_dotenv
 from werkzeug.security import generate_password_hash
@@ -147,7 +184,7 @@ pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 GLOBAL_IMAGE_MAP = {}
 
 # ---------------------------
-# Database Setup PGUSER,PGPASSWORD,PGHOST,PGPORT,PGDATABASE rewrite "" using PGPASSWORD=lgZmFsBTApVPJIyTegBttTLfdWnvccHj psql -h metro.proxy.rlwy.net -U postgres -p 31631 -d railway
+# Database Setup
 # ---------------------------
 DATABASE_URL = os.getenv("DATABASE_URL")
 # Confirm connection details
@@ -167,7 +204,7 @@ print("PGDATABASE:", os.environ.get("PGDATABASE"))
 if not DATABASE_URL:
     raise Exception("❌ DATABASE_URL must be explicitly set")
 
-print("✅ Connecting to DATABASE_URL:", DATABASE_URL)
+print("✅ DATABASE_URL is set")
 
 engine = create_engine(DATABASE_URL)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
@@ -381,14 +418,6 @@ print(
 )
 print("=============================================\n")
 
-#-------------------------------- for Twilio
-                          
-account_sid = os.getenv("TWILIO_ACCOUNT_SID")
-auth_token = os.getenv("TWILIO_AUTH_TOKEN")
-twilio_number = os.getenv("TWILIO_PHONE_NUMBER")
-
-
-client_twilio = Client(account_sid, auth_token)
 # Temporary in-memory OTP storage
 otp_store = {}
 user_vectorstores_initialized = {} 
@@ -399,6 +428,44 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+def require_super_admin(request: Request, db: Session = Depends(get_db)):
+    """Only a signed-in super admin may continue, whatever AUTH_MODE is.
+
+    The account is looked up each time, so deleting an admin also ends any
+    login they still have open.
+    """
+    claims = request_claims(request)
+    if not claims or claims.get("kind") != "admin":
+        raise HTTPException(status_code=401, detail="Please sign in again")
+    admin = db.query(AdminUser).filter(AdminUser.username == claims["sub"]).first()
+    if not admin:
+        raise HTTPException(status_code=401, detail="Please sign in again")
+    if admin.role != "SUPER_ADMIN":
+        raise HTTPException(status_code=403, detail="Only a super admin can do this")
+    return admin
+
+
+# The quiz pages worked only for this centre at first. It still answers for
+# anyone whose login does not say which centre they belong to.
+DEFAULT_QUIZ_CENTER = "MP001"
+
+
+def require_staff(http_request: Request):
+    """Only a signed-in admin or teacher may continue, whatever AUTH_MODE is."""
+    claims = request_claims(http_request) or {}
+    if claims.get("kind") not in ("admin", "teacher"):
+        raise HTTPException(status_code=401, detail="Please sign in again")
+
+
+def staff_quiz_center(http_request: Request) -> str:
+    """The centre of the signed-in admin or teacher."""
+    claims = request_claims(http_request) or {}
+    if claims.get("kind") in ("admin", "teacher") and claims.get("center_code"):
+        return claims["center_code"]
+    return DEFAULT_QUIZ_CENTER
+
 
 def send_parent_teacher_interview_reminder_email(
     to_email: str,
@@ -610,7 +677,7 @@ def parent_teacher_interview_reminder_scheduler_job(
             thirty_minutes_before_enabled = True
         else:
             one_day_before_enabled = settings.one_day_before_enabled
-            thirty_minutes_before_enabled = settings.thirty_minutes_before
+            thirty_minutes_before_enabled = settings.thirty_minutes_before_enabled
         
         # --------------------------------------------------
         # Convert booking date/time into center-local datetime
@@ -1092,6 +1159,79 @@ def homework_support_scheduler_job(
 
 
 
+def quiz_class_days(db, center_code):
+    """The active term, and the weekdays of its classes in the centre's class
+    list (Monday first). The term is None if the centre has no active one."""
+    term = (
+        db.query(AcademicTerm)
+        .filter(AcademicTerm.center_code == center_code, AcademicTerm.is_active == True)
+        .first()
+    )
+    if not term:
+        return None, []
+    days = {
+        (day or "").strip().lower() for day, in
+        db.query(ClassConfiguration.class_day)
+        .filter(
+            ClassConfiguration.center_code == center_code,
+            ClassConfiguration.term_id == term.id,
+        )
+        .distinct()
+    }
+    return term, [day.title() for day in quiz_dates.WEEKDAYS if day in days]
+
+
+def quizzes_are_ready(db, center_code, class_date):
+    """True when an earlier run left no quiz to make for that date."""
+    return (
+        db.query(SchedulerRun)
+        .filter(
+            SchedulerRun.center_code == center_code,
+            SchedulerRun.run_date == class_date,
+            SchedulerRun.status == "success",
+            SchedulerRun.skipped_missing_topic == 0,
+        )
+        .first()
+        is not None
+    )
+
+
+def run_scheduled_quizzes(center_code, class_dates, run_log_id):
+    db = SessionLocal()
+
+    try:
+
+        try:
+            for class_date in class_dates:
+                if quizzes_are_ready(db, center_code, class_date):
+                    continue
+                generate_weekly_quizzes(
+                    center_code=center_code,
+                    db=db,
+                    run_date=class_date,
+                    scheduler_trigger="automatic",
+                )
+            status, message = "SUCCESS", "Scheduler completed successfully."
+
+        except Exception as e:
+
+            print(f"Quiz generation failed for {center_code}")
+            print(e)
+
+            db.rollback()
+            status, message = "FAILED", str(e)
+
+        run_log = db.get(SchedulerRunLog, run_log_id)
+        run_log.status = status
+        run_log.message = message
+        run_log.run_completed_at = datetime.utcnow()
+        db.commit()
+
+    finally:
+
+        db.close()
+
+
 #running the scheduler for gamified quiz + homework booking + parent teacher interview 
 def scheduler_job():
     print("\n" + "=" * 70)
@@ -1191,11 +1331,16 @@ def scheduler_job():
             # Parent–Teacher Interview reminders
             # ------------------------------------
             
-            parent_teacher_interview_reminder_scheduler_job(
-                center_code=center.center_code,
-                local_now=local_now,
-                db=db
-            )
+            # A reminder that can't be sent must not stop the quizzes below.
+            try:
+                parent_teacher_interview_reminder_scheduler_job(
+                    center_code=center.center_code,
+                    local_now=local_now,
+                    db=db
+                )
+            except Exception as e:
+                print(f"Interview reminders failed for {center.center_code}: {e}")
+                db.rollback()
 
 
             # ------------------------------------
@@ -1237,19 +1382,23 @@ def scheduler_job():
 
                 continue
             # ------------------------------------
-            # Check if today is enabled
+            # Find the class days to make quizzes for
             # ------------------------------------
 
-            run_today = getattr(configuration, today, False)
+            term, class_days = quiz_class_days(db, center.center_code)
+            class_dates = (
+                quiz_dates.dates_to_run(term, class_days, local_now.date()) if term else []
+            )
 
-            if not run_today:
+            if not class_dates:
 
-                print(f"Scheduler is not configured to run on {today.title()}.")
+                print("No classes today or in the next days.")
                 print("Skipping center.")
 
                 run_log.status = "SKIPPED"
                 run_log.message = (
-                    f"Scheduler is not configured to run on {today.title()}."
+                    f"No classes from {today.title()} to {quiz_dates.LEAD_DAYS} days later."
+                    if term else "No active academic term."
                 )
                 run_log.run_completed_at = datetime.utcnow()
                 db.commit()
@@ -1261,32 +1410,16 @@ def scheduler_job():
             # ------------------------------------
 
             print("Scheduler is enabled.")
-            print(f"{today.title()} is a scheduled run day.")
+            print(f"Class dates: {class_dates}")
             print("Running quiz generation...")
 
-            try:
-
-                generate_weekly_quizzes(
-                    center_code=center.center_code,
-                    db=db,
-                    run_date=local_now.date(),
-                    scheduler_trigger="automatic",
-                )
-
-                run_log.status = "SUCCESS"
-                run_log.message = "Scheduler completed successfully."
-                run_log.run_completed_at = datetime.utcnow()
-                db.commit()
-
-            except Exception as e:
-
-                print(f"Quiz generation failed for {center.center_code}")
-                print(e)
-
-                run_log.status = "FAILED"
-                run_log.message = str(e)
-                run_log.run_completed_at = datetime.utcnow()
-                db.commit()
+            # Writing and checking a day's quizzes takes minutes. On this loop it
+            # would delay the next centre past the minute it is waiting for.
+            threading.Thread(
+                target=run_scheduled_quizzes,
+                args=(center.center_code, class_dates, run_log.id),
+                daemon=True,
+            ).start()
 
     except Exception as e:
 
@@ -2656,9 +2789,9 @@ class GuestOTPRequest(BaseModel):
 
     full_name: str
 
-    contact_method: str      # "email" or "whatsapp"
+    contact_method: str      # always "email"
 
-    contact: str             # email address or phone number
+    contact: str             # email address
 
     category: str
 
@@ -3217,6 +3350,8 @@ class SchedulerConfiguration(Base):
         nullable=False
     )
 
+    # Not used since quizzes follow the class list. Kept because the live
+    # table has these columns.
     monday = Column(
         Boolean,
         default=False
@@ -3272,20 +3407,6 @@ class SchedulerConfigurationRequest(BaseModel):
     run_time: str
 
     timezone: str
-
-    monday: bool
-
-    tuesday: bool
-
-    wednesday: bool
-
-    thursday: bool
-
-    friday: bool
-
-    saturday: bool
-
-    sunday: bool
 
 class ActivityTypeListRequest(BaseModel):
 
@@ -3615,6 +3736,51 @@ class ClassConfiguration(Base):
         default=datetime.utcnow,
         onupdate=datetime.utcnow
     )
+
+class TeachingClass(Base):
+    """A class in a centre's Academy Bookings, and what its name means here.
+
+    Two classes of the same program, year and day stay apart. Classes that are
+    not weekly teaching classes are kept too, so nobody is asked about them
+    again, but their students are not.
+    """
+    __tablename__ = "teaching_classes"
+    __table_args__ = (
+        UniqueConstraint("center_code", "source_name", name="uq_teaching_class"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    center_code = Column(String, nullable=False, index=True)
+    source_name = Column(String, nullable=False)
+    is_weekly = Column(Boolean, nullable=False)
+    # Empty for a class without quizzes or booklets.
+    category = Column(String, nullable=True)
+    class_years = Column(JSONB, nullable=False, default=list)
+    class_days = Column(JSONB, nullable=False, default=list)
+    start_time = Column(Time, nullable=True)
+    end_time = Column(Time, nullable=True)
+    # The ClassConfiguration ids this class added, so clearing can undo them.
+    added_rows = Column(JSONB, nullable=False, default=list)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class ClassEnrolment(Base):
+    """A student in a teaching class. ended_on is set when they leave, so the
+    class's history stays."""
+    __tablename__ = "class_enrolments"
+
+    id = Column(Integer, primary_key=True, index=True)
+    class_id = Column(Integer, ForeignKey("teaching_classes.id"), nullable=False, index=True)
+    center_code = Column(String, nullable=False, index=True)
+    student_name = Column(String, nullable=False)
+    parent_email = Column(String, nullable=False)
+    grade = Column(String, nullable=True)
+    booked_on = Column(Date, nullable=True)
+    # Student.student_id, empty until the student has a Gem AI login.
+    student_id = Column(String, nullable=True, index=True)
+    started_on = Column(Date, nullable=False)
+    ended_on = Column(Date, nullable=True)
+
 
 class CreateClassConfigurationRequest(BaseModel):
     center_code: str
@@ -4181,6 +4347,17 @@ class CenterTeacher(Base):
         DateTime,
         default=datetime.utcnow
     )
+
+class DeletedCenterTeacher(Base):
+    """Names of deleted teachers, so that past interviews still show them.
+    It holds no login, and the id is the one the teacher had."""
+    __tablename__ = "deleted_center_teachers"
+
+    id = Column(Integer, primary_key=True, autoincrement=False)
+    full_name = Column(String, nullable=False)
+    center_code = Column(String, nullable=False)
+    deleted_at = Column(DateTime, default=datetime.utcnow)
+
 
 class QuestionUsage(Base):
     __tablename__ = "question_usage"
@@ -5421,26 +5598,28 @@ class StudentHomeworkResponseOCMathematicalReasoning(Base):
     
     homework_exam = relationship("HomeworkExamOCMathematicalReasoning")
 
-class ExplainReadingRequest(BaseModel):
-    question_text: str
-    options: Optional[Dict[str, str]] = {}
-    correct_answer: Any
+class ExplainExamQuestionRequest(BaseModel):
+    student_id: Optional[str] = None
+    program: Optional[str] = None      # selective, oc or naplan
+    subject: Optional[str] = None
+    # The question as the review page has it, whatever its type.
+    question: Dict[str, Any]
     passage: Optional[Any] = None
-class ExplainNaplanReadingRequest(BaseModel):
-    question_text: str
-    
-    options: Optional[Dict[str, str]] = Field(default_factory=dict)
 
-    # supports: "B", ["B"], {"0": "B"}
-    correct_answer: Union[str, List[str], Dict[str, str]]
 
-    # flexible but still structured
-    passage: Optional[Dict[str, Any]] = None 
+# What exam pages opened before the endpoint above send.
+class ExplainReadingRequest(BaseModel):
+    question_text: Optional[str] = None
+    options: Optional[Any] = None
+    correct_answer: Optional[Any] = None
+    passage: Optional[Any] = None
+
+
 class ExplainQuestionRequest(BaseModel):
-    question: list
-    options: dict
-    correct_answer: str
- 
+    question: Optional[list] = None
+    options: Optional[Any] = None
+    correct_answer: Optional[Any] = None
+
 #for naplan reading
 class StudentExamResultsReading(Base):
     __tablename__ = "student_exam_results_reading"
@@ -9025,19 +9204,11 @@ app.add_middleware(
     allow_origins=[
         "https://gemai.gemkidsacademy.com.au",
         "https://unified-parent-url.vercel.app",
-        "https://homework.gemkidsacademy.com.au",
-        "https://homework-support.vercel.app",
-        "https://gamified-quiz-delta.vercel.app",
         "https://chatbot.gemkidsacademy.com.au",
-        "https://gamifiedquiz.gemkidsacademy.com",
-        "https://leader-board-viewer-gamified-quiz.vercel.app",
-        "https://leaderboard.gemkidsacademy.com.au",
-        "https://gamifiedquiz.gemkidsacademy.com.au",
         "https://exam.gemkidsacademy.com.au",
         "https://exam.gemkidsacademy.com",
         "https://gemai.gemkidsacademy.com",
         "https://chatbot.gemkidsacademy.com",
-        "https://gamifiedquiz.gemkidsacademy.com",
         "https://exam-module-pink.vercel.app",
 
         # Local frontend development
@@ -9185,194 +9356,77 @@ scheduler.add_job(
     id="social_publish",
     replace_existing=True,
 )
+
+# ---------------------------
+# Health dashboard (super admins only): AI models, services, websites
+# ---------------------------
+import health_dashboard
+import up_check
+import service_health
+
+health_dashboard.HealthBase.metadata.create_all(bind=engine)
+
+
+def _centres_with_failed_quiz_runs():
+    """Centres whose most recent weekly quiz run (skipped days aside) failed."""
+    db = SessionLocal()
+    try:
+        latest = (
+            db.query(func.max(SchedulerRunLog.id))
+            .filter(SchedulerRunLog.status.in_(["SUCCESS", "FAILED"]))
+            .group_by(SchedulerRunLog.center_code)
+        )
+        failed = db.query(SchedulerRunLog.center_code).filter(
+            SchedulerRunLog.id.in_(latest), SchedulerRunLog.status == "FAILED"
+        )
+        return [center_code for (center_code,) in failed]
+    finally:
+        db.close()
+
+
+health_monitor = health_dashboard.HealthMonitor(
+    session_factory=SessionLocal,
+    send_email=_send_student_win_email,
+    sources={
+        "main": lambda: service_health.backend_report(client, gcs_client, BUCKET_NAME),
+        "chatbot": lambda: health_dashboard.ask_chatbot(issue_token("service", "health-dashboard")),
+        "database": lambda: health_dashboard.check_database(engine),
+        "sendgrid": lambda: health_dashboard.check_sendgrid(SENDGRID_API_KEY),
+        "wordpress": lambda: health_dashboard.check_wordpress(student_wins.wordpress_client_from_env()),
+        "meta": lambda: health_dashboard.check_meta(
+            social_media.meta_status(social_media.meta_token()) if social_media.meta_token() else None
+        ),
+        "quizzes": lambda: health_dashboard.check_quiz_runs(_centres_with_failed_quiz_runs()),
+        "quiz-writer": health_dashboard.check_quiz_writer,
+        **{
+            name: lambda hosts=hosts: health_dashboard.check_website(hosts)
+            for name, hosts in health_dashboard.WEBSITES.items()
+        },
+        # Its firewall can turn this server away while the site is fine.
+        "Main website": lambda: health_dashboard.check_website(
+            health_dashboard.WEBSITES["Main website"],
+            answers_elsewhere=lambda: health_dashboard.check_wordpress(
+                student_wins.wordpress_client_from_env())["status"] == health_dashboard.OK,
+        ),
+    },
+)
+
+app.include_router(health_dashboard.create_router(health_monitor, require_super_admin))
+app.include_router(up_check.create_router(engine))
+
+scheduler.add_job(
+    health_monitor.run_scheduled,
+    trigger="cron",
+    hour="*/6",
+    minute=23,
+    timezone="UTC",
+    id="health_check",
+    replace_existing=True,
+)
 # ---------------------------
 # In-memory OTP storage
 # ---------------------------
 otp_dict = {}
-# ---------------------------
-# Quiz Generation
-# ---------------------------
- 
-
- 
-def generate_quizzes():
-    print("\n==============================")
-    print("[SCHEDULER] Task Started: generate_quizzes()")
-    print("==============================")
-
-    db = SessionLocal()
-    try:
-        activities = db.query(Activity).all()
-        print(f"[DEBUG] Number of activities fetched: {len(activities)}")
-        if not activities:
-            print("[DEBUG] No activities found in DB. Task ending.")
-            return
-
-        for idx, activity in enumerate(activities, 1):
-            print(f"\n[DEBUG] Processing activity {idx}/{len(activities)}: {activity}")
-            print("[DEBUG] Activity object dict:", activity.__dict__)
-
-            # --- Extract activity values ---
-            raw_prompt = getattr(activity, "admin_prompt", "") or ""
-            class_name = getattr(activity, "class_name", "") or ""
-            topic_name = getattr(activity, "instructions", "") or ""
-            activity_type=getattr(activity,"score_logic","") or ""
-            print(f"[DEBUG] Extracted -> class_name: '{class_name}', topic_name: '{topic_name}'")
-            print(f"[DEBUG] Admin prompt:\n{raw_prompt}")
-            row = db.execute(select(FranchiseLocation)).scalar_one_or_none()
-            if row:
-               country = row.country
-               state = row.state
-               print(f"Country: {country}, State: {state}")
-            else:
-               print("No row found in FranchiseLocation table.")
-               country = "UnknownCountry"
-               state = "UnknownState"
-
-            # --- Compose strict system prompt (single triple quotes) ---
-            system_prompt = '''
-            You are an expert quiz-generating AI and a creative educator. Create a gamified quiz for {country} {state} {class_name} class students on the topic: {topic_name}. The activity type is: "{activity_type}".
-            
-            Follow these rules STRICTLY:
-            
-            1. Return ONLY a single valid JSON object. NO explanations, NO extra text.
-            2. Use standard double quotes " only.
-            3. JSON MUST follow this exact structure ONLY:
-            {{
-              "quiz_title": "Sample Quiz",
-              "instructions": "Answer all questions carefully",
-              "questions": [
-                {{"category": "{topic_name}", "prompt": "Question 1 here", "options": ["A","B","C","D"], "answer": "A"}},
-                {{"category": "{topic_name}", "prompt": "Question 2 here", "options": ["A","B","C","D"], "answer": "B"}},
-                {{"category": "{topic_name}", "prompt": "Question 3 here", "options": ["A","B","C","D"], "answer": "C"}},
-                {{"category": "{topic_name}", "prompt": "Question 4 here", "options": ["A","B","C","D"], "answer": "D"}},
-                {{"category": "{topic_name}", "prompt": "Question 5 here", "options": ["A","B","C","D"], "answer": "A"}}
-              ]
-            }}
-            
-            4. Each 'prompt' MUST contain only ONE clear question. Never include two questions in a single prompt.
-            5. Each question MUST have exactly 4 options tied ONLY to that question.
-            6. The 'answer' MUST match exactly one of the 4 options for that specific question.
-            7. ENFORCED ACTIVITY TYPE LOGIC: Apply the rules below depending on the activity type.
-               - If activity type is "Mini quiz":
-                   *Create a short multiple-choice quiz with a clear learning goal.*
-               - If activity type is "Single challenge question":
-                   *Create one challenging question focused on problem-solving or reasoning.*
-               - If activity type is "Story + question":
-                   *Provide a brief story followed by a related multiple-choice question.*
-               - If activity type is "Riddle":
-                   *Create a fun riddle with 4 options, the correct answer must be among them.*
-               - If activity type is "Image-based puzzle":
-                   *Describe a visual puzzle clearly in the prompt. Provide 4 options describing possible solutions. Answer must be one of the options.*
-               - If activity type is "Logic puzzle":
-                   *Present a reasoning problem requiring logical deduction. Include 4 options, one of which is correct.*
-               - If activity type is "Word scramble":
-                   *Present 5 scrambled words. Each prompt shows a scrambled word, provide 4 options (the correct word + 3 plausible distractors). The 'answer' must match the correct unscrambled word exactly.*
-               - If activity type is "Mini path-choice scenario":
-                   *Present a short scenario with a decision to make. Student selects the correct action from 4 options.*
-               - If activity type is "Word maze":
-                   *Create a vocabulary-based puzzle inspired by a 'maze' theme. 
-                    Each question presents a clue, 
-                    and the 4 options are possible words the student might 'choose' while navigating the maze. 
-                    The answer MUST be exactly one of the 4 options. 
-                    NO directional paths, NO grids, NO letters like A/B/C/D, NO maze drawings.*
-            
-            8. For ANY other activity type passed through {activity_type}:
-                   *Use the name to guide theme and creativity ONLY. DO NOT modify structure or rules.*
-            
-            9. Questions MUST be fun, clear, engaging, and age-appropriate for Year 5.
-            10. NEVER blend two questions together. NEVER ask "What is X? Is it Y?" inside the same prompt.
-            11. Admin prompt/context for this quiz: {raw_prompt}
-            '''.format(
-                country=country,
-                state=state,
-                class_name=class_name,
-                topic_name=topic_name,
-                activity_type=activity_type,
-                raw_prompt=raw_prompt
-            )
-
-
-
-            parsed_json = None
-            try:
-                response = client.chat.completions.create(
-                    model="gpt-4o-mini",
-                    messages=[{"role": "system", "content": system_prompt}],
-                    temperature=0.5
-                )
-                quiz_text = response.choices[0].message.content.strip()
-                print(f"[DEBUG] Raw GPT response for class '{class_name}':\n{quiz_text}")
-
-                # --- Direct JSON parsing (no regex) ---
-                parsed_json = json.loads(quiz_text)
-                print(f"[DEBUG] Successfully parsed JSON for class '{class_name}'")
-
-            except json.JSONDecodeError as e_json:
-                print(f"[ERROR] JSON parsing failed for class '{class_name}': {e_json}")
-            except Exception as e_ai:
-                print(f"[ERROR] AI call failed for class '{class_name}': {e_ai}")
-
-            # ---- FALLBACK QUIZ ----
-            if not parsed_json:
-                print(f"[DEBUG] Using fallback quiz for class '{class_name}'")
-                parsed_json = {
-                    "quiz_title": f"Fallback Quiz for {class_name}",
-                    "instructions": "This is a fallback quiz.",
-                    "questions": [
-                        {
-                            "category": "Math",
-                            "prompt": "What is 10 + 5?",
-                            "options": ["12", "15", "20", "25"],
-                            "answer": "15"
-                        },
-                        {
-                            "category": "Science",
-                            "prompt": "Which planet is closest to the Sun?",
-                            "options": ["Earth", "Mercury", "Venus", "Mars"],
-                            "answer": "Mercury"
-                        },
-                        {
-                            "category": "English",
-                            "prompt": "Plural of 'mouse'?","options": ["Mouses", "Mice", "Mouse", "Mices"],
-                            "answer": "Mice"
-                        }
-                    ]
-                }
-
-            # ---- SAVE QUIZ TO DB ----
-            try:
-                class_quiz = StudentQuiz(
-                    quiz_json=parsed_json,
-                    status="pending",
-                    created_at=datetime.now(timezone.utc),
-                    class_name=class_name,
-                    class_day=getattr(activity, "class_day", "")
-                )
-                db.add(class_quiz)
-                print(f"[DEBUG] Quiz added to DB for class '{class_name}'")
-            except Exception as e_db:
-                print(f"[ERROR] Failed to save quiz for class '{class_name}': {e_db}")
-
-        db.commit()
-        print("[SCHEDULER] Successfully generated quizzes for all classes.")
-
-    except Exception as e:
-        print("[FATAL ERROR] Scheduler crashed:", e)
-        db.rollback()
-
-    finally:
-        db.close()
-        print("[DEBUG] Database session closed.")
-
-
-# ---------------------------
-# APScheduler Setup (weekly run)---> old code
-# ---------------------------
-#scheduler = BackgroundScheduler()
-#scheduler.add_job(generate_quizzes, 'interval', weeks=1)
-
-#scheduler.start()
 
 # ---------------------------
 # Endpoints
@@ -9678,8 +9732,8 @@ async def parse_with_gpt(payload: dict, retries: int = 2):
     for attempt in range(retries + 1):
         
 
-        completion = await client_save_questions.chat.completions.create(
-            model="gpt-4o-mini",
+        completion = await ai_models.chat_async(
+            client_save_questions,
             temperature=0,
             response_format={
                 "type": "json_schema",
@@ -9703,7 +9757,7 @@ async def parse_with_gpt(payload: dict, retries: int = 2):
             ]
         )
 
-        raw = completion.choices[0].message.content
+        raw = ai_models.json_text(completion)
 
         
 
@@ -9884,8 +9938,8 @@ async def parse_with_gpt_numeracy_lc(payload: dict, retries: int = 2):
         print("=" * 80)
         print(serialized)
 
-        completion = await client_save_questions.chat.completions.create(
-            model="gpt-4o-mini",
+        completion = await ai_models.chat_async(
+            client_save_questions,
             temperature=0,
             top_p=1,
             response_format={
@@ -9916,7 +9970,7 @@ async def parse_with_gpt_numeracy_lc(payload: dict, retries: int = 2):
             ],
         )
 
-        raw = completion.choices[0].message.content
+        raw = ai_models.json_text(completion)
         print("\n" + "=" * 80)
         print("[GPT-NAPLAN] RAW GPT RESPONSE")
         print("=" * 80)
@@ -10137,14 +10191,6 @@ def extract_docx_text(file_bytes):
 
 from zoneinfo import ZoneInfo
 from zoneinfo import ZoneInfo
-def send_otp_sms(phone_number: str, otp: int):
-    message = client_twilio.messages.create(
-        body=f"Your OTP code is {otp}",
-        from_=twilio_number,
-        to=phone_number
-    )
-    print(f"Sent OTP, SID: {message.sid}")
-
 def sync_oc_homework_profile_report_record(
     db,
     student,
@@ -10933,7 +10979,7 @@ def get_manage_exam_students(
         print("================================================\n")
         raise
 
-@app.get("/gamified-quiz/manage")
+@app.get("/gamified-quiz/manage", dependencies=[Depends(require_staff)])
 def get_gamified_quiz_for_management(
     center_code: str,
     category: str,
@@ -10985,7 +11031,7 @@ def get_gamified_quiz_for_management(
     }
 
     
-@app.put("/gamified-quiz/{quiz_id}")
+@app.put("/gamified-quiz/{quiz_id}", dependencies=[Depends(require_staff)])
 def update_gamified_quiz(
     quiz_id: int,
     quiz_json: dict,
@@ -11018,7 +11064,7 @@ def update_gamified_quiz(
         "quiz_json": quiz.quiz_json
     }
 
-@app.get("/gamified-quiz/latest")
+@app.get("/gamified-quiz/latest", dependencies=[Depends(require_staff)])
 def get_latest_gamified_quiz(
     center_code: str,
     db: Session = Depends(get_db)
@@ -11114,6 +11160,270 @@ def test_parent_teacher_interview_reminder(
             detail=str(e)
         )    
 from datetime import date
+
+def interview_teacher_names(db, teacher_ids):
+    """Teacher names by id, including teachers deleted since."""
+    names = {}
+    for table in (DeletedCenterTeacher, CenterTeacher):
+        rows = db.query(table.id, table.full_name).filter(table.id.in_(set(teacher_ids)))
+        names.update({teacher_id: name for teacher_id, name in rows})
+    return names
+
+
+def upcoming_interview_allocations(db, center_code):
+    """Teacher allocations of events that are not over at the centre."""
+    return (
+        db.query(ParentTeacherInterviewTeacherAllocation)
+        .join(
+            ParentTeacherInterviewEvent,
+            ParentTeacherInterviewEvent.id
+            == ParentTeacherInterviewTeacherAllocation.event_id
+        )
+        .filter(
+            ParentTeacherInterviewTeacherAllocation.center_code == center_code,
+            ParentTeacherInterviewEvent.center_code == center_code,
+            ParentTeacherInterviewEvent.event_date >= center_today(db, center_code),
+        )
+        .order_by(ParentTeacherInterviewTeacherAllocation.id)
+    )
+
+
+def interview_class(student):
+    """What decides which teacher a student can meet."""
+    return (
+        student.center_code, student.class_name, student.student_year,
+        student.class_day, student.is_active,
+    )
+
+
+def place_student_for_interviews(db, student, only_event_id=None):
+    """Gives a new or moved student a teacher in every upcoming interview event
+    whose class is already allocated. Does not commit.
+
+    Where several teachers share the class, the one with the fewest students
+    gets this one. A student who has already booked is left as they are."""
+    db.flush()
+    placed = {
+        row.event_id: row
+        for row in db.query(ParentTeacherInterviewStudentAllocation)
+        .filter(ParentTeacherInterviewStudentAllocation.student_id == student.student_id)
+    }
+    booked_events = {
+        event_id for event_id, in db.query(ParentTeacherInterviewBooking.event_id).filter(
+            ParentTeacherInterviewBooking.student_id == student.student_id,
+            ParentTeacherInterviewBooking.booking_status == "BOOKED",
+        )
+    }
+    for event_id, row in placed.items():
+        if row.center_code != student.center_code and event_id not in booked_events:
+            db.delete(row)  # moved to another centre
+    allocations = upcoming_interview_allocations(db, student.center_code).all()
+    matching_ids = set()
+    if student.is_active:
+        matching_ids = {
+            allocation_id for allocation_id, in
+            db.query(ParentTeacherInterviewTeacherAllocation.id)
+            .join(Class, Class.id == ParentTeacherInterviewTeacherAllocation.class_id)
+            .join(
+                ClassYearExamModule,
+                ClassYearExamModule.id == ParentTeacherInterviewTeacherAllocation.class_year_id
+            )
+            .filter(
+                ParentTeacherInterviewTeacherAllocation.id.in_([a.id for a in allocations]),
+                Class.class_name == student.class_name,
+                ClassYearExamModule.year_name == student.student_year,
+                ParentTeacherInterviewTeacherAllocation.class_day == student.class_day,
+            )
+        }
+
+    choices = {}
+    for allocation in allocations:
+        choices.setdefault(allocation.event_id, []).append(allocation)
+    for event_id, event_allocations in choices.items():
+        if event_id in booked_events or only_event_id not in (None, event_id):
+            continue
+        current = placed.get(event_id)
+        if current and current.allocation_id in matching_ids:
+            continue
+        if current:
+            db.delete(current)
+            db.flush()
+        options = [a.id for a in event_allocations if a.id in matching_ids]
+        if not options:
+            continue
+        sizes = dict(
+            db.query(
+                ParentTeacherInterviewStudentAllocation.allocation_id,
+                func.count(ParentTeacherInterviewStudentAllocation.id),
+            )
+            .filter(ParentTeacherInterviewStudentAllocation.allocation_id.in_(options))
+            .group_by(ParentTeacherInterviewStudentAllocation.allocation_id)
+            .all()
+        )
+        db.add(ParentTeacherInterviewStudentAllocation(
+            center_code=student.center_code,
+            event_id=event_id,
+            allocation_id=min(options, key=lambda option: (sizes.get(option, 0), option)),
+            student_id=student.student_id,
+        ))
+    db.flush()
+
+
+def booked_interview_times(db, event_id, teacher_id, except_booking_ids=()):
+    """(start, end) of every interview the teacher has booked in the event."""
+    return [
+        (start, end) for start, end in
+        db.query(ParentTeacherInterviewSlot.start_time, ParentTeacherInterviewSlot.end_time)
+        .join(
+            ParentTeacherInterviewBooking,
+            ParentTeacherInterviewBooking.slot_id == ParentTeacherInterviewSlot.id
+        )
+        .filter(
+            ParentTeacherInterviewBooking.event_id == event_id,
+            ParentTeacherInterviewBooking.teacher_id == teacher_id,
+            ParentTeacherInterviewBooking.booking_status == "BOOKED",
+            ParentTeacherInterviewBooking.id.notin_(list(except_booking_ids)),
+        )
+    ]
+
+
+def interview_time_is_taken(start, end, booked_times):
+    return any(start < other_end and other_start < end for other_start, other_end in booked_times)
+
+
+def move_interview_bookings(db, event, student_ids, new_teacher):
+    """Moves the students' bookings in an upcoming event to new_teacher, at the
+    same times. Returns the moved bookings, for tell_parents_about_new_teacher
+    once the change is committed. Raises 409, with nothing changed, if the
+    teacher can't take one of the times."""
+    if event.event_date < center_today(db, event.center_code):
+        return []
+    rows = (
+        db.query(ParentTeacherInterviewBooking, ParentTeacherInterviewSlot)
+        .join(
+            ParentTeacherInterviewSlot,
+            ParentTeacherInterviewSlot.id == ParentTeacherInterviewBooking.slot_id
+        )
+        .filter(
+            ParentTeacherInterviewBooking.event_id == event.id,
+            ParentTeacherInterviewBooking.center_code == event.center_code,
+            ParentTeacherInterviewBooking.booking_status == "BOOKED",
+            ParentTeacherInterviewBooking.student_id.in_(list(student_ids)),
+            ParentTeacherInterviewBooking.teacher_id != new_teacher.id,
+        )
+        .order_by(ParentTeacherInterviewSlot.start_time)
+        .all()
+    )
+    # Interviews that have already been held stay with the teacher who held them.
+    now = center_now(db, event.center_code)
+    rows = [
+        (booking, slot) for booking, slot in rows
+        if not interview_has_started(event.event_date, slot.start_time, now)
+    ]
+    if not rows:
+        return []
+
+    availability = {
+        row.teacher_id: row
+        for row in db.query(ParentTeacherInterviewTeacherAvailability).filter(
+            ParentTeacherInterviewTeacherAvailability.event_id == event.id,
+            ParentTeacherInterviewTeacherAvailability.center_code == event.center_code,
+        )
+    }
+    hours = availability.get(new_teacher.id)
+    if hours and not hours.is_available:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"{new_teacher.full_name} is marked as not available for {event.name}. "
+                "Choose another teacher, or change their availability first."
+            )
+        )
+
+    taken = booked_interview_times(db, event.id, new_teacher.id)
+    clashes = []
+    for _, slot in rows:
+        outside = hours and (slot.start_time < hours.start_time or slot.end_time > hours.end_time)
+        if outside or interview_time_is_taken(slot.start_time, slot.end_time, taken):
+            clashes.append(slot.start_time.strftime("%H:%M"))
+        taken.append((slot.start_time, slot.end_time))
+    if clashes:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"{new_teacher.full_name} can't take the interviews already booked at "
+                f"{', '.join(clashes)}. Choose another teacher, or change their "
+                "availability first."
+            )
+        )
+
+    old_hours = availability.get(rows[0][0].teacher_id)
+    if not hours and old_hours:
+        # The new teacher steps into the same hours, so parents can still
+        # book and change times.
+        db.add(ParentTeacherInterviewTeacherAvailability(
+            center_code=event.center_code,
+            event_id=event.id,
+            teacher_id=new_teacher.id,
+            is_available=old_hours.is_available,
+            start_time=old_hours.start_time,
+            end_time=old_hours.end_time,
+            slot_duration_minutes=old_hours.slot_duration_minutes,
+            gap_minutes=old_hours.gap_minutes,
+        ))
+    for booking, slot in rows:
+        booking.teacher_id = new_teacher.id
+        slot.teacher_id = new_teacher.id
+    return [booking for booking, _ in rows]
+
+
+def tell_parents_about_new_teacher(db, event, bookings, teacher):
+    """Emails each parent who they will now meet. Returns how many were sent."""
+    sent = 0
+    for booking in bookings:
+        slot = db.get(ParentTeacherInterviewSlot, booking.slot_id)
+        student = db.query(Student).filter(Student.student_id == booking.student_id).first()
+        if not slot or not student:
+            continue
+        event_name, student_name, teacher_name = (
+            html.escape(text) for text in (event.name, student.name, teacher.full_name)
+        )
+        message = Mail(
+            from_email="noreply@gemkidsacademy.com.au",
+            to_emails=booking.parent_email,
+            subject=f"Parent–Teacher Interview: new teacher for {student.name}",
+            html_content=f"""
+                <p>Dear Parent,</p>
+                <p>
+                    Your interview for <strong>{student_name}</strong> will now be
+                    with <strong>{teacher_name}</strong>. The date and time stay the
+                    same, so you do not need to do anything.
+                </p>
+                <p>
+                    <strong>Event:</strong> {event_name}<br>
+                    <strong>Date:</strong> {event.event_date.strftime("%A, %d %B %Y")}<br>
+                    <strong>Time:</strong> {slot.start_time.strftime("%H:%M")} – {slot.end_time.strftime("%H:%M")}
+                </p>
+                <p>Kind regards,<br>Gem Kids Academy</p>
+            """,
+        )
+        message.reply_to = Email("do-not-reply@gemkidsacademy.com.au")
+        try:
+            SendGridAPIClient(SENDGRID_API_KEY).send(message)
+            sent += 1
+        except Exception as e:
+            print(f"[INTERVIEW] New teacher email failed for booking {booking.id}: {e}")
+    return sent
+
+
+def moved_bookings_message(moved, sent):
+    if not moved:
+        return ""
+    text = f" Interviews moved to the new teacher: {moved}. Parents emailed: {sent}."
+    if sent < moved:
+        text += " Please contact the other parents."
+    return text
+
 
 @app.get("/parent-teacher-interview/my-event")
 def get_parent_teacher_interview_event(
@@ -12500,25 +12810,11 @@ def change_parent_teacher_interview_booking(
             detail="The selected time does not match the teacher's slot duration."
         )
 
-    existing_booking = (
-        db.query(ParentTeacherInterviewBooking)
-        .join(
-            ParentTeacherInterviewSlot,
-            ParentTeacherInterviewSlot.id ==
-            ParentTeacherInterviewBooking.slot_id
-        )
-        .filter(
-            ParentTeacherInterviewBooking.center_code == center_code,
-            ParentTeacherInterviewBooking.event_id == booking.event_id,
-            ParentTeacherInterviewBooking.teacher_id == booking.teacher_id,
-            ParentTeacherInterviewBooking.id != booking.id,
-            ParentTeacherInterviewSlot.start_time == request.start_time,
-            ParentTeacherInterviewSlot.end_time == request.end_time
-        )
-        .first()
+    booked_times = booked_interview_times(
+        db, booking.event_id, booking.teacher_id, except_booking_ids=[booking.id]
     )
 
-    if existing_booking:
+    if interview_time_is_taken(request.start_time, request.end_time, booked_times):
         raise HTTPException(
             status_code=400,
             detail="This interview slot has already been booked."
@@ -13629,43 +13925,7 @@ def get_parent_teacher_interview_slots(
     # Get already booked times
     # ------------------------------------
 
-    booked_slots = (
-        db.query(
-            ParentTeacherInterviewSlot.start_time,
-            ParentTeacherInterviewSlot.end_time
-        )
-        .join(
-            ParentTeacherInterviewBooking,
-            ParentTeacherInterviewBooking.slot_id
-            == ParentTeacherInterviewSlot.id
-        )
-        .filter(
-            ParentTeacherInterviewSlot.center_code
-            == center_code,
-
-            ParentTeacherInterviewSlot.event_id
-            == event_id,
-
-            ParentTeacherInterviewSlot.teacher_id
-            == teacher_id
-        )
-        .all()
-    )
-
-    
-
-    
-    
-
-    booked_times = {
-        (
-            start_time,
-            end_time
-        )
-        for start_time, end_time in booked_slots
-    }
-
-    
+    booked_times = booked_interview_times(db, event_id, teacher_id)
 
     # ------------------------------------
     # Return only currently available times
@@ -13683,10 +13943,9 @@ def get_parent_teacher_interview_slots(
             "is_available": True
         }
         for slot in generated_slots
-        if (
-            slot["start_time"],
-            slot["end_time"]
-        ) not in booked_times
+        if not interview_time_is_taken(
+            slot["start_time"], slot["end_time"], booked_times
+        )
     ]
 
     
@@ -14013,24 +14272,9 @@ def create_parent_teacher_interview_booking(
     # Check whether this time is already booked
     # ------------------------------------
 
-    existing_slot_booking = (
-        db.query(ParentTeacherInterviewBooking)
-        .join(
-            ParentTeacherInterviewSlot,
-            ParentTeacherInterviewSlot.id ==
-            ParentTeacherInterviewBooking.slot_id
-        )
-        .filter(
-            ParentTeacherInterviewBooking.center_code == center_code,
-            ParentTeacherInterviewBooking.event_id == request.event_id,
-            ParentTeacherInterviewBooking.teacher_id == request.teacher_id,
-            ParentTeacherInterviewSlot.start_time == request.start_time,
-            ParentTeacherInterviewSlot.end_time == request.end_time
-        )
-        .first()
-    )
+    booked_times = booked_interview_times(db, request.event_id, request.teacher_id)
 
-    if existing_slot_booking:
+    if interview_time_is_taken(request.start_time, request.end_time, booked_times):
         raise HTTPException(
             status_code=400,
             detail="This interview slot has already been booked."
@@ -14107,7 +14351,6 @@ def get_parent_teacher_interview_bookings(
             ParentTeacherInterviewEvent.event_date.label("event_date"),
             ParentTeacherInterviewSlot.start_time.label("start_time"),
             ParentTeacherInterviewSlot.end_time.label("end_time"),
-            CenterTeacher.full_name.label("teacher_name"),
             Student.name.label("student_name"),
             Student.class_name.label("class_name"),
             Student.student_year.label("class_year")
@@ -14123,11 +14366,6 @@ def get_parent_teacher_interview_bookings(
             ParentTeacherInterviewBooking.slot_id
         )
         .join(
-            CenterTeacher,
-            CenterTeacher.id ==
-            ParentTeacherInterviewBooking.teacher_id
-        )
-        .join(
             Student,
             Student.student_id ==
             ParentTeacherInterviewBooking.student_id
@@ -14136,7 +14374,6 @@ def get_parent_teacher_interview_bookings(
             ParentTeacherInterviewBooking.center_code == center_code,
             ParentTeacherInterviewEvent.center_code == center_code,
             ParentTeacherInterviewSlot.center_code == center_code,
-            CenterTeacher.center_code == center_code,
             Student.center_code == center_code
         )
     )
@@ -14162,13 +14399,14 @@ def get_parent_teacher_interview_bookings(
 
     booked_slot_keys = set()
 
+    teacher_names = interview_teacher_names(db, [row[0].teacher_id for row in booked_rows])
+
     for (
         booking,
         event_name,
         event_date,
         start_time,
         end_time,
-        teacher_name,
         student_name,
         class_name,
         class_year
@@ -14188,7 +14426,7 @@ def get_parent_teacher_interview_bookings(
                 "start_time": start_time,
                 "end_time": end_time,
                 "teacher_id": booking.teacher_id,
-                "teacher_name": teacher_name,
+                "teacher_name": teacher_names.get(booking.teacher_id, "Former teacher"),
                 "student_id": booking.student_id,
                 "student_name": student_name,
                 "class_name": class_name,
@@ -14915,14 +15153,23 @@ def update_parent_teacher_interview_student_allocations(
                 )
             )
 
+        # A student who comes from another teacher brings their booking along.
+        event = db.get(ParentTeacherInterviewEvent, allocation.event_id)
+        teacher = db.get(CenterTeacher, allocation.teacher_id)
+        moved = []
+        if event and teacher:
+            moved = move_interview_bookings(db, event, requested_student_ids, teacher)
+
         db.commit()
 
     except Exception:
         db.rollback()
         raise
 
+    sent = tell_parents_about_new_teacher(db, event, moved, teacher)
+
     return {
-        "message": "Student allocations updated successfully",
+        "message": "Student allocations updated successfully." + moved_bookings_message(len(moved), sent),
         "allocation_id": allocation.id,
         "student_ids": requested_student_ids,
         "student_count": len(requested_student_ids),
@@ -15805,18 +16052,72 @@ def update_parent_teacher_interview_teacher_allocation(
             detail="This teacher is already allocated to this class and class year."
         )
 
-    # Update existing allocation
-    allocation.event_id = payload.event_id
-    allocation.teacher_id = payload.teacher_id
-    allocation.class_id = payload.class_id
-    allocation.class_year_id = payload.class_year_id
-    allocation.class_day = payload.class_day.strip() if payload.class_day else None
+    class_day = payload.class_day.strip() if payload.class_day else None
 
-    db.commit()
+    student_rows = (
+        db.query(ParentTeacherInterviewStudentAllocation)
+        .filter(ParentTeacherInterviewStudentAllocation.allocation_id == allocation.id)
+        .all()
+    )
+    student_ids = [row.student_id for row in student_rows]
+
+    class_changed = (
+        allocation.event_id, allocation.class_id, allocation.class_year_id, allocation.class_day
+    ) != (payload.event_id, payload.class_id, payload.class_year_id, class_day)
+
+    moved = []
+    try:
+        if class_changed:
+            booked = (
+                db.query(ParentTeacherInterviewBooking)
+                .filter(
+                    ParentTeacherInterviewBooking.event_id == allocation.event_id,
+                    ParentTeacherInterviewBooking.student_id.in_(student_ids),
+                    ParentTeacherInterviewBooking.booking_status == "BOOKED",
+                )
+                .first()
+            )
+            if booked:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Parents have already booked interviews for this class, so only "
+                        "the teacher can be changed. Add another allocation for the other class."
+                    )
+                )
+            for row in student_rows:
+                db.delete(row)
+        else:
+            moved = move_interview_bookings(db, event, student_ids, teacher)
+
+        allocation.event_id = payload.event_id
+        allocation.teacher_id = payload.teacher_id
+        allocation.class_id = payload.class_id
+        allocation.class_year_id = payload.class_year_id
+        allocation.class_day = class_day
+        db.flush()
+
+        if class_changed:
+            for student in db.query(Student).filter(
+                Student.center_code == center_code,
+                Student.class_name == class_record.class_name,
+                Student.student_year == class_year.year_name,
+                Student.class_day == class_day,
+                Student.is_active == True,
+            ).all():
+                place_student_for_interviews(db, student, only_event_id=event.id)
+
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
     db.refresh(allocation)
 
+    sent = tell_parents_about_new_teacher(db, event, moved, teacher)
+
     return {
-        "message": "Teacher allocation updated successfully.",
+        "message": "Teacher allocation updated successfully." + moved_bookings_message(len(moved), sent),
         "allocation_id": allocation.id
     }
 
@@ -16439,6 +16740,7 @@ def get_completed_parent_teacher_interview_bookings(
     )
 
     results = []
+    teacher_names = interview_teacher_names(db, [booking.teacher_id for booking in bookings])
 
     for booking in bookings:
 
@@ -16447,15 +16749,6 @@ def get_completed_parent_teacher_interview_bookings(
             .filter(
                 Student.student_id == booking.student_id,
                 Student.center_code == center_code,
-            )
-            .first()
-        )
-
-        teacher = (
-            db.query(CenterTeacher)
-            .filter(
-                CenterTeacher.id == booking.teacher_id,
-                CenterTeacher.center_code == center_code,
             )
             .first()
         )
@@ -16470,13 +16763,13 @@ def get_completed_parent_teacher_interview_bookings(
             .first()
         )
 
-        if not student or not teacher or not slot:
+        if not student or not slot:
             continue
 
         results.append(
             {
                 "booking_id": booking.id,
-                "teacher": teacher.full_name,
+                "teacher": teacher_names.get(booking.teacher_id, "Former teacher"),
                 "class_name": student.class_name,
                 "student": student.name,
                 "parent": booking.parent_email,
@@ -18950,8 +19243,8 @@ Return ONLY valid JSON in this exact format:
 }
 """
 
-        response = client.chat.completions.create(
-            model="gpt-4o-mini",
+        response = ai_models.chat(
+            client,
             messages=[
                 {
                     "role": "system",
@@ -18965,7 +19258,7 @@ Return ONLY valid JSON in this exact format:
             temperature=0.8,
         )
 
-        raw_content = response.choices[0].message.content.strip()
+        raw_content = ai_models.json_text(response)
 
         print("Raw GPT quote response:", raw_content)
 
@@ -20529,14 +20822,14 @@ def update_homework_automation(
 def generate_gamified_quiz(
     request: GenerateGamifiedQuizRequest,
     db: Session = Depends(get_db),
+    center_code: str = Depends(staff_quiz_center),
 ):
 
     print("\n==============================")
     print("GENERATE GAMIFIED QUIZ")
     print("==============================")
 
-    CENTER_CODE = "MP001"
-
+    print(f"Centre        : {center_code}")
     print(f"Category      : {request.category}")
     print(f"Class Year    : {request.class_year}")
     print(f"Class Day     : {request.class_day}")
@@ -20551,7 +20844,7 @@ def generate_gamified_quiz(
     term = (
         db.query(AcademicTerm)
         .filter(
-            AcademicTerm.center_code == CENTER_CODE,
+            AcademicTerm.center_code == center_code,
             AcademicTerm.is_active == True,
         )
         .first()
@@ -20569,10 +20862,12 @@ def generate_gamified_quiz(
     print(f"Term ID   : {term.id}")
     print(f"Term Name : {term.term_name}")
     # --------------------------------------------------
-    # Calculate Current Session
+    # Calculate the Session of the Class
     # --------------------------------------------------
 
-    today = center_today(db, CENTER_CODE)
+    today = quiz_dates.date_to_prepare(
+        term, request.class_day, center_today(db, center_code)
+    )
 
     days_since_start = (today - term.start_date).days
 
@@ -20600,68 +20895,7 @@ def generate_gamified_quiz(
     # Load Centre
     # --------------------------------------------------
 
-    row = db.execute(
-        select(FranchiseLocation)
-    ).scalar_one_or_none()
-
-    if row:
-        country = row.country
-        state = row.state
-    else:
-        country = "Australia"
-        state = ""
-
-    # --------------------------------------------------
-    # GPT Prompt
-    # --------------------------------------------------
-
-    system_prompt = f"""
-You are an expert quiz-generating AI and a creative educator.
-
-Create a gamified quiz for {country} {state}
-{request.class_year} students.
-
-Topic:
-{request.topic}
-
-Activity Type:
-{request.activity_type}
-
-Return ONLY a single valid JSON object.
-
-Do NOT wrap the JSON in markdown.
-Do NOT include ```json.
-Do NOT include explanations.
-Do NOT include text before or after the JSON.
-Structure:
-
-{{
-  "quiz_title":"...",
-  "instructions":"...",
-  "questions":[
-    {{
-      "category":"{request.topic}",
-      "prompt":"...",
-      "options":[
-        "...",
-        "...",
-        "...",
-        "..."
-      ],
-      "answer":"..."
-    }}
-  ]
-}}
-
-Rules:
-
-- Exactly 5 questions.
-- Each question has exactly 4 options.
-- Answer must exactly match one option.
-- Questions must be engaging.
-- Questions must suit the activity type.
-- Questions must suit {request.class_year}.
-"""
+    country, state = place_for_centre(db, center_code)
 
     # --------------------------------------------------
     # Generate Quiz
@@ -20669,103 +20903,23 @@ Rules:
 
     try:
 
-        response = client.chat.completions.create(
-
-            model="gpt-4o-mini",
-
-            messages=[
-                {
-                    "role": "system",
-                    "content": system_prompt,
-                }
-            ],
-
-            temperature=0.5,
-
+        quiz_json = quiz_generator.generate_quiz(
+            client,
+            topic=request.topic,
+            activity_type=request.activity_type,
+            category=request.category,
+            class_year=request.class_year,
+            country=country,
+            state=state,
         )
 
-        raw = response.choices[0].message.content.strip()
-
-        print("\nRaw GPT Response")
-        print("---------------------------")
-        print(raw)
-
-        quiz_json = json.loads(raw)
-        print("\n======================================")
-        print("STARTING AI QUALITY REVIEW")
-        print("======================================")
-        qa_prompt = f"""
-        You are an expert educational assessment reviewer.
-
-        Your job is to review the generated quiz.
-
-        Check ALL of the following:
-
-        1. Exactly FIVE questions.
-        2. Every question has FOUR options.
-        3. Exactly ONE objectively correct answer.
-        4. Verify that no other option could also be correct.
-        5. Verify mathematics.
-        6. Verify science facts.
-        7. Verify grammar.
-        8. Verify spelling.
-        9. Verify punctuation.
-        10. Verify that the answer exactly matches one option.
-        11. Verify there are no duplicate options.
-        12. Verify distractors are incorrect.
-        13. Verify the topic is correct.
-        14. Verify the activity type is reflected.
-
-        If any question has a problem,
-        rewrite ONLY that question.
-
-        Return ONLY valid JSON.
-        Return exactly the same JSON schema.
-
-        Quiz:
-
-        {json.dumps(quiz_json, indent=2)}
-        """
-        qa_response = client.chat.completions.create(
-
-            model="gpt-4o-mini",
-
-            messages=[
-                {
-                    "role": "system",
-                    "content": qa_prompt,
-                }
-            ],
-
-            temperature=0,
-        )
-        reviewed_quiz = qa_response.choices[0].message.content.strip()
-
-        print("\n========== QA REVIEW ==========")
-        print(reviewed_quiz)
-        print("================================")
-        if reviewed_quiz.startswith("```"):
-
-            reviewed_quiz = reviewed_quiz.split("```", 1)[1]
-
-            if reviewed_quiz.startswith("json"):
-                reviewed_quiz = reviewed_quiz[4:]
-
-            reviewed_quiz = reviewed_quiz.rsplit("```", 1)[0].strip()
-
-        try:
-            corrected_json = json.loads(reviewed_quiz)
-        except json.JSONDecodeError:
-            print("QA returned invalid JSON.")
-            corrected_json = quiz_json
-
-    except Exception as e:
+    except quiz_generator.QuizGenerationError as e:
 
         print(e)
 
         raise HTTPException(
             status_code=500,
-            detail="Quiz generation failed."
+            detail=f"Quiz generation failed, please try again. {e}."
         )
 
     # --------------------------------------------------
@@ -20778,7 +20932,7 @@ Rules:
 
         .filter(
 
-            GeneratedGamifiedQuiz.center_code == CENTER_CODE,
+            GeneratedGamifiedQuiz.center_code == center_code,
 
             GeneratedGamifiedQuiz.term_id == term.id,
 
@@ -20808,7 +20962,7 @@ Rules:
 
         existing.activity_type = request.activity_type
         existing.topic = request.topic
-        existing.quiz_json = corrected_json
+        existing.quiz_json = quiz_json
         existing.generated_at = datetime.utcnow()
 
     # --------------------------------------------------
@@ -20821,7 +20975,7 @@ Rules:
 
         new_quiz = GeneratedGamifiedQuiz(
 
-            center_code=CENTER_CODE,
+            center_code=center_code,
 
             term_id=term.id,
 
@@ -20839,7 +20993,7 @@ Rules:
 
             topic=request.topic,
 
-            quiz_json=corrected_json,
+            quiz_json=quiz_json,
 
             generated_at=datetime.utcnow(),
 
@@ -20864,9 +21018,8 @@ Rules:
 def get_gamified_class_days(
     request: GamifiedClassDayRequest,
     db: Session = Depends(get_db),
+    center_code: str = Depends(staff_quiz_center),
 ):
-
-    CENTER_CODE = "MP001"
 
     # ---------------------------------------
     # Active Academic Term
@@ -20875,7 +21028,7 @@ def get_gamified_class_days(
     term = (
         db.query(AcademicTerm)
         .filter(
-            AcademicTerm.center_code == CENTER_CODE,
+            AcademicTerm.center_code == center_code,
             AcademicTerm.is_active == True,
         )
         .first()
@@ -20894,7 +21047,7 @@ def get_gamified_class_days(
     class_days = (
         db.query(ClassConfiguration.class_day)
         .filter(
-            ClassConfiguration.center_code == CENTER_CODE,
+            ClassConfiguration.center_code == center_code,
             ClassConfiguration.term_id == term.id,
             ClassConfiguration.category == request.category,
             ClassConfiguration.class_year == request.class_year,
@@ -20924,9 +21077,8 @@ def get_gamified_class_days(
 )
 def get_gamified_sessions(
     db: Session = Depends(get_db),
+    center_code: str = Depends(staff_quiz_center),
 ):
-
-    CENTER_CODE = "MP001"
 
     # ---------------------------------------
     # Active Academic Term
@@ -20935,7 +21087,7 @@ def get_gamified_sessions(
     term = (
         db.query(AcademicTerm)
         .filter(
-            AcademicTerm.center_code == CENTER_CODE,
+            AcademicTerm.center_code == center_code,
             AcademicTerm.is_active == True,
         )
         .first()
@@ -20968,9 +21120,8 @@ def get_gamified_sessions(
 def get_gamified_class_years(
     request: GamifiedClassYearRequest,
     db: Session = Depends(get_db),
+    center_code: str = Depends(staff_quiz_center),
 ):
-
-    CENTER_CODE = "MP001"
 
     # ---------------------------------------
     # Active Academic Term
@@ -20979,7 +21130,7 @@ def get_gamified_class_years(
     term = (
         db.query(AcademicTerm)
         .filter(
-            AcademicTerm.center_code == CENTER_CODE,
+            AcademicTerm.center_code == center_code,
             AcademicTerm.is_active == True,
         )
         .first()
@@ -20998,7 +21149,7 @@ def get_gamified_class_years(
     class_years = (
         db.query(ClassConfiguration.class_year)
         .filter(
-            ClassConfiguration.center_code == CENTER_CODE,
+            ClassConfiguration.center_code == center_code,
             ClassConfiguration.term_id == term.id,
             ClassConfiguration.category == request.category,
         )
@@ -21021,9 +21172,8 @@ def get_gamified_class_years(
 @app.get("/admin/gamified/categories")
 def get_gamified_categories(
     db: Session = Depends(get_db),
+    center_code: str = Depends(staff_quiz_center),
 ):
-    CENTER_CODE = "MP001"
-
     # ---------------------------------------
     # Active Academic Term
     # ---------------------------------------
@@ -21031,7 +21181,7 @@ def get_gamified_categories(
     term = (
         db.query(AcademicTerm)
         .filter(
-            AcademicTerm.center_code == CENTER_CODE,
+            AcademicTerm.center_code == center_code,
             AcademicTerm.is_active == True,
         )
         .first()
@@ -21050,7 +21200,7 @@ def get_gamified_categories(
     categories = (
         db.query(ClassConfiguration.category)
         .filter(
-            ClassConfiguration.center_code == CENTER_CODE,
+            ClassConfiguration.center_code == center_code,
             ClassConfiguration.term_id == term.id,
         )
         .distinct()
@@ -21065,199 +21215,50 @@ def get_gamified_categories(
         ]
     }
 
-@app.post("/guest/send-whatsapp-otp")
-def guest_send_whatsapp_otp(
-    request: GuestOTPRequest,
-    db: Session = Depends(get_db)
-):
+# Guests take the quizzes of this centre.
+GUEST_QUIZ_CENTER = "MP001"
 
-    contact = request.contact.strip()
 
-    print(f"[DEBUG] Guest WhatsApp OTP request: {contact}")
+def guest_quizzes(db):
+    """The newest quiz that has opened for each program and year, so that a
+    guest can play on any day, also between terms. Quizzes from before the
+    answers were checked are left out: their questions have no explanation."""
+    today = center_today(db, GUEST_QUIZ_CENTER)
+    rows = (
+        db.query(GeneratedGamifiedQuiz, AcademicTerm.start_date)
+        .join(AcademicTerm, AcademicTerm.id == GeneratedGamifiedQuiz.term_id)
+        .filter(GeneratedGamifiedQuiz.center_code == GUEST_QUIZ_CENTER)
+        .all()
+    )
+    newest = {}
+    for quiz, term_start in rows:
+        opened = quiz_dates.class_date(term_start, quiz.class_day, quiz.session)
+        questions = (quiz.quiz_json or {}).get("questions") or []
+        if (
+            not opened or opened > today
+            or not questions or any("explanation" not in q for q in questions)
+        ):
+            continue
+        key = (quiz.category.strip().lower(), quiz.class_year.strip().lower())
+        if key not in newest or (opened, quiz.id) > newest[key][0]:
+            newest[key] = ((opened, quiz.id), quiz)
+    return {key: quiz for key, (_, quiz) in newest.items()}
 
-    # ------------------------------------
-    # Validate Request
-    # ------------------------------------
-
-    if not contact:
-        raise HTTPException(
-            status_code=400,
-            detail="WhatsApp number is required"
-        )
-
-    if not request.full_name.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Full name is required"
-        )
-
-    if not request.category.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Category is required"
-        )
-
-    if not request.class_year.strip():
-        raise HTTPException(
-            status_code=400,
-            detail="Class year is required"
-        )
-
-    # ------------------------------------
-    # Generate OTP
-    # ------------------------------------
-
-    otp = generate_otp()
-
-    print("[DEBUG] Generated guest OTP")
-
-    # ------------------------------------
-    # Store OTP
-    # ------------------------------------
-
-    otp_store[contact] = {
-
-        "otp": otp,
-
-        "expiry": time.time() + 300,
-
-        "contact_method": "whatsapp",
-
-        "contact": contact,
-
-        "full_name": request.full_name,
-
-        "category": request.category,
-
-        "class_year": request.class_year,
-
-    }
-
-    print(f"[DEBUG] Stored OTP for {contact}")
-
-    # ------------------------------------
-    # Send WhatsApp OTP
-    # ------------------------------------
-
-    try:
-
-        print(f"[DEBUG] Sending WhatsApp OTP to {contact}")
-
-        send_whatsapp_otp(contact, otp)
-
-        print(f"[INFO] WhatsApp OTP sent successfully to {contact}")
-
-    except Exception as e:
-
-        print(f"[ERROR] Failed sending WhatsApp OTP: {e}")
-
-        raise HTTPException(
-            status_code=500,
-            detail=f"Error sending WhatsApp OTP: {e}"
-        )
-
-    return {
-
-        "message": "OTP sent successfully"
-
-    }
 
 @app.get("/guest/login-options")
 def guest_login_options(
     db: Session = Depends(get_db)
 ):
-
-    CENTER_CODE = "MP001"
-
-    # ------------------------------------
-    # Active Academic Term
-    # ------------------------------------
-
-    term = (
-        db.query(AcademicTerm)
-        .filter(
-            AcademicTerm.center_code == CENTER_CODE,
-            AcademicTerm.is_active == True,
-        )
-        .first()
+    """The programs and years a guest can take a quiz for."""
+    return sorted(
+        (
+            {"category": quiz.category, "class_year": quiz.class_year}
+            for quiz in guest_quizzes(db).values()
+        ),
+        key=lambda option: (option["category"], option["class_year"]),
     )
 
-    if not term:
-        raise HTTPException(
-            status_code=404,
-            detail="No active academic term found."
-        )
 
-    # ------------------------------------
-    # Current date at the centre
-    # ------------------------------------
-
-    now_at_center = center_now(db, CENTER_CODE)
-
-    today = now_at_center.date()
-
-    if today < term.start_date or today > term.end_date:
-
-        return []
-
-    days_since_start = (
-        today - term.start_date
-    ).days
-
-    current_session = (
-        days_since_start // 7
-    ) + 1
-
-    class_day = now_at_center.strftime("%A")
-
-    # ------------------------------------
-    # Load Today's Available Quizzes
-    # ------------------------------------
-
-    quizzes = (
-        db.query(GeneratedGamifiedQuiz)
-        .filter(
-            GeneratedGamifiedQuiz.center_code == CENTER_CODE,
-            GeneratedGamifiedQuiz.term_id == term.id,
-            GeneratedGamifiedQuiz.class_day == class_day,
-            GeneratedGamifiedQuiz.session == current_session,
-        )
-        .order_by(
-            GeneratedGamifiedQuiz.category,
-            GeneratedGamifiedQuiz.class_year,
-        )
-        .all()
-    )
-
-    # ------------------------------------
-    # Remove Duplicates
-    # ------------------------------------
-
-    seen = set()
-
-    results = []
-
-    for quiz in quizzes:
-
-        key = (
-            quiz.category,
-            quiz.class_year,
-        )
-
-        if key in seen:
-            continue
-
-        seen.add(key)
-
-        results.append({
-
-            "category": quiz.category,
-
-            "class_year": quiz.class_year,
-
-        })
-
-    return results
 @app.post("/guest/submit-quiz-answer")
 def guest_submit_quiz_answer(
     request: GuestSubmitQuizAnswerRequest,
@@ -21269,8 +21270,6 @@ def guest_submit_quiz_answer(
     print("==============================")
 
 
-    CENTER_CODE = "MP001"
-    
     contact = request.contact.strip()
 
     if "@" in contact:
@@ -21307,103 +21306,15 @@ def guest_submit_quiz_answer(
     print(f"Category   : {guest.category}")
     print(f"Class Year : {guest.class_year}")
 
-    # --------------------------------------------------
-    # Load Active Term
-    # --------------------------------------------------
-
-    term = (
-        db.query(AcademicTerm)
-        .filter(
-            AcademicTerm.center_code == CENTER_CODE,
-            AcademicTerm.is_active == True,
-        )
-        .first()
-    )
-
-    if not term:
-        raise HTTPException(
-            status_code=404,
-            detail="No active academic term."
-        )
-
-    now_at_center = center_now(db, CENTER_CODE)
-
-    today = now_at_center.date()
-
-    current_session = (
-        (today - term.start_date).days // 7
-    ) + 1
-
-    class_day = now_at_center.strftime("%A")
-
-    print(f"\nCurrent Session : {current_session}")
-    print(f"Class Day       : {class_day}")
-
-    # --------------------------------------------------
-    # Load Generated Quiz
-    # --------------------------------------------------
-
-    generated_quiz = (
-        db.query(GeneratedGamifiedQuiz)
-        .filter(
-            GeneratedGamifiedQuiz.center_code == CENTER_CODE,
-            GeneratedGamifiedQuiz.term_id == term.id,
-            GeneratedGamifiedQuiz.category == guest.category,
-            GeneratedGamifiedQuiz.class_year == guest.class_year,
-            GeneratedGamifiedQuiz.class_day == class_day,
-            GeneratedGamifiedQuiz.session == current_session,
-        )
-        .first()
-    )
-
-    if not generated_quiz:
-        raise HTTPException(
-            status_code=404,
-            detail="Generated quiz not found."
-        )
-
-    print("\nGenerated Quiz Loaded")
-
-    questions = generated_quiz.quiz_json.get(
-        "questions",
-        []
-    )
-
-    if request.question_index >= len(questions):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid question index."
-        )
-
-    question = questions[request.question_index]
-
-    print("--------------------------------")
-    print(f"Prompt         : {question['prompt']}")
-    print(f"Correct Answer : {question['answer']}")
-
-    # --------------------------------------------------
-    # Validate Answer
-    # --------------------------------------------------
-
-    is_correct = (
-        request.selected_option.strip()
-        ==
-        question["answer"].strip()
-    )
-
-    print(f"Guest Answer : {request.selected_option}")
-    print(f"Correct      : {is_correct}")
-
-    # --------------------------------------------------
-    # Load Existing Attempt
-    # --------------------------------------------------
-
+    # The quiz the guest opened, even if a newer one has opened since.
     attempt = (
         db.query(GuestGamifiedQuizAttempt)
         .filter(
             GuestGamifiedQuizAttempt.contact == guest.contact,
-            GuestGamifiedQuizAttempt.generated_quiz_id == generated_quiz.id,
+            GuestGamifiedQuizAttempt.category == guest.category,
+            GuestGamifiedQuizAttempt.class_year == guest.class_year,
         )
+        .order_by(GuestGamifiedQuizAttempt.id.desc())
         .first()
     )
 
@@ -21413,164 +21324,13 @@ def guest_submit_quiz_answer(
             detail="Quiz attempt not found. Please fetch the quiz first."
         )
 
-    if attempt.is_completed:
-        raise HTTPException(
-            status_code=400,
-            detail="This quiz has already been completed."
-        )
+    generated_quiz = db.get(GeneratedGamifiedQuiz, attempt.generated_quiz_id)
 
-    print("\nExisting Attempt Found")
-    print("--------------------------------")
-    print(f"Attempt ID : {attempt.id}")
-    print(f"Score      : {attempt.current_score}")
-
-    # --------------------------------------------------
-    # Save Answer
-    # --------------------------------------------------
-
-    answers = dict(attempt.answers_json or {})
-    print("\nLOADED ANSWERS")
-    print("---------------------")
-    print(attempt.answers_json)
-    print(type(attempt.answers_json))
-    print("\nUPDATED ANSWERS")
-    print("---------------------")
-    print(attempt.answers_json)
-
-    answers[str(request.question_index)] = request.selected_option
-
-    attempt.answers_json = answers
-
-    print("\nANSWERS DICTIONARY")
-    print("---------------------------")
-    print(answers)
-    print(type(answers))
-
-    # --------------------------------------------------
-    # Recalculate Score
-    # --------------------------------------------------
-
-    score = 0
-
-    for index, question in enumerate(questions):
-
-        selected_answer = answers.get(str(index))
-
-        if selected_answer == question["answer"]:
-            score += 1
-
-    attempt.current_score = score
-
-    # --------------------------------------------------
-    # Completion
-    # --------------------------------------------------
-
-    answered_questions = len(answers)
-    print("\nCompletion Check")
-    print("---------------------------")
-    print(f"Answered Questions : {answered_questions}")
-    print(f"Total Questions    : {attempt.total_questions}")
-
-    if answered_questions >= attempt.total_questions:
-
-        attempt.is_completed = True
-
-        attempt.completed_at = datetime.utcnow()
-
-        if attempt.started_at:
-
-            attempt.time_taken_seconds = int(
-
-                (
-                    attempt.completed_at -
-                    attempt.started_at
-                ).total_seconds()
-
-            )
-        print("\nQUIZ COMPLETED")
-        print("---------------------------")
-        print(f"Completed : {attempt.is_completed}")
-        print(f"Score     : {attempt.current_score}")
+    reply = quiz_delivery.record_answer(
+        attempt, generated_quiz.quiz_json, request.question_index, request.selected_option
+    )
     db.commit()
-
-    db.refresh(attempt)
-    print("\nAFTER COMMIT")
-    print("---------------------")
-    print(attempt.answers_json)
-    print("\nANSWERS DICTIONARY")
-    print("---------------------------")
-    print(answers)
-    print(type(answers))
-
-    # --------------------------------------------------
-    # Review
-    # --------------------------------------------------
-
-    review = None
-
-    if attempt.is_completed:
-
-        review = []
-
-        for index, q in enumerate(questions):
-
-            selected_option = answers.get(
-                str(index),
-                ""
-            )
-
-            correct_answer = q.get(
-                "answer",
-                ""
-            )
-
-            review.append({
-
-                "question_number": index + 1,
-
-                "prompt": q.get("prompt", ""),
-
-                "selected_option": selected_option,
-
-                "correct_answer": correct_answer,
-
-                "is_correct":
-                    selected_option.strip()
-                    ==
-                    correct_answer.strip()
-
-            })
-    print("\nReturning Response")
-    print("---------------------------")
-    print({
-        "completed": attempt.is_completed,
-        "current_score": attempt.current_score,
-        "answered_questions": answered_questions,
-        "total_questions": attempt.total_questions,
-    })
-
-    return {
-
-        "correct": is_correct,
-
-        "current_score": attempt.current_score,
-
-        "answered_questions": answered_questions,
-
-        "total_questions": attempt.total_questions,
-
-        "completed": attempt.is_completed,
-
-        "message": (
-            "Correct!"
-            if is_correct
-            else "Incorrect."
-        ),
-
-        "review": review,
-
-    }
-
+    return reply
 
 @app.post("/guest/current-gamified-quiz")
 def get_current_guest_quiz(
@@ -21590,114 +21350,15 @@ def get_current_guest_quiz(
     if "@" in contact:
         contact = contact.lower()
 
-    # --------------------------------------------------
-    # Guest Centre
-    # --------------------------------------------------
-
-    CENTER_CODE = "MP001"
-
-    # --------------------------------------------------
-    # Load Active Academic Term
-    # --------------------------------------------------
-
-    term = (
-        db.query(AcademicTerm)
-        .filter(
-            AcademicTerm.center_code == CENTER_CODE,
-            AcademicTerm.is_active == True,
-        )
-        .first()
-    )
-
-    if not term:
-
-        raise HTTPException(
-            status_code=400,
-            detail="No active academic term found."
-        )
-
-    print("\nActive Academic Term")
-    print("--------------------------------")
-    print(f"Term ID    : {term.id}")
-    print(f"Term Name  : {term.term_name}")
-
-    # --------------------------------------------------
-    # Determine Current Session
-    # --------------------------------------------------
-
-    now_at_center = center_now(db, CENTER_CODE)
-
-    today = now_at_center.date()
-
-    if today < term.start_date or today > term.end_date:
-
-        raise HTTPException(
-            status_code=400,
-            detail="There is no active quiz today."
-        )
-
-    days_since_start = (today - term.start_date).days
-
-    current_session = (days_since_start // 7) + 1
-
-    if current_session < 1 or current_session > term.number_of_weeks:
-
-        raise HTTPException(
-            status_code=400,
-            detail="Current session is outside the academic term."
-        )
-
-    class_day = now_at_center.strftime("%A")
-
-    print("\nCurrent Session")
-    print("--------------------------------")
-    print(f"Today      : {today}")
-    print(f"Class Day  : {class_day}")
-    print(f"Session    : {current_session}")
-
-    # --------------------------------------------------
-    # Find Generated Quiz
-    # --------------------------------------------------
-
-    generated_quiz = (
-
-        db.query(GeneratedGamifiedQuiz)
-
-        .filter(
-
-            GeneratedGamifiedQuiz.center_code == CENTER_CODE,
-
-            GeneratedGamifiedQuiz.term_id == term.id,
-
-            GeneratedGamifiedQuiz.category == request.category,
-
-            GeneratedGamifiedQuiz.class_year == request.class_year,
-
-            GeneratedGamifiedQuiz.class_day == class_day,
-
-            GeneratedGamifiedQuiz.session == current_session,
-
-        )
-
-        .first()
-
+    generated_quiz = guest_quizzes(db).get(
+        (request.category.strip().lower(), request.class_year.strip().lower())
     )
 
     if not generated_quiz:
-
         raise HTTPException(
-
             status_code=404,
-
-            detail="No quiz has been generated for this class."
-
+            detail="There is no free quiz for this year right now."
         )
-
-    print("\nGenerated Quiz Found")
-    print("--------------------------------")
-    print(f"Quiz ID     : {generated_quiz.id}")
-    print(f"Topic       : {generated_quiz.topic}")
-    print(f"Activity    : {generated_quiz.activity_type}")
 
     # --------------------------------------------------
     # Existing Attempt
@@ -21727,47 +21388,10 @@ def get_current_guest_quiz(
 
         print("\nGuest has already completed quiz.")
 
-        questions = generated_quiz.quiz_json.get("questions", [])
-
-        answers = attempt.answers_json or {}
-
-        review = []
-
-        for index, q in enumerate(questions):
-
-            selected = answers.get(str(index), "")
-
-            correct = q.get("answer", "")
-
-            review.append({
-
-                "question_number": index + 1,
-
-                "prompt": q.get("prompt", ""),
-
-                "selected_option": selected,
-
-                "correct_answer": correct,
-
-                "is_correct": selected.strip() == correct.strip()
-
-            })
-
-        return {
-
-            "already_attempted": True,
-
-            "completed": True,
-
-            "current_score": attempt.current_score,
-
-            "total_questions": attempt.total_questions,
-
-            "message": "You have already attempted this quiz.",
-
-            "review": review
-
-        }
+        return quiz_delivery.finished_quiz(
+            attempt, generated_quiz.quiz_json,
+            "You have already attempted this quiz.",
+        )
 
     # --------------------------------------------------
     # First Attempt
@@ -21785,17 +21409,17 @@ def get_current_guest_quiz(
 
             generated_quiz_id=generated_quiz.id,
 
-            center_code=CENTER_CODE,
+            center_code=generated_quiz.center_code,
 
             category=request.category,
 
             class_year=request.class_year,
 
-            class_day=class_day,
+            class_day=generated_quiz.class_day,
 
-            term_id=term.id,
+            term_id=generated_quiz.term_id,
 
-            session=current_session,
+            session=generated_quiz.session,
 
             current_score=0,
 
@@ -21821,7 +21445,7 @@ def get_current_guest_quiz(
     # Return Quiz
     # --------------------------------------------------
 
-    return generated_quiz.quiz_json
+    return quiz_delivery.open_quiz(generated_quiz.quiz_json)
 
 @app.delete("/delete-class-years-exam-module/{id}")
 def delete_class_year_exam_module(
@@ -22366,7 +21990,7 @@ def get_academic_years(
         "academic_years": [int(row.year) for row in years]
     }
 
-@app.delete("/delete-center-teacher/{teacher_id}")
+@app.delete("/delete-center-teacher/{teacher_id}", dependencies=[Depends(require_super_admin)])
 def delete_center_teacher(
     teacher_id: int,
     db: Session = Depends(get_db),
@@ -22389,6 +22013,26 @@ def delete_center_teacher(
             detail="Teacher not found."
         )
 
+    upcoming = (
+        upcoming_interview_allocations(db, teacher.center_code)
+        .filter(ParentTeacherInterviewTeacherAllocation.teacher_id == teacher.id)
+        .first()
+    )
+
+    if upcoming:
+        event = db.get(ParentTeacherInterviewEvent, upcoming.event_id)
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"{teacher.full_name} is still allocated to {event.name} on "
+                f"{event.event_date.strftime('%d %B %Y')}. Choose another teacher in "
+                "Parent Teacher Interviews, Teacher Allocation, and then delete this one."
+            )
+        )
+
+    db.add(DeletedCenterTeacher(
+        id=teacher.id, full_name=teacher.full_name, center_code=teacher.center_code,
+    ))
     db.delete(teacher)
     db.commit()
 
@@ -22397,7 +22041,7 @@ def delete_center_teacher(
         "message": "Teacher deleted successfully."
     }
 
-@app.put("/update-center-teacher/{teacher_id}")
+@app.put("/update-center-teacher/{teacher_id}", dependencies=[Depends(require_super_admin)])
 def update_center_teacher(
     teacher_id: int,
     request: AddCenterTeacherRequest,
@@ -22468,7 +22112,7 @@ def update_center_teacher(
         "message": "Teacher updated successfully."
     }
 
-@app.get("/get-all-center-teachers")
+@app.get("/get-all-center-teachers", dependencies=[Depends(require_super_admin)])
 def get_all_center_teachers(
     db: Session = Depends(get_db),
 ):
@@ -22510,7 +22154,7 @@ def get_all_center_teachers(
     return {
         "teachers": result
     }
-@app.post("/center-teacher/add-center-teacher")
+@app.post("/center-teacher/add-center-teacher", dependencies=[Depends(require_super_admin)])
 def add_center_teacher(
     request: AddCenterTeacherRequest,
     db: Session = Depends(get_db),
@@ -22632,9 +22276,9 @@ Return ONLY valid JSON in this exact format:
 }
 """
 
-        response = client.chat.completions.create(
+        response = ai_models.chat(
 
-            model="gpt-4o-mini",
+            client,
 
             messages=[
 
@@ -22654,7 +22298,7 @@ Return ONLY valid JSON in this exact format:
 
         )
 
-        raw_content = response.choices[0].message.content.strip()
+        raw_content = ai_models.json_text(response)
 
         print("Raw GPT quote response:", raw_content)
 
@@ -22732,8 +22376,8 @@ Return ONLY valid JSON in this exact format:
         # -----------------------------
         # OPTION A: if you already use the new OpenAI client in your backend
         # -----------------------------
-        response = client.chat.completions.create(
-            model="gpt-4o-mini",
+        response = ai_models.chat(
+            client,
             messages=[
                 {
                     "role": "system",
@@ -22747,7 +22391,7 @@ Return ONLY valid JSON in this exact format:
             temperature=0.8,
         )
 
-        raw_content = response.choices[0].message.content.strip()
+        raw_content = ai_models.json_text(response)
         print("Raw GPT quote response:", raw_content)
 
         parsed = json.loads(raw_content)
@@ -23424,7 +23068,8 @@ def load_leaderboard(
 
         students[row.student_id]["current_score"] += row.current_score
         students[row.student_id]["total_questions"] += row.total_questions
-        students[row.student_id]["time_taken_seconds"] += row.time_taken_seconds
+        # Quizzes taken in the parent portal had no time before December 2026.
+        students[row.student_id]["time_taken_seconds"] += row.time_taken_seconds or 0
 
         # Keep the earliest attempt for tie-breaking
         if row.started_at < students[row.student_id]["started_at"]:
@@ -23733,6 +23378,14 @@ def get_current_gamified_quiz(
             detail="No quiz has been generated for this class."
         )
 
+    # Made early so that the teacher can check it. It opens on the class day.
+    opens_on = quiz_dates.class_date(term.start_date, student.class_day, current_session)
+    if opens_on and today < opens_on:
+        raise HTTPException(
+            status_code=404,
+            detail=f"This week's quiz opens on {opens_on.strftime('%A')}, the day of your class."
+        )
+
     print("\nGenerated Quiz Found")
     print("--------------------------------")
     print(f"ID            : {generated_quiz.id}")
@@ -23773,31 +23426,10 @@ def get_current_gamified_quiz(
         if attempt.is_completed:
             print("\nStudent has already completed this quiz.")
 
-            questions = generated_quiz.quiz_json.get("questions", [])
-            answers = attempt.answers_json or {}
-
-            review = []
-
-            for index, q in enumerate(questions):
-                selected_option = answers.get(str(index), "")
-                correct_answer = q.get("answer", "")
-
-                review.append({
-                    "question_number": index + 1,
-                    "prompt": q.get("prompt", ""),
-                    "selected_option": selected_option,
-                    "correct_answer": correct_answer,
-                    "is_correct": selected_option.strip() == correct_answer.strip()
-                })
-
-            return {
-                "already_attempted": True,
-                "completed": True,
-                "current_score": attempt.current_score,
-                "total_questions": attempt.total_questions,
-                "message": "You have already attempted this week's quiz.",
-                "review": review
-            }
+            return quiz_delivery.finished_quiz(
+                attempt, generated_quiz.quiz_json,
+                "You have already attempted this week's quiz.",
+            )
 
     # ------------------------------------
     # Create Attempt On First Quiz Access
@@ -23837,8 +23469,7 @@ def get_current_gamified_quiz(
     # Return Quiz JSON
     # ------------------------------------
 
-    return generated_quiz.quiz_json
-
+    return quiz_delivery.open_quiz(generated_quiz.quiz_json)
 
 from datetime import date
 
@@ -24034,16 +23665,7 @@ def generate_weekly_quizzes(
         # ------------------------------------
         # Load Location Context
         # ------------------------------------
-        row = db.execute(
-            select(FranchiseLocation)
-        ).scalar_one_or_none()
-
-        if row:
-            country = row.country
-            state = row.state
-        else:
-            country = "Australia"
-            state = "NSW"
+        country, state = place_for_centre(db, center_code)
 
         # ------------------------------------
         # Scheduler run stats
@@ -24177,7 +23799,7 @@ def generate_weekly_quizzes(
             result_row["activity_type"] = activity_type
             detail_row.selected_activity_type = activity_type
 
-            print("\n----- GPT INPUT -----")
+            print("\n----- QUIZ INPUT -----")
             print(f"Term          : {term.term_name}")
             print(f"Category      : {category}")
             print(f"Year          : {class_year}")
@@ -24187,176 +23809,16 @@ def generate_weekly_quizzes(
             print(f"Activity Type : {activity_type}")
             print("----------------------")
 
-            system_prompt = '''
-            You are an expert quiz-generating AI and a creative educator.
-
-            Create a gamified quiz for {country}, {state}, {category}, {class_year} students.
-
-            Topic:
-            {topic_name}
-
-            Activity Type:
-            {activity_type}
-
-            Return ONLY one valid JSON object.
-
-            The JSON MUST have exactly this structure:
-
-            {{
-                "quiz_title": "Quiz Title",
-                "instructions": "Instructions",
-                "questions": [
-                    {{
-                        "category": "{topic_name}",
-                        "prompt": "Question",
-                        "options": [
-                            "A) Option 1",
-                            "B) Option 2",
-                            "C) Option 3",
-                            "D) Option 4"
-                        ],
-                        "answer": "A) Option 1"
-                    }}
-                ]
-            }}
-
-            Generate exactly FIVE questions.
-
-            Each question must:
-            - contain ONE clear question
-            - have exactly FOUR options
-            - have exactly ONE correct answer
-            - be suitable for {class_year} students
-
-            IMPORTANT:
-            - The "answer" field MUST contain the COMPLETE correct option text
-            - The answer MUST exactly match one of the strings in the "options" array
-            - Do NOT return only the letter such as "A", "B", "C", or "D"
-
-            The activity type MUST influence the style of the questions.
-            '''.format(
-                country=country,
-                state=state,
-                category=category,
-                class_year=class_year,
-                topic_name=topic_name,
-                activity_type=activity_type,
-            )
-
             try:
-                print("\nCalling GPT...")
-
-                response = client.chat.completions.create(
-                    model="gpt-4o-mini",
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": system_prompt
-                        }
-                    ],
-                    temperature=0.5
+                quiz_json = quiz_generator.generate_quiz(
+                    client,
+                    topic=topic_name,
+                    activity_type=activity_type,
+                    category=category,
+                    class_year=class_year,
+                    country=country,
+                    state=state,
                 )
-
-                quiz_text = response.choices[0].message.content.strip()
-
-                print("\n========== RAW GPT RESPONSE ==========")
-                print(quiz_text)
-                print("======================================")
-
-                parsed_json = json.loads(quiz_text)
-
-                print("\n======================================")
-                print("STARTING AI QUALITY REVIEW")
-                print("======================================")
-
-                qa_prompt = f"""
-                You are an expert educational assessment reviewer.
-
-                Your job is to review the generated quiz and ensure it is suitable for students.
-
-                Review EVERY question carefully.
-
-                Verify ALL of the following:
-
-                1. There are exactly FIVE questions.
-
-                2. Every question has exactly FOUR options.
-
-                3. There is EXACTLY ONE objectively correct answer.
-
-                4. Check whether ANY other option could also be considered correct.
-
-                5. Verify ALL mathematical calculations.
-
-                6. Verify fractions.
-
-                7. Verify percentages.
-
-                8. Verify scientific facts.
-
-                9. Verify grammar.
-
-                10. Verify spelling.
-
-                11. Verify punctuation.
-
-                12. Verify that the answer EXACTLY matches one option.
-
-                13. Verify there are no duplicate options.
-
-                14. Verify distractors are incorrect.
-
-                15. Verify the topic is correct.
-
-                16. Verify the activity type is reflected.
-
-                If ANY issue exists:
-
-                Rewrite ONLY the problematic question.
-
-                Leave all correct questions unchanged.
-
-                Return ONLY valid JSON.
-
-                Return EXACTLY the same JSON schema.
-
-                Quiz:
-
-                {json.dumps(parsed_json, indent=2)}
-                """
-
-                qa_response = client.chat.completions.create(
-                    model="gpt-4o-mini",
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": qa_prompt
-                        }
-                    ],
-                    temperature=0
-                )
-
-                reviewed_quiz = qa_response.choices[0].message.content.strip()
-
-                print("\n========== QA REVIEW ==========")
-                print(reviewed_quiz)
-                print("================================")
-
-                # ------------------------------------
-                # Remove markdown code fences if present
-                # ------------------------------------
-                if reviewed_quiz.startswith("```"):
-
-                    reviewed_quiz = reviewed_quiz.split("```", 1)[1]
-
-                    if reviewed_quiz.startswith("json"):
-                        reviewed_quiz = reviewed_quiz[4:]
-
-                    reviewed_quiz = reviewed_quiz.rsplit("```", 1)[0]
-
-                    reviewed_quiz = reviewed_quiz.strip()
-
-                corrected_json = json.loads(reviewed_quiz)
 
                 generated_quiz = GeneratedGamifiedQuiz(
                     center_code=center_code,
@@ -24368,7 +23830,7 @@ def generate_weekly_quizzes(
                     session=current_session,
                     topic=topic_name,
                     activity_type=activity_type,
-                    quiz_json=corrected_json
+                    quiz_json=quiz_json
                 )
 
                 try:
@@ -24417,25 +23879,8 @@ def generate_weekly_quizzes(
 
                 db.add(detail_row)
 
-                print("\n✅ Quiz generated and AI quality review completed.")
-                print(f"Quiz Title : {corrected_json['quiz_title']}")
-                print(f"Questions  : {len(corrected_json['questions'])}")
-
-            except json.JSONDecodeError as e:
-                print("\n❌ JSON parsing failed")
-                print(e)
-
-                failed_generation += 1
-                result_row["status"] = "failed"
-                result_row["message"] = f"JSON parsing failed: {str(e)}"
-
-                detail_row.status = "failed"
-                detail_row.message = f"JSON parsing failed: {str(e)}"
-
-                db.add(detail_row)
-
             except Exception as e:
-                print("\n❌ GPT call failed")
+                print("\n❌ Quiz generation failed")
                 print(e)
 
                 failed_generation += 1
@@ -24448,6 +23893,8 @@ def generate_weekly_quizzes(
                 db.add(detail_row)
 
             results.append(result_row)
+            # Keep finished quizzes even if the run is cut short later.
+            db.commit()
 
         # ------------------------------------
         # Finalise Scheduler Run Header
@@ -24550,20 +23997,6 @@ def save_scheduler_configuration(
 
         configuration.timezone = center_time_zone
 
-        configuration.monday = request.monday
-
-        configuration.tuesday = request.tuesday
-
-        configuration.wednesday = request.wednesday
-
-        configuration.thursday = request.thursday
-
-        configuration.friday = request.friday
-
-        configuration.saturday = request.saturday
-
-        configuration.sunday = request.sunday
-
         db.commit()
 
         db.refresh(configuration)
@@ -24581,20 +24014,6 @@ def save_scheduler_configuration(
         run_time=run_time,
 
         timezone=center_time_zone,
-
-        monday=request.monday,
-
-        tuesday=request.tuesday,
-
-        wednesday=request.wednesday,
-
-        thursday=request.thursday,
-
-        friday=request.friday,
-
-        saturday=request.saturday,
-
-        sunday=request.sunday,
 
     )
 
@@ -24614,6 +24033,9 @@ def load_scheduler_configuration(
 ):
     center_time_zone = get_center_time_zone(db, request.center_code)
 
+    # Read from the class list, so nobody has to tick them.
+    class_days = quiz_class_days(db, request.center_code)[1]
+
     configuration = (
 
         db.query(SchedulerConfiguration)
@@ -24630,12 +24052,15 @@ def load_scheduler_configuration(
 
         return {
             "center_time_zone": center_time_zone,
+            "class_days": class_days,
             "configuration": None
         }
 
     return {
 
         "center_time_zone": center_time_zone,
+
+        "class_days": class_days,
 
         "configuration": {
 
@@ -24644,20 +24069,6 @@ def load_scheduler_configuration(
             "run_time": configuration.run_time.strftime("%H:%M"),
 
             "timezone": center_time_zone,
-
-            "monday": configuration.monday,
-
-            "tuesday": configuration.tuesday,
-
-            "wednesday": configuration.wednesday,
-
-            "thursday": configuration.thursday,
-
-            "friday": configuration.friday,
-
-            "saturday": configuration.saturday,
-
-            "sunday": configuration.sunday,
 
         }
 
@@ -25014,6 +24425,336 @@ def delete_class_configuration(
     return {
         "message": "Class configuration deleted successfully."
     }
+
+
+ACADEMY_BOOKINGS_MAX_BYTES = 5 * 1024 * 1024
+
+
+def require_centre_admin(http_request: Request, db: Session, center_code: str):
+    """Only a signed-in admin of this centre, or a super admin, may continue,
+    whatever AUTH_MODE is."""
+    claims = request_claims(http_request) or {}
+    admin = None
+    if claims.get("kind") == "admin":
+        admin = db.query(AdminUser).filter(AdminUser.username == claims["sub"]).first()
+    if not admin:
+        raise HTTPException(status_code=401, detail="Please sign in again")
+    if admin.role != "SUPER_ADMIN" and admin.center_code != center_code:
+        raise HTTPException(status_code=403, detail="This belongs to another centre")
+
+
+async def read_academy_bookings(file: UploadFile) -> dict:
+    contents = await file.read(ACADEMY_BOOKINGS_MAX_BYTES + 1)
+    if len(contents) > ACADEMY_BOOKINGS_MAX_BYTES:
+        raise HTTPException(status_code=400, detail="This file is too big to be the enrolments export.")
+    try:
+        return academy_bookings.read_export(contents)
+    except academy_bookings.ExportError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+def academy_bookings_term(db: Session, center_code: str, term_id: int) -> "AcademicTerm":
+    term = db.query(AcademicTerm).filter(
+        AcademicTerm.id == term_id, AcademicTerm.center_code == center_code,
+    ).first()
+    if not term:
+        raise HTTPException(status_code=404, detail="Selected academic term not found.")
+    return term
+
+
+def centre_programs(db: Session, center_code: str) -> List[str]:
+    rows = db.query(Class.class_name).filter(Class.center_code == center_code)
+    return sorted({name for (name,) in rows})
+
+
+def centre_years(db: Session, center_code: str) -> List[str]:
+    rows = db.query(ClassYearExamModule.year_name).filter(ClassYearExamModule.center_code == center_code)
+    return academy_bookings.year_names({name for (name,) in rows if name})
+
+
+def logins_that_differ(db: Session, classes_of: dict) -> List[dict]:
+    """Students whose Gem AI login names another program, year or day than all
+    of their classes. Their chatbot booklets and quizzes follow the login.
+
+    classes_of is {student_id: [TeachingClass]}.
+    """
+    differ = []
+    for student in db.query(Student).filter(Student.student_id.in_(list(classes_of))).order_by(Student.name):
+        programs = [p.strip().lower() for p in (student.class_name or "").split(",")]
+        year, day = (student.student_year or "").strip(), (student.class_day or "").strip()
+        rows = [row for row in classes_of[student.student_id] if row.category]
+        if rows and not any(
+            row.category.strip().lower() in programs and year in row.class_years
+            and (not day or day in row.class_days) for row in rows
+        ):
+            differ.append({
+                "name": student.name,
+                "login": " ".join(part for part in (student.class_name, year, day) if part),
+                "class": rows[0].source_name,
+            })
+    return differ
+
+
+def gem_ai_student_finder(db: Session, center_code: str):
+    """Finds the Gem AI login of a student in the export: the same name and
+    parent email, or else the only student of the centre with that name."""
+    by_both, by_name = {}, defaultdict(set)
+    rows = db.query(Student.student_id, Student.name, Student.parent_email).filter(
+        Student.center_code == center_code, Student.is_active.is_(True))
+    for student_id, name, email in rows:
+        key = academy_bookings.person_key(name)
+        by_both[key, (email or "").strip().lower()] = student_id
+        by_name[key].add(student_id)
+
+    def find(key):
+        same_name = by_name.get(key[0], ())
+        return by_both.get(key) or (next(iter(same_name)) if len(same_name) == 1 else None)
+
+    return find
+
+
+def current_enrolments(db: Session, center_code: str) -> dict:
+    """The centre's current enrolments, by (class name, (student, parent email))."""
+    rows = db.query(ClassEnrolment, TeachingClass.source_name).join(
+        TeachingClass, TeachingClass.id == ClassEnrolment.class_id,
+    ).filter(ClassEnrolment.center_code == center_code, ClassEnrolment.ended_on.is_(None))
+    return {
+        (name, (academy_bookings.person_key(row.student_name), row.parent_email)): row
+        for row, name in rows
+    }
+
+
+@app.post("/academy-bookings/preview")
+async def preview_academy_bookings(
+    http_request: Request,
+    center_code: str = Form(...),
+    term_id: int = Form(...),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    """What the export would change. Nothing is saved."""
+    require_centre_admin(http_request, db, center_code)
+    academy_bookings_term(db, center_code, term_id)
+    export = await read_academy_bookings(file)
+    programs = centre_programs(db, center_code)
+    years = centre_years(db, center_code)
+    known = {row.source_name: row for row in
+             db.query(TeachingClass).filter(TeachingClass.center_code == center_code)}
+
+    classes = []
+    for name, found in export.items():
+        read = academy_bookings.read_class_name(name, found["brand"], programs, years)
+        saved = known.get(name)
+        if saved:
+            answer = dict(weekly=saved.is_weekly,
+                          program=saved.category or (academy_bookings.NO_PROGRAM if saved.is_weekly else ""),
+                          years=saved.class_years, days=saved.class_days)
+        else:
+            answer = dict(weekly=not read["skip_reason"],
+                          program=read["program"], years=read["years"], days=read["days"])
+        start, end = read["start_time"], read["end_time"]
+        classes.append({
+            "name": name,
+            **answer,
+            "skip_reason": read["skip_reason"],
+            "time": f"{start:%H:%M} to {end:%H:%M}" if start else "",
+            "students": len(found["students"]),
+            "grades": academy_bookings.usual_grades(found["students"]),
+            "checked_before": bool(saved),
+        })
+    classes.sort(key=lambda item: (not item["weekly"], item["name"].lower()))
+
+    enrolled = current_enrolments(db, center_code)
+    in_export = {(name, key) for name, found in export.items() for key in found["students"]}
+    return {
+        "classes": classes,
+        "programs": programs,
+        "years": years,
+        "days": list(academy_bookings.DAYS),
+        "enrolled_now": len(enrolled),
+        "leaving": len(set(enrolled) - in_export),
+    }
+
+
+class AcademyBookingsClass(BaseModel):
+    name: str
+    weekly: bool
+    program: str = ""
+    years: List[str] = []
+    days: List[str] = []
+
+
+@app.post("/academy-bookings/save")
+async def save_academy_bookings(
+    http_request: Request,
+    center_code: str = Form(...),
+    term_id: int = Form(...),
+    classes: str = Form(...),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    """Saves the reviewed classes and who is in them, all or nothing.
+
+    Students no longer in the export have left. Classes the term's class list
+    doesn't have yet are added to it; none is removed, because that would also
+    delete its topics and quizzes.
+    """
+    require_centre_admin(http_request, db, center_code)
+    term = academy_bookings_term(db, center_code, term_id)
+    export = await read_academy_bookings(file)
+    try:
+        answers = {item["name"]: AcademyBookingsClass(**item) for item in json.loads(classes)}
+    except (ValueError, TypeError, KeyError):
+        raise HTTPException(status_code=400, detail="The classes could not be read. Please try again.")
+
+    programs = centre_programs(db, center_code)
+    years = centre_years(db, center_code)
+    for name in export:
+        answer = answers.get(name)
+        if not answer:
+            raise HTTPException(status_code=400, detail=f"Please check the class \"{name}\" first.")
+        if answer.weekly and not (
+            answer.program in (*programs, academy_bookings.NO_PROGRAM)
+            and answer.years and set(answer.years) <= set(years)
+            and answer.days and set(answer.days) <= set(academy_bookings.DAYS)
+        ):
+            raise HTTPException(
+                status_code=400, detail=f"Please choose a program, year and day for \"{name}\".")
+
+    # Two people saving at once wait for each other.
+    db.query(Center.id).filter(Center.center_code == center_code).with_for_update().first()
+    today = center_today(db, center_code)
+    known = {row.source_name: row for row in
+             db.query(TeachingClass).filter(TeachingClass.center_code == center_code)}
+    enrolled = current_enrolments(db, center_code)
+    find_student = gem_ai_student_finder(db, center_code)
+    listed = {tuple(row) for row in db.query(
+        ClassConfiguration.category, ClassConfiguration.class_year, ClassConfiguration.class_day,
+    ).filter(ClassConfiguration.center_code == center_code, ClassConfiguration.term_id == term.id)}
+
+    joined, added, staying, no_login = 0, [], set(), set()
+    classes_of = defaultdict(list)
+    for name, found in export.items():
+        answer = answers[name]
+        row = known.get(name)
+        if not row:
+            row = TeachingClass(center_code=center_code, source_name=name, added_rows=[])
+            db.add(row)
+        read = academy_bookings.read_class_name(name, found["brand"])
+        row.is_weekly = answer.weekly
+        has_program = answer.weekly and answer.program != academy_bookings.NO_PROGRAM
+        row.category = answer.program if has_program else None
+        row.class_years = [y for y in years if y in answer.years] if answer.weekly else []
+        row.class_days = [d for d in academy_bookings.DAYS if d in answer.days] if answer.weekly else []
+        row.start_time, row.end_time = read["start_time"], read["end_time"]
+        if not answer.weekly:
+            continue
+        db.flush()
+        for key, student in found["students"].items():
+            staying.add((name, key))
+            enrolment = enrolled.get((name, key))
+            if not enrolment:
+                enrolment = ClassEnrolment(
+                    class_id=row.id, center_code=center_code, student_name=student["name"],
+                    parent_email=student["parent_email"], booked_on=student["booked_on"],
+                    started_on=today,
+                )
+                db.add(enrolment)
+                joined += 1
+            enrolment.grade = student["grade"]
+            enrolment.student_id = find_student(key)
+            if enrolment.student_id:
+                classes_of[enrolment.student_id].append(row)
+            else:
+                no_login.add(key)
+        if not row.category:
+            continue
+        for year in row.class_years:
+            for day in row.class_days:
+                if (row.category, year, day) not in listed:
+                    listed.add((row.category, year, day))
+                    added.append(f"{row.category} {year} {day}")
+                    new = ClassConfiguration(
+                        center_code=center_code, term_id=term.id, term_name=term.term_name,
+                        category=row.category, class_year=year, class_day=day,
+                    )
+                    db.add(new)
+                    db.flush()
+                    row.added_rows = [*row.added_rows, new.id]
+
+    left = [row for key, row in enrolled.items() if key not in staying]
+    for row in left:
+        row.ended_on = today
+    db.commit()
+    return {
+        "classes": sum(answers[name].weekly for name in export),
+        "students": len({key for _, key in staying}),
+        "joined": joined,
+        "left": len(left),
+        "added_to_class_list": sorted(added),
+        "without_login": len(no_login),
+        "logins_that_differ": logins_that_differ(db, classes_of),
+    }
+
+
+@app.post("/academy-bookings/clear")
+def clear_academy_bookings(
+    request: CenterCodeRequest, http_request: Request, db: Session = Depends(get_db),
+):
+    """Deletes everything the centre's uploads made, to start again.
+
+    A class stays in the term's class list if it has topics or quizzes by now.
+    Students, their logins and classes added by hand are not touched.
+    """
+    center_code = request.center_code
+    require_centre_admin(http_request, db, center_code)
+    db.query(Center.id).filter(Center.center_code == center_code).with_for_update().first()
+    rows = db.query(TeachingClass).filter(TeachingClass.center_code == center_code)
+    added = {row_id for row in rows for row_id in row.added_rows}
+    students = db.query(ClassEnrolment).filter(
+        ClassEnrolment.center_code == center_code).delete(synchronize_session=False)
+    classes = rows.delete(synchronize_session=False)
+
+    removed, kept = 0, []
+    for item in db.query(ClassConfiguration).filter(
+        ClassConfiguration.id.in_(added), ClassConfiguration.center_code == center_code,
+    ).order_by(ClassConfiguration.id):
+        same_class = dict(center_code=center_code, term_id=item.term_id, category=item.category,
+                          class_year=item.class_year, class_day=item.class_day)
+        if any(db.query(model.id).filter_by(**same_class).first()
+               for model in (SessionTopic, GeneratedGamifiedQuiz)):
+            kept.append(f"{item.category} {item.class_year} {item.class_day}")
+        else:
+            db.delete(item)
+            removed += 1
+    db.commit()
+    return {"classes": classes, "enrolments": students,
+            "removed_from_class_list": removed, "kept_in_class_list": kept}
+
+
+@app.get("/academy-bookings/classes")
+def list_teaching_classes(
+    http_request: Request, center_code: str, db: Session = Depends(get_db),
+):
+    """The centre's weekly classes that have students, and who is in them."""
+    require_centre_admin(http_request, db, center_code)
+    rows = db.query(TeachingClass, ClassEnrolment).join(
+        ClassEnrolment, ClassEnrolment.class_id == TeachingClass.id,
+    ).filter(
+        TeachingClass.center_code == center_code, ClassEnrolment.ended_on.is_(None),
+    ).order_by(TeachingClass.source_name, ClassEnrolment.student_name)
+    classes = {}
+    for row, enrolment in rows:
+        classes.setdefault(row.id, {
+            "id": row.id, "name": row.source_name, "program": row.category,
+            "years": row.class_years, "days": row.class_days,
+            "time": f"{row.start_time:%H:%M} to {row.end_time:%H:%M}" if row.start_time else "",
+            "students": [],
+        })["students"].append({
+            "name": enrolment.student_name, "grade": enrolment.grade,
+            "has_login": bool(enrolment.student_id),
+        })
+    return {"classes": list(classes.values())}
 
 
 @app.post("/session-topics/download-template")
@@ -25489,7 +25230,7 @@ def student_login(
 # =========================
 
 
-@app.put("/center-admin/update-center-admin/{admin_id}")
+@app.put("/center-admin/update-center-admin/{admin_id}", dependencies=[Depends(require_super_admin)])
 def update_center_admin(
     admin_id: int,
     payload: AddCenterAdminRequest,
@@ -25653,7 +25394,7 @@ def get_students_by_center(
         "students": formatted_students
     }
 
-@app.get("/center-admin/get-all-center-admins")
+@app.get("/center-admin/get-all-center-admins", dependencies=[Depends(require_super_admin)])
 def get_all_center_admins(
     db: Session = Depends(get_db)
 ):
@@ -25696,7 +25437,7 @@ def get_all_center_admins(
 # Delete Center Admin API
 # =========================
 
-@app.delete("/center-admin/delete-center-admin/{admin_id}")
+@app.delete("/center-admin/delete-center-admin/{admin_id}", dependencies=[Depends(require_super_admin)])
 def delete_center_admin(
     admin_id: int,
     db: Session = Depends(get_db)
@@ -25769,7 +25510,7 @@ def edit_user(
     return {"message": f"User '{user.name}' updated successfully!"}
 
 
-@app.post("/center-admin/add-center-admin")
+@app.post("/center-admin/add-center-admin", dependencies=[Depends(require_super_admin)])
 def add_center_admin(
     payload: AddCenterAdminRequest,
     db: Session = Depends(get_db)
@@ -25864,7 +25605,7 @@ def get_center(
 # =========================
 # Update Center API
 # =========================
-@app.delete("/centers/delete-center/{center_code}")
+@app.delete("/centers/delete-center/{center_code}", dependencies=[Depends(require_super_admin)])
 def delete_center(
     center_code: str,
     db: Session = Depends(get_db)
@@ -25927,7 +25668,7 @@ def get_all_centers(
         "centers": formatted_centers
     }
 
-@app.put("/centers/update-center/{center_code}")
+@app.put("/centers/update-center/{center_code}", dependencies=[Depends(require_super_admin)])
 def update_center(
     center_code: str,
     payload: AddCenterRequest,
@@ -25973,7 +25714,11 @@ def update_center(
         }
     }
 
-@app.post("/centers/add-center")
+# When a new centre's quiz scheduler runs, in the centre's own time zone.
+NEW_CENTER_QUIZ_TIME = datetime_time(18, 0)
+
+
+@app.post("/centers/add-center", dependencies=[Depends(require_super_admin)])
 def add_center(
     payload: AddCenterRequest,
     db: Session = Depends(get_db)
@@ -26014,6 +25759,20 @@ def add_center(
     )
 
     db.add(new_center)
+
+    # Weekly quizzes start by themselves. An admin can change the time or
+    # switch them off. Settings left from an earlier centre with this code stay.
+    if not (
+        db.query(SchedulerConfiguration)
+        .filter(SchedulerConfiguration.center_code == payload.center_code)
+        .first()
+    ):
+        db.add(SchedulerConfiguration(
+            center_code=payload.center_code,
+            scheduler_enabled=True,
+            run_time=NEW_CENTER_QUIZ_TIME,
+            timezone=payload.time_zone,
+        ))
 
     db.commit()
 
@@ -28337,12 +28096,12 @@ def generate_exam_questions_oc_thinking_skills(
                     f"{ai_count} AI questions"
                 )
 
-                location = (
-                    db.query(
-                        FranchiseLocation
-                    )
-                    .first()
+                centre_code = (
+                    db.query(Center.center_code)
+                    .filter(Center.id == center_id)
+                    .scalar()
                 )
+                country, state = place_for_centre(db, centre_code)
 
                 prompt = f"""
 Generate {ai_count} {level} difficulty MCQs.
@@ -28350,30 +28109,27 @@ Generate {ai_count} {level} difficulty MCQs.
 Class: {quiz.class_name}
 Subject: {quiz.subject}
 Topic: {topic_name}
+{place_rule(country, state)}
 
 Return JSON only:
 [{{"question":"...","options":["A","B","C","D"],"correct":"A"}}]
 """
 
                 response = (
-                    client.chat.completions.create(
-                        model="gpt-4o-mini",
+                    ai_models.chat(
+                        client,
                         messages=[
                             {
                                 "role": "system",
                                 "content": prompt
                             }
                         ],
-                        temperature=0.4
+                        temperature=0.4,
+                        effort="low"
                     )
                 )
 
-                data = json.loads(
-                    response
-                    .choices[0]
-                    .message
-                    .content
-                )
+                data = json.loads(ai_models.json_text(response))
 
                 for item in data:
 
@@ -28656,12 +28412,12 @@ def generate_exam_questions_oc_mr(
                     f"({level})"
                 )
 
-                location = (
-                    db.query(
-                        FranchiseLocation
-                    )
-                    .first()
+                centre_code = (
+                    db.query(Center.center_code)
+                    .filter(Center.id == center_id)
+                    .scalar()
                 )
+                country, state = place_for_centre(db, centre_code)
 
                 system_prompt = (
 
@@ -28672,14 +28428,16 @@ def generate_exam_questions_oc_mr(
 
                     f"Difficulty: {level}\n"
 
+                    f"{place_rule(country, state)}\n"
+
                     "Return JSON array only."
 
                 )
 
                 response = (
-                    client.chat.completions.create(
+                    ai_models.chat(
 
-                        model="gpt-4o-mini",
+                        client,
 
                         messages=[
 
@@ -28690,19 +28448,13 @@ def generate_exam_questions_oc_mr(
 
                         ],
 
-                        temperature=0.4
+                        temperature=0.4,
+                        effort="low"
 
                     )
                 )
 
-                data = json.loads(
-
-                    response
-                    .choices[0]
-                    .message
-                    .content
-
-                )
+                data = json.loads(ai_models.json_text(response))
 
                 if len(data) != ai_count:
 
@@ -29306,8 +29058,8 @@ INPUT TEXT:
 {extracted_text}
 """
 
-    response = client.chat.completions.create(
-        model="gpt-4o-mini",
+    response = ai_models.chat(
+        client,
         messages=[{"role": "user", "content": prompt}],
         temperature=0,
     )
@@ -33001,7 +32753,7 @@ def get_writing_result_by_attempt(
     return {
         "exam_type": "Writing",
         "score": snapshot.writing_score,
-        "max_score": 25,
+        "max_score": writing_max_score(snapshot.ai_evaluation_json),
         "selective_readiness_band": snapshot.readiness_band,
         "evaluation": snapshot.ai_evaluation_json,
         "attempt_id": attempt_id,
@@ -33039,7 +32791,7 @@ def get_homework_writing_result_by_attempt(
     return {
         "exam_type": "Writing",
         "score": snapshot.writing_score,
-        "max_score": 25,
+        "max_score": writing_max_score(snapshot.ai_evaluation_json),
         "selective_readiness_band": snapshot.readiness_band,
         "evaluation": snapshot.ai_evaluation_json,
         "attempt_id": attempt_id,
@@ -33177,6 +32929,7 @@ def get_history_by_attempt(
             "attempt_id": s.exam_attempt_id,
             "date": local_date(s.created_at, center_tz).strftime("%d %b %Y"),
             "score": s.writing_score,              # ✅ from snapshot
+            "max_score": writing_max_score(s.ai_evaluation_json),
             "band": s.readiness_band               # optional
         }
         for s in snapshots
@@ -33230,6 +32983,7 @@ def get_homework_history_by_attempt(
             "attempt_id": s.exam_attempt_id,
             "date": local_date(s.created_at, center_tz).strftime("%d %b %Y"),
             "score": s.writing_score,
+            "max_score": writing_max_score(s.ai_evaluation_json),
             "band": s.readiness_band
         }
         for s in snapshots
@@ -39073,6 +38827,7 @@ def normalize_questions_for_homework(raw_questions, db: Session):
  
 
 @app.post("/api/student/start-homework-mr")
+@hide_answers
 def start_homework_mr(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -40115,6 +39870,7 @@ def get_homework_review_thinking_skills(
     }
  
 @app.post("/api/student/start-homework-thinkingskills")
+@hide_answers
 def start_homework_exam(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -46837,66 +46593,43 @@ async def upload_session_topics(
             detail="Selected academic term not found."
         )
 
-    # ---------------------------------------
-    # Read CSV
-    # ---------------------------------------
-    contents = await file.read()
-
-    # Decode without failing on bad bytes
-    csv_text = contents.decode("utf-8", errors="replace")
-
-    # Repair common artifacts
-    csv_text = (
-        csv_text
-        .replace("Ð", "-")
-        .replace("\ufffd", "-")   # Unicode replacement character
+    classes = (
+        db.query(
+            ClassConfiguration.category,
+            ClassConfiguration.class_year,
+            ClassConfiguration.class_day,
+        )
+        .filter(
+            ClassConfiguration.center_code == center_code,
+            ClassConfiguration.term_id == term_id,
+        )
+        .all()
     )
-
-    csv_file = io.StringIO(csv_text)
-    reader = csv.DictReader(csv_file)
+    try:
+        topics = read_topics(
+            await file.read(), [tuple(c) for c in classes], academic_term.number_of_weeks
+        )
+    except TopicsFileError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
     # ---------------------------------------
-    # Delete previous topics for this term only
+    # Replace this term's topics, all or nothing
     # ---------------------------------------
     db.query(SessionTopic).filter(
         SessionTopic.center_code == center_code,
         SessionTopic.term_id == term_id,
     ).delete()
-
-    db.commit()
-
-    # ---------------------------------------
-    # Insert uploaded topics
-    # ---------------------------------------
-    inserted_count = 0
-
-    for row in reader:
-        topic = (row.get("Topic") or "").strip()
-
-        if topic == "":
-            continue
-
-        db.add(
-            SessionTopic(
-                center_code=center_code,
-                term_id=term_id,
-                term_name=term_name,
-                category=(row.get("Category") or "").strip(),
-                class_year=(row.get("Class Year") or "").strip(),
-                class_day=(row.get("Class Day") or "").strip(),
-                session=int(row.get("Session")),
-                topic=topic,
-            )
-        )
-
-        inserted_count += 1
-
+    db.add_all(
+        SessionTopic(center_code=center_code, term_id=term_id, term_name=term_name, **topic)
+        for topic in topics
+    )
     db.commit()
 
     return {
         "message": f"Topics uploaded successfully for {term_name}.",
-        "inserted_topics": inserted_count,
+        "inserted_topics": len(topics),
     }
+
 @app.post("/api/admin/send-oc-report-email")
 def send_oc_report_email(
     student_id: Optional[str] = Form(None),
@@ -47034,7 +46767,7 @@ def build_selective_report_html(report):
     
             obtained = item.get("obtained", 0)
             total = item.get("total", 0)
-            return f"{obtained} / {total}"
+            return f"{obtained} / {total} ({pct(subject)}%)"
     
         # Old float structure
         if subject == "writing":
@@ -47058,7 +46791,6 @@ def build_selective_report_html(report):
         <div class='section'>
             <h2>{title}</h2>
             <p><strong>Score:</strong> {score(key)}</p>
-            <p><strong>Accuracy:</strong> {pct(key)}%</p>
             <p><strong>Performance Level:</strong> {level(pct(key))}</p>
         </div>
         """
@@ -47378,375 +47110,65 @@ def get_questions(
 
     return result
  
+@app.post("/api/ai/explain-question")
+def explain_exam_question(
+    req: ExplainExamQuestionRequest,
+    db: Session = Depends(get_db)
+):
+    student = None
+    if req.student_id:
+        student = (
+            db.query(Student)
+            .filter(
+                func.lower(Student.student_id)
+                == func.lower(req.student_id.strip())
+            )
+            .first()
+        )
+    year = re.search(r"\d+", str(student.student_year or "")) if student else None
+    year = f"Year {year.group()}" if year else None
+    # Don't hold a database connection while the AI writes.
+    db.close()
+
+    try:
+        return {"explanation": exam_explanations.explain(client, req.dict(), year)}
+    except Exception as e:
+        print("❌ AI explanation error:", repr(e))
+        raise HTTPException(
+            status_code=502,
+            detail="The explanation could not be written. Please try again."
+        )
+
+
+def explain_for_older_page(request: dict):
+    try:
+        return {"explanation": exam_explanations.explain(client, request)}
+    except Exception as e:
+        print("❌ AI explanation error:", repr(e))
+        return {"explanation": "Failed to generate explanation."}
+
+
 @app.post("/api/ai/explain-question-selective-reading")
-def explain_question_reading(req: ExplainReadingRequest):
-
-    print("\n================ AI SELECTIVE READING EXPLANATION =================")
-
-    try:
-        print("📥 Question text:", req.question_text)
-        print("📥 Options:", req.options)
-        print("📥 Correct answer:", req.correct_answer)
-        print("📥 Passage:", req.passage)
-
-        # -------------------------------
-        # Extract question text
-        # -------------------------------
-        question_text = req.question_text or ""
-
-        # -------------------------------
-        # Extract passage text
-        # -------------------------------
-        passage_text = ""
-
-        if req.passage and isinstance(req.passage, dict):
-
-            if req.passage.get("title"):
-                passage_text += f"{req.passage['title']}\n"
-
-            if req.passage.get("content"):
-                passage_text += req.passage["content"] + "\n"
-
-            if req.passage.get("paragraphs"):
-                for _, p in req.passage["paragraphs"].items():
-                    passage_text += p + " "
-
-            if req.passage.get("extracts"):
-                for _, ex in req.passage["extracts"].items():
-                    passage_text += ex + " "
-
-        # -------------------------------
-        # Format options
-        # -------------------------------
-        options_text = "\n".join(
-            [f"{k}: {v}" for k, v in (req.options or {}).items()]
-        )
-
-        # -------------------------------
-        # Prompt
-        # -------------------------------
-        prompt = f"""
-You are an expert tutor for Selective School reading comprehension exams.
-
-Your goal is to help the student understand how to find the correct answer using the passage.
-
-Passage:
-{passage_text}
-
-Question:
-{question_text}
-
-Options:
-{options_text}
-
-Correct Answer: {req.correct_answer}
-
-Instructions:
-1. Identify what the question is testing (main idea, inference, tone, detail, etc.).
-2. Point to the relevant part of the passage.
-3. Explain step-by-step how that part leads to the correct answer.
-4. Briefly explain why the other options are incorrect.
-5. Use simple, student-friendly language.
-6. Keep explanation concise (100–130 words).
-7. Use **bold headings**.
-
-Structure:
-
-**What this question is testing**
-...
-
-**Where to look in the passage**
-...
-
-**Why the correct answer is right**
-...
-
-**Why the other options are incorrect**
-...
-"""
-
-        # -------------------------------
-        # OpenAI call
-        # -------------------------------
-        response = client.chat.completions.create(
-            model="gpt-4.1-mini",
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.2
-        )
-
-        explanation = response.choices[0].message.content
-
-        return {
-            "explanation": explanation
-        }
-
-    except Exception as e:
-        print("❌ ERROR:", str(e))
-
-        return {
-            "explanation": "Failed to generate explanation.",
-            "error": str(e)
-        }
 @app.post("/api/ai/explain-question-naplan-reading")
-def explain_question_reading(req: ExplainNaplanReadingRequest):
+def explain_question_reading(req: ExplainReadingRequest):
+    return explain_for_older_page({
+        "subject": "Reading",
+        "question": req.dict(),
+        "passage": req.passage
+    })
 
-    print("\n================ AI SELECTIVE READING EXPLANATION =================")
 
-    try:
-        print("📥 Question text:", req.question_text)
-        print("📥 Options:", req.options)
-        print("📥 Correct answer:", req.correct_answer)
-        print("📥 Passage:", req.passage)
-
-        # -------------------------------
-        # Normalize correct answer
-        # -------------------------------
-        def normalize_correct_answer_safe_naplan_reading(correct_answer):
-            if correct_answer is None:
-                return []
-
-            if isinstance(correct_answer, list):
-                return correct_answer
-
-            if isinstance(correct_answer, dict):
-                return list(correct_answer.values())
-
-            if isinstance(correct_answer, str):
-                try:
-                    parsed = json.loads(correct_answer.replace("'", '"'))
-                    if isinstance(parsed, list):
-                        return parsed
-                    return [str(parsed)]
-                except:
-                    return [correct_answer]
-
-            return [str(correct_answer)]
-
-        correct_keys = normalize_correct_answer_safe_naplan_reading(req.correct_answer)
-
-        # Map to labels (A → actual text)
-        option_map = req.options or {}
-
-        correct_labels = [
-            f"{k}: {option_map.get(k, k)}"
-            for k in correct_keys
-        ]
-
-        correct_answer_text = ", ".join(correct_labels) if correct_labels else "—"
-
-        # -------------------------------
-        # Extract question text
-        # -------------------------------
-        question_text = req.question_text or ""
-
-        # -------------------------------
-        # Extract passage text (FIXED)
-        # -------------------------------
-        passage_text = ""
-
-        if req.passage and isinstance(req.passage, dict):
-
-            # Case: extracts is a LIST (your current case)
-            extracts = req.passage.get("extracts")
-
-            if isinstance(extracts, list):
-                for ex in extracts:
-                    title = ex.get("title", "")
-                    content = ex.get("content", "")
-
-                    if title:
-                        passage_text += f"{title}\n"
-
-                    if content:
-                        passage_text += content + "\n"
-
-            # Case: extracts as dict (fallback safety)
-            elif isinstance(extracts, dict):
-                for _, ex in extracts.items():
-                    passage_text += str(ex) + "\n"
-
-        # -------------------------------
-        # Format options
-        # -------------------------------
-        options_text = "\n".join(
-            [f"{k}: {v}" for k, v in option_map.items()]
-        )
-
-        # -------------------------------
-        # Prompt
-        # -------------------------------
-        prompt = f"""
-You are an expert tutor for Selective School reading comprehension exams.
-
-Your goal is to help the student understand how to find the correct answer using the passage.
-
-Passage:
-{passage_text}
-
-Question:
-{question_text}
-
-Options:
-{options_text}
-
-Correct Answer: {correct_answer_text}
-
-Instructions:
-1. Identify what the question is testing (main idea, inference, tone, detail, etc.).
-2. Point to the relevant part of the passage.
-3. Explain step-by-step how that part leads to the correct answer.
-4. Briefly explain why the other options are incorrect.
-5. Use simple, student-friendly language.
-6. Keep explanation concise (100–130 words).
-7. Use **bold headings**.
-
-Structure:
-
-**What this question is testing**
-...
-
-**Where to look in the passage**
-...
-
-**Why the correct answer is right**
-...
-
-**Why the other options are incorrect**
-...
-"""
-
-        # -------------------------------
-        # OpenAI call
-        # -------------------------------
-        response = client.chat.completions.create(
-            model="gpt-4.1-mini",
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.2
-        )
-
-        explanation = response.choices[0].message.content
-
-        return {
-            "explanation": explanation
-        }
-
-    except Exception as e:
-        print("❌ ERROR:", str(e))
-
-        return {
-            "explanation": "Failed to generate explanation.",
-            "error": str(e)
-        }     
 @app.post("/api/ai/explain-question-TS")
 def explain_question_ts(req: ExplainQuestionRequest):
-
-    print("\n================ AI EXPLANATION REQUEST ================")
-
-    try:
-        # -------------------------------
-        # Log incoming payload
-        # -------------------------------
-        print("📥 Raw request object:", req)
-        print("📥 Question blocks:", req.question)
-        print("📥 Options:", req.options)
-        print("📥 Correct answer:", req.correct_answer)
-
-        # -------------------------------
-        # Extract question text
-        # -------------------------------
-        question_text = " ".join(
-            block.get("content", "")
-            for block in req.question
-            if block.get("type") == "text"
-        )
-
-        print("🧠 Extracted question_text:", question_text)
-
-        # -------------------------------
-        # Format options
-        # -------------------------------
-        options_text = "\n".join(
-            [f"{k}: {v}" for k, v in req.options.items()]
-        )
-
-        print("🧠 Formatted options_text:")
-        print(options_text)
-
-        # -------------------------------
-        # Build prompt
-        # -------------------------------
-        prompt = f"""
-You are an expert tutor for NSW Selective Thinking Skills exams.
-
-Your job is to explain the reasoning clearly so that a student understands
-how to solve the problem, not just which answer is correct.
-
-Question:
-{question_text}
-
-Options:
-{options_text}
-
-Correct Answer: {req.correct_answer}
-
-Instructions:
-1. First identify the key pattern, rule, or reasoning used in the question.
-2. Explain step-by-step how the pattern or logic leads to the correct answer.
-3. Then briefly explain why each of the other options is incorrect.
-4. Focus on explaining the reasoning pattern that students should notice.
-5. Use simple and clear language suitable for students preparing for the Selective test.
-6. Format section headings using **bold text**.
-7. Keep the explanation concise (about 100–130 words).
-Structure the explanation like this:
-
-**Reasoning / Pattern**
-Explain the rule or logic used.
-
-**Why the correct answer works**
-Explain how option {req.correct_answer} follows the rule.
-
-**Why the other options are incorrect**
-Briefly explain why each remaining option does not fit the pattern.
-"""
-
-        print("📤 Prompt sent to AI:")
-        print(prompt)
-
-        # -------------------------------
-        # Call OpenAI
-        # -------------------------------
-        print("🚀 Calling OpenAI model...")
-
-        response = client.chat.completions.create(
-            model="gpt-4.1-mini",
-            messages=[
-                {"role": "user", "content": prompt}
-            ],
-            temperature=0.2
-        )
-
-        print("✅ OpenAI response received")
-
-        explanation = response.choices[0].message.content
-
-        print("🧾 AI Explanation:")
-        print(explanation)
-
-        print("========================================================\n")
-
-        return {
-            "explanation": explanation
+    return explain_for_older_page({
+        "question": {
+            "question_blocks": req.question,
+            "options": req.options,
+            "correct_answer": req.correct_answer
         }
+    })
 
-    except Exception as e:
-        print("❌ AI explanation error:", str(e))
 
-        return {
-            "explanation": "Failed to generate explanation.",
-            "error": str(e)
-        }
-      
- 
 @app.get("/naplan/numeracy/class-years")
 def get_naplan_numeracy_class_years(db: Session = Depends(get_db)):
     years = (
@@ -55198,18 +54620,6 @@ def get_homework_review_mathematical_reasoning(
     print(f"✅ Using homework_attempt_id: {homework_attempt_id}")
 
     # ==================================================
-    # 2️⃣ Validate ownership
-    # ==================================================
-    if attempt.student_id != internal_student_id:
-        print("❌ Ownership mismatch")
-        raise HTTPException(
-            status_code=404,
-            detail="Homework attempt not found for this student"
-        )
-
-    print("✅ Homework attempt verified")
-
-    # ==================================================
     # 3️⃣ Fetch responses
     # ==================================================
     print("📥 Fetching homework responses...")
@@ -57497,21 +56907,21 @@ def get_homework_cumulative_report(
                     )
                     continue
 
+                evaluation = responses[0].ai_evaluation_json
+                max_score = writing_max_score(evaluation)
                 score = round(
                     sum(writing_scores) / len(writing_scores),
                     2
                 )
 
-                accuracy = round(
-                    (score / 25) * 100,
-                    2
-                )
+                accuracy = get_writing_percent(score, evaluation)
 
                 attempted = 1
+                total_questions = 1
                 correct = None
 
             else:
-                attempted = len(responses)
+                attempted = sum(1 for r in responses if exam_scores.was_attempted(r))
 
                 correct = sum(
                     1
@@ -57519,13 +56929,11 @@ def get_homework_cumulative_report(
                     if r.is_correct
                 )
 
-                accuracy = (
-                    round((correct / attempted) * 100, 2)
-                    if attempted > 0
-                    else 0
-                )
+                max_score = None
+                accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-                score = accuracy
+                total_questions = len(responses)
+                score = exam_scores.score_percent(correct, total_questions)
 
 
             # --------------------------------------------------
@@ -57642,9 +57050,11 @@ def get_homework_cumulative_report(
                 {
                     "date": local_date(attempt_completed_at, center_tz).isoformat(),
                     "questions_attempted": attempted,
+                    "total_questions": total_questions,
                     "correct_answers": correct,
                     "accuracy": accuracy,
                     "score": score,
+                    "max_score": max_score,
                 }
             )
 
@@ -57670,6 +57080,10 @@ def get_homework_cumulative_report(
         first = results[0]
         last = results[-1]
 
+        # Essays can be out of different totals, so compare percentages.
+        measure = (
+            "accuracy" if subject.lower() in ("writing", "naplan_writing") else "score"
+        )
         summary = {
             "first_attempt_score": first["score"],
             "latest_attempt_score": last["score"],
@@ -57685,9 +57099,9 @@ def get_homework_cumulative_report(
             ),
             "trend": (
                 "improving"
-                if last["accuracy"] > first["accuracy"]
+                if last[measure] > first[measure]
                 else "declining"
-                if last["accuracy"] < first["accuracy"]
+                if last[measure] < first[measure]
                 else "stable"
             ),
         }
@@ -59714,7 +59128,7 @@ def get_student_cumulative_report(
             )
 
             # Questions actually attempted = correct + incorrect
-            attempted = correct + incorrect
+            attempted = sum(1 for r in responses if exam_scores.was_attempted(r))
 
             print("     total_topic_questions:", total_topic_questions)
             print("     questions_attempted:", attempted)
@@ -59728,17 +59142,10 @@ def get_student_cumulative_report(
                 continue
 
             # Accuracy = Correct / Actually Attempted Questions
-            accuracy = (
-                round((correct / attempted) * 100, 2)
-                if attempted > 0
-                else 0.0
-            )
+            accuracy = exam_scores.accuracy_percent(correct, attempted)
 
             # Score = Correct / Total Questions in Selected Topic
-            score = round(
-                (correct / total_topic_questions) * 100,
-                2
-            )
+            score = exam_scores.score_percent(correct, total_topic_questions)
 
             print("     accuracy:", accuracy)
             print("     score:", score)
@@ -59785,9 +59192,9 @@ def get_student_cumulative_report(
             ),
             "trend": (
                 "improving"
-                if last["accuracy"] > first["accuracy"]
+                if last["score"] > first["score"]
                 else "declining"
-                if last["accuracy"] < first["accuracy"]
+                if last["score"] < first["score"]
                 else "stable"
             ),
         }
@@ -60056,13 +59463,6 @@ def get_student_cumulative_report_overall(
             ResponseModel.__name__,
         )
 
-        attempt_column = ResponseModel.exam_attempt_id
-
-        print(
-            "🔎 ATTEMPT COLUMN:",
-            attempt_column.key
-        )
-
         # --------------------------------------------------
         # 4️⃣ Process each attempt
         # --------------------------------------------------
@@ -60094,10 +59494,16 @@ def get_student_cumulative_report_overall(
                     print("⚠️ Writing score missing in admin report")
                     continue
 
+                writing_attempt = db.get(StudentExamWriting, exam_attempt_id)
+                evaluation = writing_attempt.ai_evaluation_json if writing_attempt else None
+                max_score = writing_max_score(evaluation)
+
                 correct = attempt.overall_score
-                attempted = 25
+                attempted = max_score
+                total_questions = max_score
                 accuracy = round((correct / attempted) * 100, 2)
-                score = accuracy
+                # Marks, as in the homework report. The percentage is in accuracy.
+                score = correct
 
                 print("writing_score:", correct)
 
@@ -60175,7 +59581,7 @@ def get_student_cumulative_report_overall(
                     print("⚠️ No responses found")
                     continue
 
-                attempted = len(responses)
+                attempted = sum(1 for r in responses if exam_scores.was_attempted(r))
 
                 correct = sum(
                     1
@@ -60183,12 +59589,11 @@ def get_student_cumulative_report_overall(
                     if r.is_correct
                 )
 
-                accuracy = round(
-                    (correct / attempted) * 100,
-                    2
-                )
+                max_score = None
+                accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-                score = accuracy
+                total_questions = len(responses)
+                score = exam_scores.score_percent(correct, total_questions)
 
             # --------------------------------------------------
             # Attempt result
@@ -60200,9 +59605,11 @@ def get_student_cumulative_report_overall(
             results.append({
                 "date": local_date(attempt_created_at, center_tz).isoformat(),
                 "questions_attempted": attempted,
+                "total_questions": total_questions,
                 "correct_answers": correct,
                 "accuracy": accuracy,
                 "score": score,
+                "max_score": max_score,
             })
 
         # --------------------------------------------------
@@ -60224,6 +59631,8 @@ def get_student_cumulative_report_overall(
         first = results[0]
         last = results[-1]
 
+        # Essays can be out of different totals, so compare percentages.
+        measure = "accuracy" if exam == "writing" else "score"
         summary = {
             "first_attempt_score": first["score"],
             "latest_attempt_score": last["score"],
@@ -60235,9 +59644,9 @@ def get_student_cumulative_report_overall(
             ),
             "trend": (
                 "improving"
-                if last["accuracy"] > first["accuracy"]
+                if last[measure] > first[measure]
                 else "declining"
-                if last["accuracy"] < first["accuracy"]
+                if last[measure] < first[measure]
                 else "stable"
             ),
         }
@@ -60275,37 +59684,16 @@ def compute_student_scores_from_responses(raw_rows):
     attempts = {}
 
     for r in raw_rows:
-        key = (r.student_id, r.exam_attempt_id)
-
-        if key not in attempts:
-            attempts[key] = {"total": 0, "correct": 0}
-
-        attempts[key]["total"] += 1
-
-        if r.is_correct:
-            attempts[key]["correct"] += 1
+        attempts.setdefault((r.student_id, r.exam_attempt_id), []).append(r)
 
     results = []
 
-    MINIMUM_ATTEMPT_QUESTIONS = 1
-
-    for (sid, _), v in attempts.items():
-
-        total = v["total"]
-        correct = v["correct"]
-
-        # 🚫 Ignore incomplete / abandoned attempts
-        if total < MINIMUM_ATTEMPT_QUESTIONS:
-            continue
-
-        score = round(
-            (correct / total) * 100
-        ) if total else 0
-
+    for (sid, _), rows in attempts.items():
+        counts = exam_scores.count_answers(rows)
         results.append({
             "student_id": sid,
-            "score": score,
-            "accuracy": score
+            "score": round(counts["score"]),
+            "accuracy": round(counts["accuracy"])
         })
 
     return results
@@ -60524,7 +59912,8 @@ def class_exam_report(
                             StudentExamReportReading.session_id.label(
                                 "exam_attempt_id"
                             ),
-                            StudentExamReportReading.is_correct
+                            StudentExamReportReading.is_correct,
+                            StudentExamReportReading.selected_answer
                         )
                         .filter(
                             StudentExamReportReading.session_id.in_(
@@ -60623,7 +60012,8 @@ def class_exam_report(
                         db.query(
                             ResponseModel.student_id,
                             ResponseModel.exam_attempt_id,
-                            ResponseModel.is_correct
+                            ResponseModel.is_correct,
+                            ResponseModel.selected_option
                         )
                         .filter(
                             ResponseModel.exam_attempt_id.in_(attempt_ids)
@@ -60734,7 +60124,8 @@ def class_exam_report(
                     db.query(
                         StudentExamResponseOCThinkingSkills.student_id,
                         StudentExamResponseOCThinkingSkills.exam_attempt_id,
-                        StudentExamResponseOCThinkingSkills.is_correct
+                        StudentExamResponseOCThinkingSkills.is_correct,
+                        StudentExamResponseOCThinkingSkills.selected_option
                     )
                     .join(
                         StudentExamOCThinkingSkills,
@@ -60804,7 +60195,8 @@ def class_exam_report(
                     db.query(
                         StudentExamResponseOCMathematicalReasoning.student_id,
                         StudentExamResponseOCMathematicalReasoning.exam_attempt_id,
-                        StudentExamResponseOCMathematicalReasoning.is_correct
+                        StudentExamResponseOCMathematicalReasoning.is_correct,
+                        StudentExamResponseOCMathematicalReasoning.selected_option
                     )
                     .join(
                         StudentExamOCMathematicalReasoning,
@@ -60909,7 +60301,8 @@ def class_exam_report(
                             StudentExamReportOCReading.session_id.label(
                                 "exam_attempt_id"
                             ),
-                            StudentExamReportOCReading.is_correct
+                            StudentExamReportOCReading.is_correct,
+                            StudentExamReportOCReading.selected_answer
                         )
                         .filter(
                             StudentExamReportOCReading.session_id.in_(
@@ -61035,7 +60428,8 @@ def class_exam_report(
                     db.query(
                         StudentExamResponseNaplanNumeracy.student_id,
                         StudentExamResponseNaplanNumeracy.exam_attempt_id,
-                        StudentExamResponseNaplanNumeracy.is_correct
+                        StudentExamResponseNaplanNumeracy.is_correct,
+                        StudentExamResponseNaplanNumeracy.selected_option
                     )
                     .join(
                         StudentExamNaplanNumeracy,
@@ -61133,7 +60527,8 @@ def class_exam_report(
                     db.query(
                         StudentExamResponseNaplanLanguageConventions.student_id,
                         StudentExamResponseNaplanLanguageConventions.exam_attempt_id,
-                        StudentExamResponseNaplanLanguageConventions.is_correct
+                        StudentExamResponseNaplanLanguageConventions.is_correct,
+                        StudentExamResponseNaplanLanguageConventions.selected_option
                     )
                     .filter(
                         StudentExamResponseNaplanLanguageConventions.exam_attempt_id.in_(
@@ -61221,7 +60616,8 @@ def class_exam_report(
                     db.query(
                         StudentExamResponseNaplanReading.student_id,
                         StudentExamResponseNaplanReading.exam_attempt_id,
-                        StudentExamResponseNaplanReading.is_correct
+                        StudentExamResponseNaplanReading.is_correct,
+                        StudentExamResponseNaplanReading.selected_option
                     )
                     .filter(
                         StudentExamResponseNaplanReading.exam_attempt_id.in_(
@@ -63792,23 +63188,17 @@ def get_student_exam_report_oc(
     # --------------------------------------------------
     # 4️⃣ Summary
     # --------------------------------------------------
-    total = len(responses)
-    attempted = sum(1 for r in responses if r.is_correct is not None)
-    correct = sum(1 for r in responses if r.is_correct is True)
-    incorrect = sum(1 for r in responses if r.is_correct is False)
-    not_attempted = total - attempted
-
-    accuracy = round((correct / attempted) * 100) if attempted else 0
-    result = "Pass" if accuracy >= 50 else "Fail"
+    counts = exam_scores.count_answers(responses)
+    result = "Pass" if counts["score"] >= 50 else "Fail"
 
     summary = {
-        "total_questions": total,
-        "attempted": attempted,
-        "correct": correct,
-        "incorrect": incorrect,
-        "not_attempted": not_attempted,
-        "accuracy": accuracy,
-        "score": accuracy,
+        "total_questions": counts["total"],
+        "attempted": counts["attempted"],
+        "correct": counts["correct"],
+        "incorrect": counts["incorrect"],
+        "not_attempted": counts["not_attempted"],
+        "accuracy": counts["accuracy"],
+        "score": counts["score"],
         "result": result,
     }
 
@@ -63821,42 +63211,11 @@ def get_student_exam_report_oc(
     else:
         student_filter = Model.student_id == student.id
     
-    topic_rows = (
-        db.query(
-            Model.topic,
-            func.count().label("total"),
-            func.count(case((Model.is_correct.isnot(None), 1))).label("attempted"),
-            func.count(case((Model.is_correct.is_(True), 1))).label("correct"),
-            func.count(case((Model.is_correct.is_(False), 1))).label("incorrect"),
-        )
-        .filter(
-            student_filter,
-            Model.exam_attempt_id == exam_attempt_id
-        )
-        .group_by(Model.topic)
-        .all()
-    )
-
-    topics = []
-    improvement_areas = []
-
-    for row in topic_rows:
-        accuracy_pct = round((row.correct / row.attempted) * 100) if row.attempted else 0
-        weakness = 100 - accuracy_pct
-
-        topics.append({
-            "topic": row.topic,
-            "total": row.total,
-            "attempted": row.attempted,
-            "correct": row.correct,
-            "incorrect": row.incorrect,
-            "accuracy": accuracy_pct,
-        })
-
-        improvement_areas.append({
-            "topic": row.topic,
-            "weakness": weakness,
-        })
+    topics = exam_scores.count_answers_by_topic(responses)
+    improvement_areas = [
+        {"topic": t["topic"], "weakness": round(100 - t["score"], 2)}
+        for t in topics
+    ]
 
     print("✅ OC report generated")
     print("=" * 80 + "\n")
@@ -63958,65 +63317,28 @@ def get_student_exam_report_naplan(
     # --------------------------------------------------
     # 4️⃣ Summary
     # --------------------------------------------------
-    total = len(responses)
-    attempted = sum(1 for r in responses if r.is_correct is not None)
-    correct = sum(1 for r in responses if r.is_correct is True)
-    incorrect = sum(1 for r in responses if r.is_correct is False)
-    not_attempted = total - attempted
-
-    accuracy = round((correct / attempted) * 100) if attempted else 0
-    result = "Pass" if accuracy >= 50 else "Fail"
+    counts = exam_scores.count_answers(responses)
+    result = "Pass" if counts["score"] >= 50 else "Fail"
 
     summary = {
-        "total_questions": total,
-        "attempted": attempted,
-        "correct": correct,
-        "incorrect": incorrect,
-        "not_attempted": not_attempted,
-        "accuracy": accuracy,
-        "score": accuracy,
+        "total_questions": counts["total"],
+        "attempted": counts["attempted"],
+        "correct": counts["correct"],
+        "incorrect": counts["incorrect"],
+        "not_attempted": counts["not_attempted"],
+        "accuracy": counts["accuracy"],
+        "score": counts["score"],
         "result": result,
     }
 
     # --------------------------------------------------
     # 5️⃣ Topic aggregation
     # --------------------------------------------------
-    topic_rows = (
-        db.query(
-            Model.topic,
-            func.count().label("total"),
-            func.count(case((Model.is_correct.isnot(None), 1))).label("attempted"),
-            func.count(case((Model.is_correct.is_(True), 1))).label("correct"),
-            func.count(case((Model.is_correct.is_(False), 1))).label("incorrect"),
-        )
-        .filter(
-            Model.student_id == student.id,
-            Model.exam_attempt_id == exam_attempt_id
-        )
-        .group_by(Model.topic)
-        .all()
-    )
-
-    topics = []
-    improvement_areas = []
-
-    for row in topic_rows:
-        accuracy_pct = round((row.correct / row.attempted) * 100) if row.attempted else 0
-        weakness = 100 - accuracy_pct
-
-        topics.append({
-            "topic": row.topic,
-            "total": row.total,
-            "attempted": row.attempted,
-            "correct": row.correct,
-            "incorrect": row.incorrect,
-            "accuracy": accuracy_pct,
-        })
-
-        improvement_areas.append({
-            "topic": row.topic,
-            "weakness": weakness,
-        })
+    topics = exam_scores.count_answers_by_topic(responses)
+    improvement_areas = [
+        {"topic": t["topic"], "weakness": round(100 - t["score"], 2)}
+        for t in topics
+    ]
 
     print("✅ Naplan report generated")
     print("=" * 80 + "\n")
@@ -64154,65 +63476,28 @@ def get_student_exam_report(
     # --------------------------------------------------
     # 3️⃣ Overall summary
     # --------------------------------------------------
-    total = len(responses)
-    attempted = sum(1 for r in responses if r.is_correct is not None)
-    correct = sum(1 for r in responses if r.is_correct is True)
-    incorrect = sum(1 for r in responses if r.is_correct is False)
-    not_attempted = total - attempted
-
-    accuracy = round((correct / attempted) * 100) if attempted else 0
-    result = "Pass" if accuracy >= 50 else "Fail"
+    counts = exam_scores.count_answers(responses)
+    result = "Pass" if counts["score"] >= 50 else "Fail"
 
     summary = {
-        "total_questions": total,
-        "attempted": attempted,
-        "correct": correct,
-        "incorrect": incorrect,
-        "not_attempted": not_attempted,
-        "accuracy": accuracy,
-        "score": accuracy,
+        "total_questions": counts["total"],
+        "attempted": counts["attempted"],
+        "correct": counts["correct"],
+        "incorrect": counts["incorrect"],
+        "not_attempted": counts["not_attempted"],
+        "accuracy": counts["accuracy"],
+        "score": counts["score"],
         "result": result,
     }
 
     # --------------------------------------------------
     # 4️⃣ Topic-wise aggregation
     # --------------------------------------------------
-    topic_rows = (
-       db.query(
-           ResponseModel.topic,
-           func.count().label("total"),
-           func.count(case((ResponseModel.is_correct.isnot(None), 1))).label("attempted"),
-           func.count(case((ResponseModel.is_correct.is_(True), 1))).label("correct"),
-           func.count(case((ResponseModel.is_correct.is_(False), 1))).label("incorrect"),
-       )
-       .filter(
-           ResponseModel.student_id == student.id,
-           get_attempt_filter(ResponseModel, exam_attempt_id)
-       )
-       .group_by(ResponseModel.topic)
-       .all()
-   )
-
-    topics = []
-    improvement_areas = []
-
-    for row in topic_rows:
-        accuracy_pct = round((row.correct / row.attempted) * 100) if row.attempted else 0
-        weakness = 100 - accuracy_pct
-
-        topics.append({
-            "topic": row.topic,
-            "total": row.total,
-            "attempted": row.attempted,
-            "correct": row.correct,
-            "incorrect": row.incorrect,
-            "accuracy": accuracy_pct,
-        })
-
-        improvement_areas.append({
-            "topic": row.topic,
-            "weakness": weakness,
-        })
+    topics = exam_scores.count_answers_by_topic(responses)
+    improvement_areas = [
+        {"topic": t["topic"], "weakness": round(100 - t["score"], 2)}
+        for t in topics
+    ]
 
     # --------------------------------------------------
     # 5️⃣ Final payload
@@ -64316,7 +63601,7 @@ def get_homework_writing_report(
     return {
         "exam_type": "Writing",
         "score": score,
-        "max_score": 25,
+        "max_score": writing_max_score(evaluation),
 
         "selective_readiness_band": band,
 
@@ -64379,7 +63664,7 @@ def get_oc_writing_result(
     return {
         "exam_type": "Writing",
         "score": admin_report.overall_score,
-        "max_score": 25,
+        "max_score": writing_max_score(snapshot.ai_evaluation_json),
         "selective_readiness_band": admin_report.readiness_band,
         "evaluation": snapshot.ai_evaluation_json,
         "attempt_id": attempt_id,
@@ -64444,7 +63729,7 @@ def get_writing_result(
     return {
         "exam_type": "Writing",
         "score": admin_report.overall_score,
-        "max_score": 25,
+        "max_score": writing_max_score(snapshot.ai_evaluation_json),
 
         "selective_readiness_band": admin_report.readiness_band,
 
@@ -64498,19 +63783,21 @@ def get_student_writing_report(
     if not exam_state or not exam_state.ai_evaluation_json:
         raise HTTPException(500, "Writing evaluation not available")
 
+    evaluation = exam_state.ai_evaluation_json
+
     # 4️⃣ Return data in SAME SHAPE as MCQ reports
     return {
         "exam": "writing",
         "date": local_date(report.created_at, center_tz).isoformat(),
 
         "summary": {
-            "total_questions": 25,
-            "attempted": 25,
+            "total_questions": writing_max_score(evaluation),
+            "attempted": writing_max_score(evaluation),
             "correct": report.overall_score,
-            "incorrect": 25 - report.overall_score,
+            "incorrect": writing_max_score(evaluation) - report.overall_score,
             "not_attempted": 0,
-            "accuracy": round((report.overall_score / 25) * 100),
-            "score": round((report.overall_score / 25) * 100),
+            "accuracy": round(get_writing_percent(report.overall_score, evaluation)),
+            "score": round(get_writing_percent(report.overall_score, evaluation)),
             "result": report.readiness_band,
         },
 
@@ -64550,7 +63837,8 @@ def get_student_writing_cumulative(
         query = (
             db.query(
                 AdminExamResponseWriting.created_at,
-                AdminExamResponseWriting.writing_score
+                AdminExamResponseWriting.writing_score,
+                AdminExamResponseWriting.ai_evaluation_json
             )
             .filter(
                 func.lower(AdminExamResponseWriting.student_id)
@@ -64577,7 +63865,12 @@ def get_student_writing_cumulative(
         query = (
             db.query(
                 AdminExamReport.created_at,
-                AdminExamReport.overall_score
+                AdminExamReport.overall_score,
+                StudentExamWriting.ai_evaluation_json
+            )
+            .outerjoin(
+                StudentExamWriting,
+                StudentExamWriting.id == AdminExamReport.exam_attempt_id
             )
             .filter(
                 func.lower(AdminExamReport.student_id)
@@ -64602,9 +63895,10 @@ def get_student_writing_cumulative(
         {
             "date": local_date(created_at, center_tz).isoformat(),
             "score": score,
-            "accuracy": round((score / 25) * 100)
+            "max_score": writing_max_score(evaluation),
+            "accuracy": round(get_writing_percent(score, evaluation))
         }
-        for created_at, score in rows
+        for created_at, score, evaluation in rows
     ]
 
     return {
@@ -66401,6 +65695,7 @@ async def bulk_users_exam_module(
             )
 
             db.add(student)
+            place_student_for_interviews(db, student)
             db.commit()
             db.refresh(student)
 
@@ -66665,6 +65960,7 @@ async def bulk_users_exam_module(
             )
 
             db.add(student)
+            place_student_for_interviews(db, student)
             db.commit()
             db.refresh(student)
 
@@ -67109,15 +66405,6 @@ def sync_selective_homework_profile_report_record(
     thinking_percent = get_percent("thinking_skills")
     writing_percent = get_percent("writing")
 
-    # All four homework scores are already percentages.
-    profile_score = round(
-        reading_percent * 0.30
-        + maths_percent * 0.30
-        + thinking_percent * 0.25
-        + writing_percent * 0.15,
-        2
-    )
-
     student_gender = student.gender or "Unknown"
     student_year = student.student_year
 
@@ -67132,6 +66419,10 @@ def sync_selective_homework_profile_report_record(
                 SelectiveHomeworkProfileReport.exam_date == exam_date
             )
             .first()
+        )
+
+        profile_score = selective_profile.profile_score(
+            reading_percent, maths_percent, thinking_percent, writing_percent, row
         )
 
         if row is None:
@@ -67278,17 +66569,6 @@ def sync_selective_profile_report_record(
     writing_raw = helper_extract_component_percent("writing")
     writing_percent = round((writing_raw / 25) * 100, 2)
 
-    # --------------------------------------------
-    # Weighted profile score
-    # --------------------------------------------
-    profile_score = round(
-        (reading_percent * 0.30) +
-        (maths_percent * 0.30) +
-        (thinking_percent * 0.25) +
-        (writing_percent * 0.15),
-        2
-    )
-
     student_gender = student.gender or "Unknown"
     student_year = student.student_year
 
@@ -67303,6 +66583,10 @@ def sync_selective_profile_report_record(
                 SelectiveProfileReport.exam_date == exam_date
             )
             .first()
+        )
+
+        profile_score = selective_profile.profile_score(
+            reading_percent, maths_percent, thinking_percent, writing_percent, existing
         )
 
         if existing:
@@ -68108,6 +67392,15 @@ def generate_overall_selective_report(
             "percent": report.overall_score
         }
 
+    # Readiness counts writing as a mark out of 25, whatever it was marked out of.
+    writing_attempt = db.get(
+        StudentExamWriting, reports_by_subject["writing"].exam_attempt_id
+    )
+    evaluation = writing_attempt.ai_evaluation_json if writing_attempt else None
+    writing_mark = components["writing"]["percent"]
+    if writing_mark is not None and writing_max_score(evaluation) != 25:
+        components["writing"]["percent"] = get_writing_percent(writing_mark, evaluation) / 4
+
     # --------------------------------------------------
     # 6️⃣ Compute overall %
     # --------------------------------------------------
@@ -68144,9 +67437,8 @@ def generate_overall_selective_report(
     # --------------------------------------------------
     # 8️⃣ Store snapshot (optional improvement)
     # --------------------------------------------------
-    overall_report = AdminOverallSelectiveReport(
-        student_id=student_id,
-        exam_date=exam_date,
+    # Opening the report again must not save another copy of the same result.
+    report_values = dict(
         overall_percent=overall_percent,
         readiness_band=band,
         school_recommendation=recommended_schools,
@@ -68154,9 +67446,24 @@ def generate_overall_selective_report(
         override_message=override_message,
         components=components
     )
-
-    db.add(overall_report)
-    db.commit()
+    overall_report = (
+        db.query(AdminOverallSelectiveReport)
+        .filter(
+            AdminOverallSelectiveReport.student_id == student_id,
+            AdminOverallSelectiveReport.exam_date == exam_date
+        )
+        .order_by(AdminOverallSelectiveReport.id.desc())
+        .first()
+    )
+    if not overall_report or any(
+        getattr(overall_report, name) != value
+        for name, value in report_values.items()
+    ):
+        overall_report = AdminOverallSelectiveReport(
+            student_id=student_id, exam_date=exam_date, **report_values
+        )
+        db.add(overall_report)
+        db.commit()
     db.refresh(overall_report)
 
     print(overall_report.__dict__)
@@ -68400,6 +67707,15 @@ db: Session = Depends(get_db)
     # --------------------------------------------------
     # 5️⃣ Shape final response
     # --------------------------------------------------
+    writing_attempt_ids = [
+        r.exam_attempt_id for r in reports if r.exam_type.lower() == "writing"
+    ]
+    writing_maximums = {
+        attempt.id: writing_max_score(attempt.ai_evaluation_json)
+        for attempt in db.query(StudentExamWriting).filter(
+            StudentExamWriting.id.in_(writing_attempt_ids)
+        )
+    }
     response = []
     
     for report in reports:
@@ -68433,6 +67749,10 @@ db: Session = Depends(get_db)
             "exam_attempt_id": report.exam_attempt_id,
     
             "overall_score": report.overall_score,
+            "max_score": (
+                writing_maximums.get(report.exam_attempt_id, 25)
+                if exam_type == "writing" else None
+            ),
     
             # ⭐ NEW FIELDS FOR FRONTEND
             "obtained_marks": obtained_marks,
@@ -68958,9 +68278,7 @@ def generate_ai_questions_strict_Mathematical_Reasoning(
     collected = []
     attempts = 0
 
-    location = db.query(FranchiseLocation).first()
-    if not location:
-        raise HTTPException(500, "No franchise location found")
+    country, state = place_for_centre(db, quiz.center_code)
 
     while len(collected) < ai_count and attempts < max_attempts:
         remaining = ai_count - len(collected)
@@ -68979,8 +68297,7 @@ def generate_ai_questions_strict_Mathematical_Reasoning(
             f"Class: {quiz.class_name}\n"
             f"Subject: {quiz.subject}\n"
             f"Topic: {topic_name}\n"
-            f"Country: {location.country}\n"
-            f"State: {location.state}\n\n"
+            f"{place_rule(country, state)}\n\n"
             "Rules:\n"
             "- Exactly one correct option\n"
             "- 4 options per question\n\n"
@@ -68988,13 +68305,14 @@ def generate_ai_questions_strict_Mathematical_Reasoning(
             "[{\"question\":\"...\",\"options\":[\"A\",\"B\",\"C\",\"D\"],\"correct\":\"A\"}]"
         )
 
-        response = client.chat.completions.create(
-            model="gpt-4o-mini",
+        response = ai_models.chat(
+            client,
             messages=[{"role": "system", "content": system_prompt}],
-            temperature=0.4
+            temperature=0.4,
+            effort="low"
         )
 
-        raw_output = response.choices[0].message.content.strip()
+        raw_output = ai_models.json_text(response)
 
         try:
             batch = json.loads(raw_output)
@@ -74639,6 +73957,8 @@ def edit_student_exam_module(
     # Update Fields
     # =========================
 
+    class_before = interview_class(student)
+
     if payload.name is not None:
         student.name = payload.name
 
@@ -74666,6 +73986,11 @@ def edit_student_exam_module(
     if payload.password is not None:
         # Plain text intentionally
         student.password = payload.password
+
+    # Only when the class really changed: the centre may have left a student
+    # out of an event on purpose.
+    if class_before != interview_class(student):
+        place_student_for_interviews(db, student)
 
     db.commit()
     db.refresh(student)
@@ -75015,6 +74340,29 @@ def get_reading_report(
         "exam_id": session.exam_id,
         "answer_count": answer_count
     }
+@app.get("/api/student/homework-report-by-session")
+def get_homework_reading_report_by_session(
+    session_id: int = Query(..., description="Homework reading session ID"),
+    db: Session = Depends(get_db)
+):
+    session = (
+        db.query(StudentHomeworkReading)
+        .filter(StudentHomeworkReading.id == session_id)
+        .first()
+    )
+
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    if not session.finished:
+        raise HTTPException(status_code=400, detail="Homework not finished yet")
+
+    if not session.report_json:
+        raise HTTPException(status_code=404, detail="Report not available")
+
+    return session.report_json
+
+
 @app.get("/api/student/homework-report/reading")
 def get_homework_report_by_exam_id(
     student_id: str = Query(...),
@@ -75221,20 +74569,11 @@ def build_reading_topic_report(
 
         correct = row.get("correct", 0)
         incorrect = row.get("incorrect", 0)
-        not_attempted = row.get("not_attempted", 0)
 
-        accuracy = (
-            row.get("accuracy_percent")
-            or row.get("percent")
-        )
+        attempted = row.get("attempted", 0)
+        not_attempted = total_questions - attempted
 
-        if accuracy is None:
-            accuracy = (
-                (correct / total_questions) * 100
-                if total_questions else 0
-            )
-
-        accuracy = round(float(accuracy), 2)
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
         if accuracy >= 80:
             feedback = (
@@ -75290,18 +74629,15 @@ def build_reading_topic_report(
     overall = report.get("overall", report)
 
     if isinstance(overall, dict):
-        if overall.get("accuracy_percent") is None:
-            score = overall.get("score", 0)
-            total = overall.get("total_questions", 30)
-
-            # If score already looks like a percent, use directly
-            if score > total:
-                overall["accuracy_percent"] = round(float(score), 2)
-            else:
-                overall["accuracy_percent"] = (
-                    round((score / total) * 100, 2)
-                    if total else 0
-                )
+        overall = {
+            **overall,
+            "accuracy_percent": exam_scores.accuracy_percent(
+                overall.get("correct", 0), overall.get("attempted", 0)
+            ),
+            "score_percent": exam_scores.score_percent(
+                overall.get("correct", 0), overall.get("total_questions", 0)
+            ),
+        }
 
     print("📈 Overall summary keys:",
           list(overall.keys()) if isinstance(overall, dict) else "non-dict")
@@ -75464,20 +74800,11 @@ def build_oc_reading_topic_report(
 
         correct = row.get("correct", 0)
         incorrect = row.get("incorrect", 0)
-        not_attempted = row.get("not_attempted", 0)
 
-        accuracy = (
-            row.get("accuracy_percent")
-            or row.get("percent")
-        )
+        attempted = row.get("attempted", 0)
+        not_attempted = total_questions - attempted
 
-        if accuracy is None:
-            accuracy = (
-                (correct / total_questions) * 100
-                if total_questions else 0
-            )
-
-        accuracy = round(float(accuracy), 2)
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
         if accuracy >= 80:
             feedback = (
@@ -75533,18 +74860,15 @@ def build_oc_reading_topic_report(
     overall = report.get("overall", report)
 
     if isinstance(overall, dict):
-        if overall.get("accuracy_percent") is None:
-            score = overall.get("score", 0)
-            total = overall.get("total_questions", 30)
-
-            # If score already looks like a percent, use directly
-            if score > total:
-                overall["accuracy_percent"] = round(float(score), 2)
-            else:
-                overall["accuracy_percent"] = (
-                    round((score / total) * 100, 2)
-                    if total else 0
-                )
+        overall = {
+            **overall,
+            "accuracy_percent": exam_scores.accuracy_percent(
+                overall.get("correct", 0), overall.get("attempted", 0)
+            ),
+            "score_percent": exam_scores.score_percent(
+                overall.get("correct", 0), overall.get("total_questions", 0)
+            ),
+        }
 
     print("📈 Overall summary keys:",
           list(overall.keys()) if isinstance(overall, dict) else "non-dict")
@@ -75740,15 +75064,9 @@ def get_naplan_reading_report(
 
     not_attempted = total_questions - attempted
 
-    accuracy_percent = (
-        round((attempted / total_questions) * 100, 2)
-        if total_questions else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round((correct / total_questions) * 100, 2)
-        if total_questions else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     print("📊 OVERALL SUMMARY")
     print("   total_questions:", total_questions)
@@ -75820,15 +75138,9 @@ def get_naplan_reading_report(
     for t in topic_wise_performance:
         attempted_t = t["attempted"]
 
-        accuracy_t = (
-            round((attempted_t / t["total"]) * 100, 2)
-            if t["total"] else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
 
-        score_t = (
-            round((t["correct"] / attempted_t) * 100, 2)
-            if attempted_t else 0
-        )
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         topic_accuracy.append({
             "topic": t["topic"],
@@ -75848,21 +75160,17 @@ def get_naplan_reading_report(
     improvement_areas = []
 
     for t in topic_accuracy:
-        improvement_percent = (
-            round((t["correct"] / t["total_questions"]) * 100, 2)
-            if t["total_questions"] else 0
-        )
 
         improvement_areas.append({
             "topic": t["topic"],
-            "accuracy_percent": improvement_percent,   # keep same key so frontend keeps working
-            "score_percent": t["score_percent"],       # optional: keep for debugging / future use
+            "accuracy_percent": t["accuracy_percent"],
+            "score_percent": t["score_percent"],
             "total_questions": t["total_questions"],
             "correct": t["correct"],
             "limited_data": t["total_questions"] < 5
         })
 
-    improvement_areas.sort(key=lambda x: x["accuracy_percent"])
+    improvement_areas.sort(key=lambda x: x["score_percent"])
 
     # --------------------------------------------------
     # 8️⃣ Final response
@@ -76076,15 +75384,9 @@ def get_naplan_reading_homework_report(
         total_questions - attempted
     )
 
-    accuracy_percent = (
-        round(
-            (attempted / total_questions) * 100,
-            2
-        )
-        if total_questions else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = round((correct / total_questions) * 100, 2)
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     print(
         "📊 SUMMARY:",
@@ -76157,21 +75459,9 @@ def get_naplan_reading_homework_report(
 
         attempted_t = t["attempted"]
 
-        accuracy_t = (
-            round(
-                (attempted_t / t["total"]) * 100,
-                2
-            )
-            if t["total"] else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
 
-        score_t = (
-            round(
-                (t["correct"] / t["total"]) * 100,
-                2
-            )
-            if t["total"] else 0
-        )
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         topic_accuracy.append({
             "topic": t["topic"],
@@ -76188,15 +75478,13 @@ def get_naplan_reading_homework_report(
     for t in topic_accuracy:
         improvement_areas.append({
             "topic": t["topic"],
-            "accuracy_percent": t["score_percent"],
+            "accuracy_percent": t["accuracy_percent"],
             "score_percent": t["score_percent"],
             "total_questions": t["total_questions"],
             "limited_data": t["total_questions"] < 5
         })
 
-    improvement_areas.sort(
-        key=lambda x: x["accuracy_percent"]
-    )
+    improvement_areas.sort(key=lambda x: x["score_percent"])
     print(
         "📚 Topics found:",
         len(topic_wise_performance)
@@ -76713,21 +76001,9 @@ def get_naplan_language_conventions_homework_report(
         total_questions - attempted
     )
 
-    accuracy_percent = (
-        round(
-            (attempted / total_questions) * 100,
-            2
-        )
-        if total_questions else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round(
-            (correct / attempted) * 100,
-            2
-        )
-        if attempted else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions":
@@ -76805,11 +76081,8 @@ def get_naplan_language_conventions_homework_report(
         correct_t = t["correct"]
 
         # Topic performance for improvement bars = correct / total questions in topic
-        accuracy_t = (
-            round((correct_t / total_t) * 100, 2)
-            if total_t > 0
-            else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         topic_accuracy.append({
             "topic": t["topic"],
@@ -76819,7 +76092,7 @@ def get_naplan_language_conventions_homework_report(
             "incorrect": t["incorrect"],
             "not_attempted": t["not_attempted"],
             "accuracy_percent": accuracy_t,
-            "score_percent": accuracy_t,
+            "score_percent": score_t,
             "pass": None
         })
 
@@ -77017,21 +76290,9 @@ def get_naplan_language_conventions_report(
         total_questions - attempted
     )
 
-    accuracy_percent = (
-        round(
-            (attempted / total_questions) * 100,
-            2
-        )
-        if total_questions else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round(
-            (correct / attempted) * 100,
-            2
-        )
-        if attempted else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions":
@@ -77108,11 +76369,8 @@ def get_naplan_language_conventions_report(
         correct_t = t["correct"]
 
         # accuracy for improvement areas = correct / attempted
-        accuracy_t = (
-            round((correct_t / attempted_t) * 100, 2)
-            if attempted_t > 0
-            else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         topic_accuracy.append({
             "topic": t["topic"],
@@ -77122,7 +76380,7 @@ def get_naplan_language_conventions_report(
             "incorrect": t["incorrect"],
             "not_attempted": t["not_attempted"],
             "accuracy_percent": accuracy_t,
-            "score_percent": accuracy_t,
+            "score_percent": score_t,
             "pass": None
         })
     # --------------------------------------------------
@@ -77140,11 +76398,7 @@ def get_naplan_language_conventions_report(
             "limited_data": t["total_questions"] < 5
         })
 
-    improvement_areas.sort(
-        key=lambda x: x[
-            "accuracy_percent"
-        ]
-    )
+    improvement_areas.sort(key=lambda x: x["score_percent"])
 
     print(
         "================ END LANGUAGE "
@@ -77288,15 +76542,9 @@ def get_naplan_numeracy_report(
 
     not_attempted = total_questions - attempted
 
-    accuracy_percent = (
-        round((attempted / total_questions) * 100, 2)
-        if total_questions else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round((correct / attempted) * 100, 2)
-        if attempted else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     print("📊 OVERALL SUMMARY")
     print("   total_questions:", total_questions)
@@ -77368,15 +76616,9 @@ def get_naplan_numeracy_report(
     for t in topic_wise_performance:
         attempted_t = t["attempted"]
 
-        accuracy_t = (
-            round((attempted_t / t["total"]) * 100, 2)
-            if t["total"] else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
 
-        score_t = (
-            round((t["correct"] / attempted_t) * 100, 2)
-            if attempted_t else 0
-        )
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         topic_accuracy.append({
             "topic": t["topic"],
@@ -77397,13 +76639,13 @@ def get_naplan_numeracy_report(
     for t in topic_accuracy:
         improvement_areas.append({
             "topic": t["topic"],
-            "accuracy_percent": t["score_percent"],
+            "accuracy_percent": t["accuracy_percent"],
             "score_percent": t["score_percent"],
             "total_questions": t["total_questions"],
             "limited_data": t["total_questions"] < 5
         })
 
-    improvement_areas.sort(key=lambda x: x["accuracy_percent"])
+    improvement_areas.sort(key=lambda x: x["score_percent"])
 
     print("📉 IMPROVEMENT AREAS (sorted by accuracy)")
     for i in improvement_areas:
@@ -77534,15 +76776,9 @@ def get_naplan_numeracy_homework_report(
 
     not_attempted = total_questions - attempted
 
-    accuracy_percent = (
-        round((attempted / total_questions) * 100, 2)
-        if total_questions else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round((correct / attempted) * 100, 2)
-        if attempted else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions": total_questions,
@@ -77598,16 +76834,10 @@ def get_naplan_numeracy_homework_report(
         correct_t = t["correct"]
 
         # attempted / total
-        accuracy_t = (
-            round((attempted_t / total_t) * 100, 2)
-            if total_t else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
 
         # correct / attempted
-        score_t = (
-            round((correct_t / attempted_t) * 100, 2)
-            if attempted_t else 0
-        )
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         # correct / total  <-- use this for Improvement Areas
         mastery_t = (
@@ -77635,7 +76865,7 @@ def get_naplan_numeracy_homework_report(
     for t in topic_accuracy:
         improvement_areas.append({
             "topic": t["topic"],
-            "accuracy_percent": t["mastery_percent"],  # 👈 bar will now show correct / total
+            "accuracy_percent": t["accuracy_percent"],
             "score_percent": t["score_percent"],
             "mastery_percent": t["mastery_percent"],
             "total_questions": t["total_questions"],
@@ -77644,9 +76874,7 @@ def get_naplan_numeracy_homework_report(
             "limited_data": t["total_questions"] < 5
         })
 
-    improvement_areas.sort(
-        key=lambda x: x["accuracy_percent"]
-    )
+    improvement_areas.sort(key=lambda x: x["score_percent"])
 
     # --------------------------------------------------
     # 8. Final response
@@ -77731,8 +76959,8 @@ def get_homework_thinking_skills_report(
     incorrect = sum(1 for r in responses if r.is_correct is False)
     not_attempted = total_questions - attempted
 
-    accuracy_percent = round((attempted / total_questions) * 100, 2) if total_questions else 0
-    score_percent = round((correct / attempted) * 100, 2) if attempted else 0
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
+    score_percent = exam_scores.score_percent(correct, total_questions)
     overall = {
         "total_questions": total_questions,
         "attempted": attempted,
@@ -77783,15 +77011,9 @@ def get_homework_thinking_skills_report(
     for t in topic_wise_performance:
         attempted_t = t["attempted"]
 
-        accuracy_t = (
-            round((attempted_t / t["total"]) * 100, 2)
-            if t["total"] else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
 
-        score_t = (
-            round((t["correct"] / attempted_t) * 100, 2)
-            if attempted_t else 0
-        )
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         topic_accuracy.append({
             "topic": t["topic"],
@@ -77820,7 +77042,7 @@ def get_homework_thinking_skills_report(
             "limited_data": limited_data
         })
 
-    improvement_areas.sort(key=lambda x: x["accuracy_percent"])
+    improvement_areas.sort(key=lambda x: x["score_percent"])
 
     # --------------------------------------------------
     # 8️⃣ Final response
@@ -77952,15 +77174,9 @@ def build_thinking_skills_topic_report(
 
     not_attempted = total_questions - attempted
 
-    accuracy_percent = (
-        round((correct / attempted) * 100, 2)
-        if attempted else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round((correct / total_questions) * 100, 2)
-        if total_questions else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions": total_questions,
@@ -78208,15 +77424,9 @@ def build_oc_thinking_skills_topic_report(
 
     not_attempted = total_questions - attempted
 
-    accuracy_percent = (
-        round((correct / attempted) * 100, 2)
-        if attempted else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round((correct / total_questions) * 100, 2)
-        if total_questions else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions": total_questions,
@@ -78422,8 +77632,8 @@ def get_thinking_skills_report(
     incorrect = sum(1 for r in responses if r.is_correct is False)
     not_attempted = total_questions - attempted
 
-    accuracy_percent = round((correct / total_questions) * 100, 2) if attempted else 0
-    score_percent = round((correct / attempted) * 100, 2) if attempted else 0
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions": total_questions,
@@ -78474,15 +77684,9 @@ def get_thinking_skills_report(
 
     for t in topic_wise_performance:
         attempted_t = t["attempted"]
-        accuracy_t = (
-            round((attempted_t / t["total"]) * 100, 2)
-            if t["total"] else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
 
-        score_t = (
-            round((t["correct"] / attempted_t) * 100, 2)
-            if attempted_t else 0
-        )
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         topic_accuracy.append({
             "topic": t["topic"],
@@ -78511,7 +77715,7 @@ def get_thinking_skills_report(
             "limited_data": limited_data
         })
 
-    improvement_areas.sort(key=lambda x: x["accuracy_percent"])
+    improvement_areas.sort(key=lambda x: x["score_percent"])
 
     # --------------------------------------------------
     # 8️⃣ Final response
@@ -78663,15 +77867,9 @@ def get_oc_thinking_skills_report(
     )
     not_attempted = total_questions - attempted
 
-    accuracy_percent = (
-        round((attempted / total_questions) * 100, 2)
-        if total_questions else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round((correct / attempted) * 100, 2)
-        if attempted else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
     print(f"Total Questions: {total_questions}")
     print(f"Attempted: {attempted}")
     print(f"Correct: {correct}")
@@ -78749,21 +77947,9 @@ def get_oc_thinking_skills_report(
     for t in topic_wise_performance:
         attempted_t = t["attempted"]
 
-        accuracy_t = (
-            round(
-                (attempted_t / t["total"]) * 100,
-                2
-            )
-            if t["total"] else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
 
-        score_t = (
-            round(
-                (t["correct"] / attempted_t) * 100,
-                2
-            )
-            if attempted_t else 0
-        )
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         row = {
             "topic": t["topic"],
@@ -78800,7 +77986,7 @@ def get_oc_thinking_skills_report(
             "topic": t["topic"],
 
             # 🔥 Use performance, not participation
-            "accuracy_percent": t["score_percent"],
+            "accuracy_percent": t["accuracy_percent"],
 
             "score_percent": t["score_percent"],
             "total_questions": t["total_questions"],
@@ -78808,9 +77994,7 @@ def get_oc_thinking_skills_report(
         })
 
     # 🔥 Lowest performing topics first
-    improvement_areas.sort(
-        key=lambda x: x["score_percent"]
-    )
+    improvement_areas.sort(key=lambda x: x["score_percent"])
     # --------------------------------------------------
     # 8️⃣ Final response
     # --------------------------------------------------
@@ -78917,7 +78101,8 @@ def get_homework_report_oc_thinking_skills(
     )
     not_attempted = total - attempted
 
-    score_percent = round((correct / total) * 100, 2) if total else 0
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
+    score_percent = exam_scores.score_percent(correct, total)
 
     print(
         f"📈 Stats | total={total}, attempted={attempted}, "
@@ -78966,27 +78151,20 @@ def get_homework_report_oc_thinking_skills(
 
     for t in topic_wise_performance:
 
-        attempted = t["attempted"]
+        topic_attempted = t["attempted"]
 
-        accuracy = (
-            round(
-                (t["correct"] / attempted) * 100,
-                2
-            )
-            if attempted > 0
-            else 0
-        )
+        accuracy = exam_scores.accuracy_percent(t["correct"], topic_attempted)
 
         improvement_areas.append({
             "topic": t["topic"],
             "accuracy_percent": accuracy,
-            "score_percent": accuracy,
+            "score_percent": exam_scores.score_percent(t["correct"], t["total"]),
             "total_questions": t["total"],
             "limited_data": t["total"] < 3
         })
 
     improvement_areas.sort(
-        key=lambda x: x["accuracy_percent"]
+        key=lambda x: x["score_percent"]
     )
 
     print("📉 Improvement areas computed")
@@ -79001,6 +78179,7 @@ def get_homework_report_oc_thinking_skills(
             "correct": correct,
             "incorrect": incorrect,
             "not_attempted": not_attempted,
+            "accuracy_percent": accuracy_percent,
             "score_percent": score_percent
         },
         "topic_wise_performance": topic_wise_performance,
@@ -79102,15 +78281,9 @@ def get_homework_oc_mathematical_reasoning_report(
     incorrect = sum(1 for r in responses if r.is_correct is False)
     not_attempted = total_questions - attempted
 
-    accuracy_percent = (
-        round((attempted / total_questions) * 100, 2)
-        if total_questions else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round((correct / attempted) * 100, 2)
-        if attempted else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions": total_questions,
@@ -79162,15 +78335,9 @@ def get_homework_oc_mathematical_reasoning_report(
     for t in topic_wise_performance:
         attempted_t = t["attempted"]
 
-        accuracy_t = (
-            round((attempted_t / t["total"]) * 100, 2)
-            if t["total"] else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
 
-        score_t = (
-            round((t["correct"] / attempted_t) * 100, 2)
-            if attempted_t else 0
-        )
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         topic_accuracy.append({
             "topic": t["topic"],
@@ -79195,7 +78362,7 @@ def get_homework_oc_mathematical_reasoning_report(
             "topic": t["topic"],
 
             # use actual performance
-            "accuracy_percent": t["score_percent"],
+            "accuracy_percent": t["accuracy_percent"],
 
             "score_percent": t["score_percent"],
 
@@ -79204,9 +78371,7 @@ def get_homework_oc_mathematical_reasoning_report(
             "limited_data": limited_data
         })
 
-    improvement_areas.sort(
-        key=lambda x: x["score_percent"]
-    )
+    improvement_areas.sort(key=lambda x: x["score_percent"])
 
     # --------------------------------------------------
     # 8️⃣ Final response
@@ -79316,15 +78481,9 @@ def get_oc_mathematical_reasoning_report(
     incorrect = sum(1 for r in responses if r.is_correct is False)
     not_attempted = total_questions - attempted
 
-    accuracy_percent = (
-        round((attempted / total_questions) * 100, 2)
-        if total_questions else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round((correct / attempted) * 100, 2)
-        if attempted else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions": total_questions,
@@ -79376,15 +78535,9 @@ def get_oc_mathematical_reasoning_report(
     for t in topic_wise_performance:
         attempted_t = t["attempted"]
 
-        accuracy_t = (
-            round((attempted_t / t["total"]) * 100, 2)
-            if t["total"] else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
 
-        score_t = (
-            round((t["correct"] / attempted_t) * 100, 2)
-            if attempted_t else 0
-        )
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         topic_accuracy.append({
             "topic": t["topic"],
@@ -79412,7 +78565,7 @@ def get_oc_mathematical_reasoning_report(
             "topic": t["topic"],
 
             # use actual score
-            "accuracy_percent": t["score_percent"],
+            "accuracy_percent": t["accuracy_percent"],
 
             "score_percent": t["score_percent"],
 
@@ -79421,9 +78574,7 @@ def get_oc_mathematical_reasoning_report(
             "limited_data": limited_data
         })
 
-    improvement_areas.sort(
-        key=lambda x: x["score_percent"]
-    )
+    improvement_areas.sort(key=lambda x: x["score_percent"])
     # --------------------------------------------------
     # 8️⃣ Final response
     # --------------------------------------------------
@@ -79565,8 +78716,8 @@ def get_homework_mathematical_reasoning_report(
     incorrect = attempted - correct
     not_attempted = total_questions - attempted
 
-    accuracy_percent = round((correct /total_questions ) * 100, 2) if attempted else 0
-    score_percent = round((correct / attempted) * 100, 2) if total_questions else 0
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions": total_questions,
@@ -79619,12 +78770,9 @@ def get_homework_mathematical_reasoning_report(
     for t in topic_wise_performance:
         attempted_t = t["attempted"]
 
-        accuracy_t = (
-            round((t["correct"] / attempted_t) * 100, 2)
-            if attempted_t else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
 
-        score_t = round((t["correct"] / t["total"]) * 100, 2)
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         topic_accuracy.append({
             "topic": t["topic"],
@@ -79646,21 +78794,17 @@ def get_homework_mathematical_reasoning_report(
     for t in topic_accuracy:
         limited_data = t["total_questions"] < 5
 
-        improvement_percent = (
-            round((t["correct"] / t["total_questions"]) * 100, 2)
-            if t["total_questions"] else 0
-        )
 
         improvement_areas.append({
             "topic": t["topic"],
-            "accuracy_percent": improvement_percent,   # keep key for frontend compatibility
+            "accuracy_percent": t["accuracy_percent"],
             "score_percent": t["score_percent"],
             "total_questions": t["total_questions"],
             "correct": t["correct"],
             "limited_data": limited_data
         })
 
-    improvement_areas.sort(key=lambda x: x["accuracy_percent"])
+    improvement_areas.sort(key=lambda x: x["score_percent"])
 
     # --------------------------------------------------
     # 9️⃣ Final response
@@ -79797,15 +78941,9 @@ def build_mathematical_reasoning_topic_report(
 
     not_attempted = total_questions - attempted
 
-    accuracy_percent = (
-        round((correct / attempted) * 100, 2)
-        if attempted else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round((correct / total_questions) * 100, 2)
-        if total_questions else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions": total_questions,
@@ -80043,15 +79181,9 @@ def build_oc_mathematical_reasoning_topic_report(
 
     not_attempted = total_questions - attempted
 
-    accuracy_percent = (
-        round((correct / attempted) * 100, 2)
-        if attempted else 0
-    )
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
 
-    score_percent = (
-        round((correct / total_questions) * 100, 2)
-        if total_questions else 0
-    )
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions": total_questions,
@@ -80247,8 +79379,8 @@ def get_mathematical_reasoning_report(
     incorrect = sum(1 for r in responses if r.is_correct is False)
     not_attempted = total_questions - attempted
 
-    accuracy_percent = round((attempted / total_questions) * 100, 2) if total_questions else 0
-    score_percent = round((correct / attempted) * 100, 2) if attempted else 0
+    accuracy_percent = exam_scores.accuracy_percent(correct, attempted)
+    score_percent = exam_scores.score_percent(correct, total_questions)
 
     overall = {
         "total_questions": total_questions,
@@ -80299,15 +79431,9 @@ def get_mathematical_reasoning_report(
 
     for t in topic_wise_performance:
         attempted_t = t["attempted"]
-        accuracy_t = (
-            round((attempted_t / t["total"]) * 100, 2)
-            if t["total"] else 0
-        )
+        accuracy_t = exam_scores.accuracy_percent(t["correct"], t["attempted"])
 
-        score_t = (
-            round((t["correct"] / attempted_t) * 100, 2)
-            if attempted_t else 0
-        )
+        score_t = exam_scores.score_percent(t["correct"], t["total"])
 
         topic_accuracy.append({
             "topic": t["topic"],
@@ -80332,24 +79458,20 @@ def get_mathematical_reasoning_report(
         total_q = t["total_questions"]
         correct_q = t["correct"]
 
-        improvement_percent = (
-            round((correct_q / total_q) * 100, 2)
-            if total_q else 0
-        )
 
         limited_data = total_q < 5
 
         improvement_areas.append({
             "topic": t["topic"],
-            "accuracy_percent": improvement_percent,   # keep key name so frontend doesn't break
-            "score_percent": t["score_percent"],       # optional: keep if you still want it for debugging
+            "accuracy_percent": t["accuracy_percent"],
+            "score_percent": t["score_percent"],
             "correct": correct_q,
             "total_questions": total_q,
             "limited_data": limited_data
         })
 
     # lower to higher representation stays the same
-    improvement_areas.sort(key=lambda x: x["accuracy_percent"])
+    improvement_areas.sort(key=lambda x: x["score_percent"])
 
     # --------------------------------------------------
     # 8️⃣ Final response
@@ -81148,6 +80270,8 @@ def add_student_exam_module(
 
     db.add(student)
 
+    place_student_for_interviews(db, student)
+
     db.commit()
 
     db.refresh(student)
@@ -81267,17 +80391,13 @@ def generate_admin_exam_report_reading(
     # 3️⃣ Create section (topic) results
     # -------------------------------
     for topic, stats in topic_stats.items():
-        attempted = stats.get("attempted", 0)
         correct = stats.get("correct", 0)
 
-        accuracy = (
-            round((correct / attempted) * 100, 2)
-            if attempted > 0 else 0.0
-        )
+        section_score = exam_scores.score_percent(correct, stats.get("total", 0))
 
-        if accuracy >= 80:
+        if section_score >= 80:
             band = "A"
-        elif accuracy >= 60:
+        elif section_score >= 60:
             band = "B"
         else:
             band = "C"
@@ -81285,7 +80405,7 @@ def generate_admin_exam_report_reading(
         section_result = AdminExamSectionResult(
             admin_report_id=admin_report.id,
             section_name=topic,
-            raw_score=accuracy,
+            raw_score=section_score,
             performance_band=band,
             strengths_summary=None,
             improvement_summary=None
@@ -81649,13 +80769,6 @@ def submit_oc_reading_homework(payload: dict, db: Session = Depends(get_db)):
         # --------------------------------------------------
         # 3️⃣ Evaluate questions
         # --------------------------------------------------
-        CANONICAL_TOPICS = {
-            "main_idea": "main_idea",
-            "main_idea_and_summary": "main_idea",
-            "comparative_analysis": "comparative_analysis",
-            "gapped_text": "gapped_text",
-        }
-
         topic_stats = {}
         total_questions = attempted = correct = incorrect = not_attempted = 0
 
@@ -81663,7 +80776,7 @@ def submit_oc_reading_homework(payload: dict, db: Session = Depends(get_db)):
 
         for section in sections:
             raw_topic = section.get("question_type")
-            topic = CANONICAL_TOPICS.get(raw_topic, "other")
+            topic = reading_topic(section)
 
             questions = (
                 section.get("questions")
@@ -81745,7 +80858,8 @@ def submit_oc_reading_homework(payload: dict, db: Session = Depends(get_db)):
                 "correct": stats["correct"],
                 "incorrect": stats["incorrect"],
                 "not_attempted": stats["not_attempted"],
-                "accuracy": accuracy
+                "accuracy": accuracy,
+                "score": exam_scores.score_percent(stats["correct"], stats["total"])
             })
 
         accuracy = (
@@ -81775,7 +80889,7 @@ def submit_oc_reading_homework(payload: dict, db: Session = Depends(get_db)):
             "topics": topics_report,
             "has_sufficient_data": has_sufficient_data,
             "improvement_order": (
-                [t["topic"] for t in sorted(topics_report, key=lambda x: x["accuracy"])]
+                [t["topic"] for t in sorted(topics_report, key=lambda x: x["score"])]
                 if has_sufficient_data else []
             )
         }
@@ -81898,19 +81012,12 @@ def submit_oc_reading_exam(payload: dict, db: Session = Depends(get_db)):
         # --------------------------------------------------
         print("🟡 STEP 3: Evaluating answers")
 
-        CANONICAL_TOPICS = {
-            "main_idea": "main_idea",
-            "main_idea_and_summary": "main_idea",
-            "comparative_analysis": "comparative_analysis",
-            "gapped_text": "gapped_text",
-        }
-
         topic_stats = {}
         total_questions = attempted = correct = incorrect = not_attempted = 0
 
         for section in sections:
             raw_topic = section.get("question_type")
-            topic = CANONICAL_TOPICS.get(raw_topic, "other")
+            topic = reading_topic(section)
 
             print("🧪 OC TOPIC RESOLVED:", {
                 "section_id": section.get("section_id"),
@@ -81977,15 +81084,9 @@ def submit_oc_reading_exam(payload: dict, db: Session = Depends(get_db)):
 
         topics_report = []
         for topic, stats in topic_stats.items():
-            accuracy = (
-                round((stats["correct"] / stats["total"]) * 100, 2)
-                if stats["total"] > 0 else 0.0
-            )
+            accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
 
-            topic_score = (
-                round((stats["correct"] / stats["attempted"]) * 100, 2)
-                if stats["attempted"] > 0 else 0.0
-            )
+            topic_score = exam_scores.score_percent(stats["correct"], stats["total"])
 
             topics_report.append({
                 "topic": topic,
@@ -82026,7 +81127,7 @@ def submit_oc_reading_exam(payload: dict, db: Session = Depends(get_db)):
             "topics": topics_report,
             "has_sufficient_data": has_sufficient_data,
             "improvement_order": (
-                [t["topic"] for t in sorted(topics_report, key=lambda x: x["accuracy"])]
+                [t["topic"] for t in sorted(topics_report, key=lambda x: x["score"])]
                 if has_sufficient_data else []
             )
         }
@@ -82136,19 +81237,12 @@ def submit_homework_reading(payload: dict, db: Session = Depends(get_db)):
         # --------------------------------------------------
         # 4️⃣ Evaluate answers
         # --------------------------------------------------
-        CANONICAL_TOPICS = {
-            "main_idea": "main_idea",
-            "main_idea_and_summary": "main_idea",
-            "comparative_analysis": "comparative_analysis",
-            "gapped_text": "gapped_text",
-        }
-
         topic_stats = {}
         total_questions = attempted = correct = incorrect = not_attempted = 0
 
         for section in sections:
             raw_topic = section.get("question_type")
-            topic = CANONICAL_TOPICS.get(raw_topic, "other")
+            topic = reading_topic(section)
 
             questions = section.get("questions", [])
 
@@ -82232,9 +81326,9 @@ def submit_homework_reading(payload: dict, db: Session = Depends(get_db)):
                 "score": topic_score
             })
 
-        accuracy = round((attempted / total_questions) * 100, 2) if total_questions > 0 else 0.0
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
         coverage = round((attempted / total_questions) * 100, 2) if total_questions > 0 else 0.0
-        score_percent = round((correct / attempted) * 100, 2) if attempted > 0 else 0.0
+        score_percent = exam_scores.score_percent(correct, total_questions)
 
         result = "Pass" if score_percent >= 50 else "Fail"
 
@@ -82256,7 +81350,7 @@ def submit_homework_reading(payload: dict, db: Session = Depends(get_db)):
             "topics": topics_report,
             "has_sufficient_data": has_sufficient_data,
             "improvement_order": (
-                [t["topic"] for t in sorted(topics_report, key=lambda x: x["accuracy"])]
+                [t["topic"] for t in sorted(topics_report, key=lambda x: x["score"])]
                 if has_sufficient_data else []
             )
         }
@@ -82405,14 +81499,6 @@ def submit_reading_exam(payload: dict, db: Session = Depends(get_db)):
         # 4️⃣ Evaluate questions
         # --------------------------------------------------
         print("🟡 STEP 4: Evaluating answers")
-        # Canonical topic keys only (NO labels here)
-        CANONICAL_TOPICS = {
-            "main_idea": "main_idea",
-            "main_idea_and_summary": "main_idea",
-            "comparative_analysis": "comparative_analysis",
-            "gapped_text": "gapped_text",
-        }
-
 
         topic_stats = {}
         total_questions = attempted = correct = incorrect = not_attempted = 0
@@ -82420,7 +81506,7 @@ def submit_reading_exam(payload: dict, db: Session = Depends(get_db)):
 
         for section in sections:
             raw_topic = section.get("question_type")
-            topic = CANONICAL_TOPICS.get(raw_topic, "other")
+            topic = reading_topic(section)
             
 
             print("🧪 CANONICAL TOPIC RESOLVED:", {
@@ -82559,7 +81645,7 @@ def submit_reading_exam(payload: dict, db: Session = Depends(get_db)):
             "topics": topics_report,
             "has_sufficient_data": has_sufficient_data,
             "improvement_order": (
-                [t["topic"] for t in sorted(topics_report, key=lambda x: x["accuracy"])]
+                [t["topic"] for t in sorted(topics_report, key=lambda x: x["score"])]
                 if has_sufficient_data else []
             )
         }
@@ -82672,13 +81758,6 @@ def auto_submit_homework_reading(session: StudentHomeworkReading, db: Session):
 
     sections = exam.exam_json.get("sections", [])
 
-    TOPIC_LABELS = {
-        "main_idea": "Main Idea and Summary",
-        "main_idea_and_summary": "Main Idea and Summary",
-        "comparative_analysis": "Comparative Analysis",
-        "gapped_text": "Gapped Text",
-    }
-
     topic_stats = {}
     total = attempted = correct = incorrect = not_attempted = 0
 
@@ -82686,8 +81765,7 @@ def auto_submit_homework_reading(session: StudentHomeworkReading, db: Session):
     # PROCESS QUESTIONS
     # --------------------------------------------------
     for section in sections:
-        raw_topic = section.get("topic") or section.get("question_type")
-        topic = TOPIC_LABELS.get(raw_topic, "Other")
+        topic = reading_label(section)
         questions = section.get("questions", [])
 
         topic_stats.setdefault(topic, {
@@ -82797,19 +81875,11 @@ def auto_submit_reading_exam(session: StudentExamReading, db: Session):
         raise Exception("Exam data missing during auto-submit")
 
     sections = exam.exam_json.get("sections", [])
-    TOPIC_LABELS = {
-        "main_idea": "Main Idea and Summary",
-        "main_idea_and_summary": "Main Idea and Summary",
-        "comparative_analysis": "Comparative Analysis",
-        "gapped_text": "Gapped Text",
-    }
-
     topic_stats = {}
     total = attempted = correct = incorrect = not_attempted = 0
 
     for section in sections:
-        raw_topic = section.get("topic") or section.get("question_type")
-        topic = TOPIC_LABELS.get(raw_topic, "Other")
+        topic = reading_label(section)
         questions = section.get("questions", [])
 
         topic_stats.setdefault(topic, {
@@ -82909,19 +81979,11 @@ def auto_submit_oc_reading_exam(session: StudentExamReading, db: Session):
         raise Exception("Exam data missing during auto-submit")
 
     sections = exam.exam_json.get("sections", [])
-    TOPIC_LABELS = {
-        "main_idea": "Main Idea and Summary",
-        "main_idea_and_summary": "Main Idea and Summary",
-        "comparative_analysis": "Comparative Analysis",
-        "gapped_text": "Gapped Text",
-    }
-
     topic_stats = {}
     total = attempted = correct = incorrect = not_attempted = 0
 
     for section in sections:
-        raw_topic = section.get("topic") or section.get("question_type")
-        topic = TOPIC_LABELS.get(raw_topic, "Other")
+        topic = reading_label(section)
         questions = section.get("questions", [])
 
         topic_stats.setdefault(topic, {
@@ -83028,13 +82090,6 @@ def auto_submit_oc_reading_homework(session: StudentHomeworkReadingOC, db: Sessi
 
     sections = exam.exam_json.get("sections", [])
 
-    TOPIC_LABELS = {
-        "main_idea": "Main Idea and Summary",
-        "main_idea_and_summary": "Main Idea and Summary",
-        "comparative_analysis": "Comparative Analysis",
-        "gapped_text": "Gapped Text",
-    }
-
     topic_stats = {}
     total = attempted = correct = incorrect = not_attempted = 0
 
@@ -83042,8 +82097,7 @@ def auto_submit_oc_reading_homework(session: StudentHomeworkReadingOC, db: Sessi
     # 🧠 Process all questions (no answers → all unattempted)
     # --------------------------------------------------
     for section in sections:
-        raw_topic = section.get("topic") or section.get("question_type")
-        topic = TOPIC_LABELS.get(raw_topic, "Other")
+        topic = reading_label(section)
 
         questions = section.get("questions", [])
 
@@ -84704,6 +83758,7 @@ def start_exam_reading(
     return payload
 
 @app.get("/api/student/homework-reading-content/{exam_id}")
+@hide_answers
 def get_homework_reading_content(exam_id: int, db: Session = Depends(get_db)):
     print("\n📘 GET HOMEWORK READING CONTENT")
     print("➡ exam_id:", exam_id)
@@ -84765,6 +83820,7 @@ def get_homework_reading_content(exam_id: int, db: Session = Depends(get_db)):
 
 
 @app.get("/api/exams/reading-content-homework/{exam_id}")
+@hide_answers
 def get_reading_content_homework(exam_id: int, db: Session = Depends(get_db)):
     print("\n📘 GET READING CONTENT (HOMEWORK)")
     print("➡ exam_id:", exam_id)
@@ -84827,6 +83883,7 @@ def get_reading_content_homework(exam_id: int, db: Session = Depends(get_db)):
     }
 
 @app.get("/api/exams/reading-content/{exam_id}")
+@hide_answers
 def get_reading_content(exam_id: int, db: Session = Depends(get_db)):
     print("\n📘 GET READING CONTENT")
     print("➡ exam_id:", exam_id)
@@ -86395,10 +85452,11 @@ def get_unmarked_writing(db, student, attempt_model, snapshot_model):
 
 
 def ask_ai_to_mark_writing(prompt):
-    response = client.responses.create(
-        model="gpt-4o-mini",
+    response = ai_models.respond(
+        client,
         input=prompt,
         temperature=0.4,
+        effort="low",
         timeout=60
     )
     return response.output_text
@@ -86600,10 +85658,20 @@ def submit_homework_writing(
     """
 
     try:
-        evaluation = mark_writing(
-            lambda: ask_ai_to_mark_writing(prompt),
-            exam_short_name
-        )
+        if class_name == "naplan":
+            evaluation = naplan_writing.mark(
+                ask_ai_to_mark_writing, topic, homework.question_text,
+                essay_text, homework.class_year
+            )
+        elif class_name != "oc":
+            evaluation = selective_writing.mark(
+                ask_ai_to_mark_writing, writing_type, homework.question_text, essay_text
+            )
+        else:
+            evaluation = mark_writing(
+                lambda: ask_ai_to_mark_writing(prompt),
+                exam_short_name
+            )
     except MarkingError:
         return {
             "message": "Your writing is saved but has not been marked yet",
@@ -86690,7 +85758,7 @@ def submit_homework_writing(
             homework_exam_id=attempt.homework_id,
             homework_attempt_id=attempt.id,
             writing_score=writing_score,
-            score_percent=(writing_score / 25) * 100 if writing_score is not None else None,
+            score_percent=get_writing_percent(writing_score, evaluation),
             readiness_band=band,
             completed_at=attempt.completed_at,
         )
@@ -86987,7 +86055,7 @@ def submit_writing_exam(
     """
     is_low_quality = word_count < 5
 
-    if is_low_quality:
+    if is_low_quality and class_name == "oc":
         evaluation = {
             "overall_score": 0,
             "selective_readiness_band": f"Well below {exam_short_name} standard at this stage",
@@ -87005,10 +86073,21 @@ def submit_writing_exam(
     
     else:
         try:
-            evaluation = mark_writing(
-                lambda: ask_ai_to_mark_writing(prompt),
-                exam_short_name
-            )
+            if class_name == "naplan":
+                evaluation = naplan_writing.mark(
+                    ask_ai_to_mark_writing, topic, generated_exam.question_text,
+                    essay_text, generated_exam.class_year
+                )
+            elif class_name != "oc":
+                evaluation = selective_writing.mark(
+                    ask_ai_to_mark_writing, writing_response.writing_type,
+                    generated_exam.question_text, essay_text
+                )
+            else:
+                evaluation = mark_writing(
+                    lambda: ask_ai_to_mark_writing(prompt),
+                    exam_short_name
+                )
         except MarkingError:
             return {
                 "message": "Your writing is saved but has not been marked yet",
@@ -87096,14 +86175,15 @@ def submit_writing_exam(
     # --------------------------------------------------
     print("📊 Creating AdminExamRawScore snapshot...")
 
+    max_score = writing_max_score(evaluation)
     admin_raw_score = AdminExamRawScore(
         student_id=exam_state.student_id,
         exam_attempt_id=exam_state.id,
         subject="writing",
-        total_questions=25,
+        total_questions=max_score,
         correct_answers=writing_score,
-        wrong_answers=25 - writing_score,
-        accuracy_percent=round((writing_score / 25) * 100, 2)
+        wrong_answers=max_score - writing_score,
+        accuracy_percent=get_writing_percent(writing_score, evaluation)
 
     )
 
@@ -87155,7 +86235,11 @@ def submit_writing_exam(
         # --------------------------------------------------
         # B) Determine performance band & readiness
         # --------------------------------------------------
-        if writing_score >= 22:
+        if class_name == "naplan":
+            performance_band = band
+            readiness_status = band
+            guidance_text = f"NAPLAN writing level for {generated_exam.class_year}: {band}."
+        elif writing_score >= 22:
             performance_band = "Strong"
             readiness_status = "Very Competitive"
             guidance_text = "Student demonstrates strong writing skills and is highly competitive for selective placement."
@@ -87190,7 +86274,7 @@ def submit_writing_exam(
             overall_score=writing_score,
             readiness_band=readiness_status,
             school_guidance_level=guidance_text,
-            summary_notes=f"Writing score: {writing_score}/25"
+            summary_notes=f"Writing score: {writing_score}/{max_score}"
         )
         if marking_again:
             # Reports are grouped by the day the exam was sat.
@@ -87234,7 +86318,7 @@ def submit_writing_exam(
            admin_report_id=admin_report.id,
            rule_code="writing_score_threshold",
            rule_result=readiness_status,
-           rule_description=f"Writing score {writing_score}/25 classified as {performance_band}"
+           rule_description=f"Writing score {writing_score}/{max_score} classified as {performance_band}"
         )
 
     
@@ -87303,7 +86387,7 @@ def get_homework_writing_report(
     return {
         "exam_type": "Writing",
         "score": score,
-        "max_score": 25,
+        "max_score": writing_max_score(evaluation),
         "selective_readiness_band": band,
         "evaluation": evaluation,
         "attempt_id": snapshot.exam_attempt_id,   # ✅ IMPORTANT
@@ -87335,32 +86419,10 @@ def build_writing_topic_report_by_attempt(
         )
 
     evaluation = snapshot.ai_evaluation_json or {}
-    categories = evaluation.get("categories", {})
-
-    label_map = {
-        "audience_purpose_form":
-            "Audience, Purpose & Form",
-
-        "ideas_content":
-            "Ideas & Content",
-
-        "structure_organisation":
-            "Structure & Organisation",
-
-        "language_vocabulary":
-            "Language & Vocabulary",
-
-        "grammar_spelling_punctuation":
-            "Grammar, Spelling & Punctuation"
-    }
 
     topic_breakdown = []
 
-    for key, label in label_map.items():
-
-        item = categories.get(key, {})
-        score = item.get("score", 0)
-        max_score = 5
+    for label, score, max_score, item in writing_category_marks(evaluation):
 
         accuracy = round(
             (score / max_score) * 100, 2
@@ -87391,25 +86453,26 @@ def build_writing_topic_report_by_attempt(
         reverse=True
     )
 
-    top_strengths = sorted_topics[:2]
-    improvement_areas = sorted_topics[-2:]
+    # Never list the same part of the writing as a strength and a weakness.
+    shown = min(2, len(sorted_topics) // 2)
+    top_strengths = sorted_topics[:shown]
+    improvement_areas = sorted_topics[-shown:]
 
     score = evaluation.get(
         "overall_score",
         snapshot.writing_score or 0
     )
 
+    max_score = writing_max_score(evaluation)
+    percent = get_writing_percent(score, evaluation)
+
     overall = {
-        "total_questions": 25,
-        "attempted": 25,
+        "total_questions": max_score,
+        "attempted": max_score,
         "correct": score,
-        "incorrect": 25 - score,
-        "accuracy_percent": round(
-            (score / 25) * 100, 2
-        ),
-        "score_percent": round(
-            (score / 25) * 100, 2
-        ),
+        "incorrect": max_score - score,
+        "accuracy_percent": percent,
+        "score_percent": percent,
         "readiness_band":
             evaluation.get(
                 "selective_readiness_band",
@@ -87533,40 +86596,12 @@ def build_oc_writing_topic_report_by_attempt(
 
     evaluation = response.ai_evaluation_json or {}
 
-    categories = evaluation.get(
-        "categories",
-        {}
-    )
-
-    label_map = {
-        "audience_purpose_form":
-            "Audience, Purpose & Form",
-
-        "ideas_content":
-            "Ideas & Content",
-
-        "structure_organisation":
-            "Structure & Organisation",
-
-        "language_vocabulary":
-            "Language & Vocabulary",
-
-        "grammar_spelling_punctuation":
-            "Grammar, Spelling & Punctuation"
-    }
-
     topic_breakdown = []
 
     # --------------------------------------------------
     # Build category report
     # --------------------------------------------------
-    for key, label in label_map.items():
-
-        item = categories.get(key, {})
-
-        score = item.get("score", 0)
-
-        max_score = 5
+    for label, score, max_score, item in writing_category_marks(evaluation):
 
         accuracy = round(
             (score / max_score) * 100,
@@ -87627,26 +86662,16 @@ def build_oc_writing_topic_report_by_attempt(
         response.writing_score or 0
     )
 
+    max_score = writing_max_score(evaluation)
+    percent = get_writing_percent(score, evaluation)
+
     overall = {
-
-        "total_questions": 25,
-
-        "attempted": 25,
-
+        "total_questions": max_score,
+        "attempted": max_score,
         "correct": score,
-
-        "incorrect": 25 - score,
-
-        "accuracy_percent": round(
-            (score / 25) * 100,
-            2
-        ),
-
-        "score_percent": round(
-            (score / 25) * 100,
-            2
-        ),
-
+        "incorrect": max_score - score,
+        "accuracy_percent": percent,
+        "score_percent": percent,
         "readiness_band": response.readiness_band,
 
         "teacher_feedback": evaluation.get(
@@ -90173,8 +89198,8 @@ def parse_and_normalize_writing_with_openai(text: str) -> list[dict]:
     {text}
     """
 
-    response = client.chat.completions.create(
-        model="gpt-4o-mini",
+    response = ai_models.chat(
+        client,
         messages=[
             {"role": "system", "content": "Return valid JSON only."},
             {"role": "user", "content": WRITING_NORMALIZE_PROMPT},
@@ -90182,7 +89207,7 @@ def parse_and_normalize_writing_with_openai(text: str) -> list[dict]:
         temperature=0,
     )
 
-    raw = response.choices[0].message.content.strip()
+    raw = ai_models.json_text(response)
 
     try:
         parsed = json.loads(raw)
@@ -91110,6 +90135,7 @@ def normalize_type6_image_option_question(question: dict):
     return question
 
 @app.post("/api/student/start-exam/naplan-language-conventions")
+@hide_answers
 def start_naplan_language_conventions_exam(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -91666,6 +90692,7 @@ def start_naplan_language_conventions_exam(
     }     
 
 @app.post("/api/student/start-homework/naplan-language-conventions")
+@hide_answers
 def start_naplan_language_conventions_homework(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -92452,6 +91479,23 @@ def advance_foundational_section(
     }
 
 
+def already_submitted(db: Session, attempt_model, student_id, message: str):
+    """What a finish endpoint answers when no attempt is open. Sending the same
+    exam again, such as after a lost connection, is not an error."""
+    done = (
+        db.query(attempt_model)
+        .filter(
+            attempt_model.student_id == student_id,
+            attempt_model.completed_at.isnot(None)
+        )
+        .order_by(attempt_model.started_at.desc())
+        .first()
+    )
+    if not done:
+        raise HTTPException(status_code=400, detail=message)
+    return {"status": "already_completed", "exam_attempt_id": done.id, "attempt_id": done.id}
+
+
 @app.post("/api/student/finish-homework-math-reasoning")
 def finish_homework_math_reasoning(
     req: FinishExamRequest,
@@ -92648,7 +91692,7 @@ def finish_homework_math_reasoning(
                 wrong=wrong,
                 attempted=saved_responses,
                 not_attempted=not_attempted,
-                accuracy=accuracy,
+                accuracy=exam_scores.accuracy_percent(correct, saved_responses),
                 score_percent=accuracy,
                 completed_at=attempt.completed_at
             )
@@ -93148,10 +92192,7 @@ def finish_homework_oc_mathematical_reasoning(
         print("🚫 Homework already submitted")
         print("🕒 completed_at:", attempt.completed_at)
 
-        raise HTTPException(
-            status_code=400,
-            detail="Homework already submitted"
-        )
+        return {"status": "already_completed", "attempt_id": attempt.id}
 
     print("✅ Attempt is active")
 
@@ -93330,7 +92371,7 @@ def finish_homework_oc_mathematical_reasoning(
         wrong=wrong,
         attempted=saved_responses,
         not_attempted=not_attempted,
-        accuracy=accuracy,
+        accuracy=exam_scores.accuracy_percent(correct, saved_responses),
         score_percent=accuracy,
         completed_at=attempt.completed_at,
         center_code=student.center_code
@@ -93400,7 +92441,10 @@ def finish_exam_oc_mathematical_reasoning(
 
     if not attempt:
         print("⚠️ No active OC MR attempt found")
-        return {"status": "completed"}
+        return already_submitted(
+            db, StudentExamOCMathematicalReasoning, student.id,
+            "No active exam attempt to finish"
+        )
 
     print("✅ Active OC MR attempt found → id:", attempt.id)
 
@@ -93976,13 +93020,14 @@ RULES:
 """
 
         try:
-            response = client.responses.create(
-                model="gpt-4o-mini",
+            response = ai_models.respond(
+                client,
                 input=prompt,
                 temperature=0.3,
+                effort="low",
             )
 
-            raw = response.output_text
+            raw = ai_models.strip_code_fence(response.output_text)
             print("📥 Raw AI response:", raw)
 
             try:
@@ -101613,8 +100658,8 @@ OUTPUT:
         print("   → Block text length:", len(block_text))
 
         try:
-            response = client.chat.completions.create(
-                model="gpt-4o-mini",
+            response = ai_models.chat(
+                client,
                 temperature=0,
                 messages=[
                     {"role": "system", "content": system_prompt},
@@ -101629,7 +100674,7 @@ OUTPUT:
             print("   → Exception:", str(e))
             continue
 
-        raw_output = response.choices[0].message.content.strip()
+        raw_output = ai_models.json_text(response)
         print("🧠 AI raw response length:", len(raw_output))
 
         if not raw_output.startswith("{"):
@@ -102008,8 +101053,8 @@ OUTPUT:
 - No explanations
 """
 
-    response = client.chat.completions.create(
-        model="gpt-4o-mini",
+    response = ai_models.chat(
+        client,
         temperature=0,
         messages=[
             {"role": "system", "content": system_prompt},
@@ -102020,7 +101065,7 @@ OUTPUT:
         ]
     )
 
-    raw_output = response.choices[0].message.content.strip()
+    raw_output = ai_models.json_text(response)
 
     if not raw_output.startswith("{"):
         raise ValueError("AI returned non-JSON output")
@@ -102162,8 +101207,8 @@ RETURN VALID JSON ONLY.
 """
 
 
-    response = client.chat.completions.create(
-        model="gpt-4o-mini",
+    response = ai_models.chat(
+        client,
         temperature=0,
         messages=[
             {"role": "system", "content": system_prompt},
@@ -102174,7 +101219,7 @@ RETURN VALID JSON ONLY.
         ]
     )
 
-    raw_output = response.choices[0].message.content.strip()
+    raw_output = ai_models.json_text(response)
     if not raw_output.startswith("{"):
         raise ValueError("AI returned non-JSON output")
 
@@ -102878,8 +101923,8 @@ RULES:
 - Otherwise RETURN {}
 """
 
-    response = client.chat.completions.create(
-        model="gpt-4o-mini",
+    response = ai_models.chat(
+        client,
         temperature=0,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -102890,7 +101935,7 @@ RULES:
         ]
     )
 
-    result = json.loads(response.choices[0].message.content.strip())
+    result = json.loads(ai_models.json_text(response))
     if result != {"status": "ok"}:
         raise ValueError("Main idea validation failed")
 
@@ -103095,8 +102140,8 @@ def parse_comparative_block(
     - VALID JSON ONLY
     """
 
-    response = client.chat.completions.create(
-        model="gpt-4o-mini",
+    response = ai_models.chat(
+        client,
         temperature=0,
         messages=[
             {"role": "system", "content": system_prompt},
@@ -103107,7 +102152,7 @@ def parse_comparative_block(
         ]
     )
 
-    raw_output = response.choices[0].message.content.strip()
+    raw_output = ai_models.json_text(response)
 
     if not raw_output.startswith("{"):
         raise ValueError("AI returned non-JSON output")
@@ -103579,8 +102624,8 @@ OUTPUT:
         normalized_block = normalized_block.replace("Reading_Material:", "reading_material:")
 
         try:
-            response = client.chat.completions.create(
-                model="gpt-4o-mini",
+            response = ai_models.chat(
+                client,
                 temperature=0,
                 messages=[
                     {"role": "system", "content": system_prompt},
@@ -103594,7 +102639,7 @@ OUTPUT:
             print("❌ OpenAI API CALL FAILED:", str(e))
             continue
 
-        raw_output = response.choices[0].message.content.strip()
+        raw_output = ai_models.json_text(response)
         print("🧠 AI response length:", len(raw_output))
 
         if not raw_output.startswith("{"):
@@ -105901,8 +104946,8 @@ OUTPUT RULES:
 
         # ---------------- AI integrity validation ----------------
         try:
-            response = client.chat.completions.create(
-                model="gpt-4o-mini",
+            response = ai_models.chat(
+                client,
                 temperature=0,
                 messages=[
                     {"role": "system", "content": system_prompt},
@@ -105917,7 +104962,7 @@ OUTPUT RULES:
             continue
 
         try:
-            ai_result = json.loads(response.choices[0].message.content.strip())
+            ai_result = json.loads(ai_models.json_text(response))
         except Exception:
             print("❌ AI returned invalid JSON")
             continue
@@ -106285,8 +105330,8 @@ async def upload_word_reading_comparative_ai(
 
 
         try:
-            response = client.chat.completions.create(
-                model="gpt-4o-mini",
+            response = ai_models.chat(
+                client,
                 temperature=0,
                 messages=[
                     {"role": "system", "content": system_prompt},
@@ -106301,7 +105346,7 @@ async def upload_word_reading_comparative_ai(
             print("   → Exception:", str(e))
             continue
 
-        raw_output = response.choices[0].message.content.strip()
+        raw_output = ai_models.json_text(response)
         print("🧠 AI response length:", len(raw_output))
 
         if not raw_output.startswith("{"):
@@ -107415,6 +106460,7 @@ def extract_numeric_year_from_student(student_year_str: str) -> int:
  
 
 @app.post("/api/student/start-exam")
+@hide_answers
 def start_exam(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -107890,6 +106936,7 @@ def start_exam(
 
 
 @app.post("/api/student/start-homework-oc-mathematical-reasoning")
+@hide_answers
 def start_homework_oc_mathematical_reasoning(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -108516,6 +107563,7 @@ def start_homework_oc_mathematical_reasoning(
     }
 
 @app.post("/api/student/start-exam-oc-mathematical-reasoning")
+@hide_answers
 def start_exam_oc_mathematical_reasoning(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -109521,6 +108569,7 @@ def get_exam_duration(student_year):
     return 40  # fallback
  
 @app.post("/api/student/start-exam/naplan-reading")
+@hide_answers
 def start_naplan_reading_exam(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -110129,6 +109178,7 @@ def start_naplan_reading_exam(
     }
 
 @app.post("/api/student/start-homework-exam/naplan-reading")
+@hide_answers
 def start_naplan_reading_homework_exam(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -110834,6 +109884,7 @@ def student_year_to_int_naplan(student_year):
     return None
 
 @app.post("/api/student/start-homework-exam/naplan-numeracy")
+@hide_answers
 def start_naplan_numeracy_homework_exam(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -111313,6 +110364,7 @@ def start_naplan_numeracy_homework_exam(
 
 
 @app.post("/api/student/start-exam/naplan-numeracy")
+@hide_answers
 def start_naplan_numeracy_exam(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -112010,6 +111062,7 @@ def extract_class_year_numeric(raw_year):
     raise ValueError("Invalid class_year format")
  
 @app.post("/api/student/start-exam-thinkingskills")
+@hide_answers
 def start_exam(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -112359,6 +111412,7 @@ def start_exam(
     }
 
 @app.post("/api/student/start-homework-oc-thinking-skills")
+@hide_answers
 def start_homework_oc_thinking_skills(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -112944,6 +111998,7 @@ def start_homework_oc_thinking_skills(
     }
 
 @app.post("/api/student/start-exam-oc-thinking-skills")
+@hide_answers
 def start_exam_oc_thinking_skills(
     req: StartExamRequest = Body(...),
     db: Session = Depends(get_db)
@@ -114776,7 +113831,7 @@ def generate_admin_exam_report(
     student: Student,
     exam_attempt: StudentExamThinkingSkills,
     subject: str,
-    accuracy: float,
+    score_percent: float,
     correct: int,
     wrong: int,
     total_questions: int
@@ -114793,7 +113848,7 @@ def generate_admin_exam_report(
         "student_internal_id": student.id,
         "exam_attempt_id": exam_attempt.id,
         "exam_subject": subject,
-        "accuracy": accuracy,
+        "score_percent": score_percent,
         "correct": correct,
         "wrong": wrong,
         "total_questions": total_questions
@@ -114830,11 +113885,11 @@ def generate_admin_exam_report(
     # --------------------------------------------------
     print("📊 Determining performance and readiness bands")
 
-    if accuracy >= 80:
+    if score_percent >= 80:
         performance_band = "A"
         readiness_band = "Strong Selective Potential"
         school_guidance = "Mid-tier Selective"
-    elif accuracy >= 60:
+    elif score_percent >= 60:
         performance_band = "B"
         readiness_band = "Borderline Selective"
         school_guidance = "Selective Preparation Required"
@@ -114858,10 +113913,10 @@ def generate_admin_exam_report(
         student_id=student.student_id,
         exam_attempt_id=exam_attempt.id,
         exam_type=subject,
-        overall_score=accuracy,
+        overall_score=score_percent,
         readiness_band=readiness_band,
         school_guidance_level=school_guidance,
-        summary_notes=f"Thinking Skills accuracy: {accuracy}%"
+        summary_notes=f"Thinking Skills score: {score_percent}%"
     )
 
     db.add(admin_report)
@@ -114883,7 +113938,7 @@ def generate_admin_exam_report(
     section_result = AdminExamSectionResult(
         admin_report_id=admin_report.id,
         section_name="thinking",
-        raw_score=accuracy,
+        raw_score=score_percent,
         performance_band=performance_band,
         strengths_summary="Logical reasoning applied correctly",
         improvement_summary="Improve speed and multi-step reasoning"
@@ -114894,7 +113949,7 @@ def generate_admin_exam_report(
     print("✅ Section result staged", {
         "admin_report_id": admin_report.id,
         "section_name": "thinking",
-        "raw_score": accuracy,
+        "raw_score": score_percent,
         "performance_band": performance_band
     })
 
@@ -114903,7 +113958,7 @@ def generate_admin_exam_report(
     # --------------------------------------------------
     print("📜 Recording applied readiness rule")
 
-    rule_result = "passed" if accuracy >= 60 else "failed"
+    rule_result = "passed" if score_percent >= 60 else "failed"
 
     rule_applied = AdminReadinessRuleApplied(
         admin_report_id=admin_report.id,
@@ -115263,12 +114318,9 @@ def finish_naplan_language_conventions_homework_exam(
     )
 
     if not attempt:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "No active homework "
-                "attempt to finish"
-            )
+        return already_submitted(
+            db, StudentExamNaplanLanguageConventionsHomework, student.id,
+            "No active homework attempt to finish"
         )
 
     # --------------------------------------------------
@@ -115567,9 +114619,9 @@ def finish_naplan_language_conventions_exam(
     )
     if not attempt:
         print("❌ No active exam attempt to finish for student.id =", student.id)
-        raise HTTPException(
-            status_code=400,
-            detail="No active exam attempt to finish"
+        return already_submitted(
+            db, StudentExamNaplanLanguageConventions, student.id,
+            "No active exam attempt to finish"
         )
 
     print(f"📌 Found attempt ID: {attempt.id}")
@@ -115797,9 +114849,9 @@ def finish_naplan_reading_exam(
 
     if not attempt:
         print("❌ No active Reading attempt to finish for student.id =", student.id)
-        raise HTTPException(
-            status_code=400,
-            detail="No active NAPLAN Reading exam attempt to finish"
+        return already_submitted(
+            db, StudentExamNaplanReading, student.id,
+            "No active NAPLAN Reading exam attempt to finish"
         )
 
     print(f"📌 Found attempt ID: {attempt.id}")
@@ -116027,13 +115079,9 @@ def finish_naplan_reading_homework_exam(
             "homework attempt found"
         )
 
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "No active NAPLAN "
-                "Reading homework "
-                "attempt to finish"
-            )
+        return already_submitted(
+            db, StudentExamNaplanReadingHomework, student.id,
+            "No active NAPLAN Reading homework attempt to finish"
         )
 
     print(
@@ -116376,9 +115424,9 @@ def finish_naplan_numeracy_exam(payload: dict, db: Session = Depends(get_db)):
 
     if not attempt:
         print("❌ No active exam attempt found")
-        raise HTTPException(
-            status_code=400,
-            detail="No active exam attempt to finish"
+        return already_submitted(
+            db, StudentExamNaplanNumeracy, student.id,
+            "No active exam attempt to finish"
         )
 
     print(f"📌 Found attempt ID: {attempt.id}")
@@ -116770,9 +115818,9 @@ def finish_naplan_numeracy_homework_exam(
     )
 
     if not attempt:
-        raise HTTPException(
-            status_code=400,
-            detail="No active homework attempt to finish"
+        return already_submitted(
+            db, StudentExamNaplanNumeracyHomework, student.id,
+            "No active homework attempt to finish"
         )
 
     # --------------------------------------------------
@@ -116918,7 +115966,9 @@ def finish_naplan_numeracy_homework_exam(
             wrong=wrong_count - not_attempted,
             attempted=total_questions - not_attempted,
             not_attempted=not_attempted,
-            accuracy=accuracy,
+            accuracy=exam_scores.accuracy_percent(
+                correct_count, total_questions - not_attempted
+            ),
             score_percent=accuracy,
             completed_at=attempt.completed_at,
         )
@@ -116938,6 +115988,7 @@ def finish_naplan_numeracy_homework_exam(
 @app.get("/api/student/exam-review/naplan-reading")
 def get_naplan_reading_review(
     student_id: str,
+    exam_id: Optional[int] = None,
     db: Session = Depends(get_db)
 ):
     print("\n================ NAPLAN READING REVIEW =================")
@@ -116960,12 +116011,19 @@ def get_naplan_reading_review(
     # --------------------------------------------------
     # 2. Get latest completed attempt
     # --------------------------------------------------
-    attempt = (
+    query = (
         db.query(StudentExamNaplanReading)
         .filter(
             StudentExamNaplanReading.student_id == student.id,
             StudentExamNaplanReading.completed_at.isnot(None)
         )
+    )
+
+    if exam_id is not None:
+        query = query.filter(StudentExamNaplanReading.exam_id == exam_id)
+
+    attempt = (
+        query
         .order_by(
             StudentExamNaplanReading.completed_at.desc()
         )
@@ -118410,36 +117468,22 @@ def get_student_homework_exam_report(
 
         total = len(responses)
 
-        attempted = sum(
-            1 for r in responses
-            if r.is_correct is not None
-        )
+        attempted = sum(1 for r in responses if exam_scores.was_attempted(r))
 
         correct = sum(
             1 for r in responses
             if r.is_correct is True
         )
 
-        incorrect = sum(
-            1 for r in responses
-            if r.is_correct is False
-        )
+        incorrect = attempted - correct
 
         not_attempted = total - attempted
 
-        accuracy = (
-            round((correct / attempted) * 100, 2)
-            if attempted
-            else 0
-        )
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-        score = (
-            round((correct / total) * 100, 2)
-            if total
-            else 0
-        )
+        score = exam_scores.score_percent(correct, total)
 
-        result = "Pass" if accuracy >= 50 else "Fail"
+        result = "Pass" if score >= 50 else "Fail"
 
         summary = {
             "total_questions": total,
@@ -118480,13 +117524,9 @@ def get_student_homework_exam_report(
         improvement_areas = []
 
         for topic, stats in topic_stats.items():
-            topic_accuracy = (
-                round((stats["correct"] / stats["attempted"]) * 100)
-                if stats["attempted"]
-                else 0
-            )
+            topic_accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
 
-            weakness = 100 - topic_accuracy
+            weakness = 100 - exam_scores.score_percent(stats["correct"], stats["total"])
 
             topics.append({
                 "topic": topic,
@@ -118603,19 +117643,11 @@ def get_student_homework_exam_report(
 
         not_attempted = total - attempted
 
-        accuracy = (
-            round((correct / attempted) * 100, 2)
-            if attempted
-            else 0
-        )
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-        score = (
-            round((correct / total) * 100, 2)
-            if total
-            else 0
-        )
+        score = exam_scores.score_percent(correct, total)
 
-        result = "Pass" if accuracy >= 50 else "Fail"
+        result = "Pass" if score >= 50 else "Fail"
 
         summary = {
             "total_questions": total,
@@ -118659,15 +117691,9 @@ def get_student_homework_exam_report(
         improvement_areas = []
 
         for topic, stats in topic_stats.items():
-            topic_accuracy = (
-                round(
-                    (stats["correct"] / stats["attempted"]) * 100
-                )
-                if stats["attempted"]
-                else 0
-            )
+            topic_accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
 
-            weakness = 100 - topic_accuracy
+            weakness = 100 - exam_scores.score_percent(stats["correct"], stats["total"])
 
             topics.append({
                 "topic": topic,
@@ -118772,17 +117798,11 @@ def get_student_homework_exam_report(
         )
         not_attempted = total - attempted
 
-        accuracy = (
-            round((correct / attempted) * 100, 2)
-            if attempted else 0
-        )
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-        score = (
-            round((correct / total) * 100, 2)
-            if total else 0
-        )
+        score = exam_scores.score_percent(correct, total)
 
-        result = "Pass" if accuracy >= 50 else "Fail"
+        result = "Pass" if score >= 50 else "Fail"
 
         summary = {
             "total_questions": total,
@@ -118826,15 +117846,9 @@ def get_student_homework_exam_report(
         improvement_areas = []
 
         for topic, stats in topic_stats.items():
-            topic_accuracy = (
-                round(
-                    (stats["correct"] / stats["attempted"]) * 100
-                )
-                if stats["attempted"]
-                else 0
-            )
+            topic_accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
 
-            weakness = 100 - topic_accuracy
+            weakness = 100 - exam_scores.score_percent(stats["correct"], stats["total"])
 
             topics.append({
                 "topic": topic,
@@ -118947,19 +117961,11 @@ def get_student_homework_exam_report(
 
         not_attempted = total - attempted
 
-        accuracy = (
-            round((correct / attempted) * 100, 2)
-            if attempted
-            else 0
-        )
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-        score = (
-            round((correct / total) * 100, 2)
-            if total
-            else 0
-        )
+        score = exam_scores.score_percent(correct, total)
 
-        result = "Pass" if accuracy >= 50 else "Fail"
+        result = "Pass" if score >= 50 else "Fail"
 
         summary = {
             "total_questions": total,
@@ -119003,15 +118009,9 @@ def get_student_homework_exam_report(
         improvement_areas = []
 
         for topic, stats in topic_stats.items():
-            topic_accuracy = (
-                round(
-                    (stats["correct"] / stats["attempted"]) * 100
-                )
-                if stats["attempted"]
-                else 0
-            )
+            topic_accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
 
-            weakness = 100 - topic_accuracy
+            weakness = 100 - exam_scores.score_percent(stats["correct"], stats["total"])
 
             topics.append({
                 "topic": topic,
@@ -119108,8 +118108,9 @@ def get_student_homework_exam_report(
         )
         not_attempted = total - attempted
 
-        accuracy = round((correct / attempted) * 100) if attempted else 0
-        result = "Pass" if accuracy >= 50 else "Fail"
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
+        score = exam_scores.score_percent(correct, total)
+        result = "Pass" if score >= 50 else "Fail"
 
         summary = {
             "total_questions": total,
@@ -119118,7 +118119,7 @@ def get_student_homework_exam_report(
             "incorrect": incorrect,
             "not_attempted": not_attempted,
             "accuracy": accuracy,
-            "score": accuracy,
+            "score": score,
             "result": result,
         }
 
@@ -119150,12 +118151,8 @@ def get_student_homework_exam_report(
         improvement_areas = []
 
         for topic, stats in topic_stats.items():
-            topic_accuracy = (
-                round((stats["correct"] / stats["attempted"]) * 100)
-                if stats["attempted"]
-                else 0
-            )
-            weakness = 100 - topic_accuracy
+            topic_accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
+            weakness = 100 - exam_scores.score_percent(stats["correct"], stats["total"])
 
             topics.append({
                 "topic": topic,
@@ -119273,7 +118270,7 @@ def get_student_homework_exam_report(
                 if improvements:
                     improvement_areas.append(
                         {
-                            "topic": category_name,
+                            "topic": category_data.get("label", category_name),
                             "weakness": "; ".join(
                                 str(item) for item in improvements
                             ),
@@ -119318,7 +118315,7 @@ def get_student_homework_exam_report(
         not_attempted = 0 if snapshot.essay_text else 1
 
         score_percent = (
-            (snapshot.writing_score / 25) * 100
+            get_writing_percent(snapshot.writing_score, evaluation)
             if snapshot.writing_score is not None
             else 0
         )
@@ -119358,7 +118355,7 @@ def get_student_homework_exam_report(
             if improvements:
                 improvement_areas.append(
                     {
-                        "topic": category_name,
+                        "topic": category_data.get("label", category_name),
                         "weakness": "; ".join(
                             str(item) for item in improvements
                         ),
@@ -119371,6 +118368,7 @@ def get_student_homework_exam_report(
             "summary": summary,
             "topics": topics,
             "improvement_areas": improvement_areas,
+            "evaluation": evaluation,
         }
 
     # --------------------------------------------------
@@ -119454,17 +118452,9 @@ def get_student_homework_exam_report(
 
         not_attempted = total - attempted
 
-        accuracy = (
-            round((correct / attempted) * 100, 2)
-            if attempted
-            else 0
-        )
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-        score = (
-            round((correct / total) * 100, 2)
-            if total
-            else 0
-        )
+        score = exam_scores.score_percent(correct, total)
 
         result = "Pass" if score >= 50 else "Fail"
 
@@ -119510,15 +118500,9 @@ def get_student_homework_exam_report(
         improvement_areas = []
 
         for topic, stats in topic_stats.items():
-            topic_accuracy = (
-                round(
-                    (stats["correct"] / stats["attempted"]) * 100
-                )
-                if stats["attempted"]
-                else 0
-            )
+            topic_accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
 
-            weakness = 100 - topic_accuracy
+            weakness = 100 - exam_scores.score_percent(stats["correct"], stats["total"])
 
             topics.append({
                 "topic": topic,
@@ -119627,17 +118611,9 @@ def get_student_homework_exam_report(
 
         not_attempted = total - attempted
 
-        accuracy = (
-            round((correct / attempted) * 100, 2)
-            if attempted
-            else 0
-        )
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-        score = (
-            round((correct / total) * 100, 2)
-            if total
-            else 0
-        )
+        score = exam_scores.score_percent(correct, total)
 
         result = "Pass" if score >= 50 else "Fail"
 
@@ -119683,15 +118659,9 @@ def get_student_homework_exam_report(
         improvement_areas = []
 
         for topic, stats in topic_stats.items():
-            topic_accuracy = (
-                round(
-                    (stats["correct"] / stats["attempted"]) * 100
-                )
-                if stats["attempted"]
-                else 0
-            )
+            topic_accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
 
-            weakness = 100 - topic_accuracy
+            weakness = 100 - exam_scores.score_percent(stats["correct"], stats["total"])
 
             topics.append({
                 "topic": topic,
@@ -119800,17 +118770,9 @@ def get_student_homework_exam_report(
 
         not_attempted = total - attempted
 
-        accuracy = (
-            round((correct / attempted) * 100, 2)
-            if attempted
-            else 0
-        )
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-        score = (
-            round((correct / total) * 100, 2)
-            if total
-            else 0
-        )
+        score = exam_scores.score_percent(correct, total)
 
         result = "Pass" if score >= 50 else "Fail"
 
@@ -119856,15 +118818,9 @@ def get_student_homework_exam_report(
         improvement_areas = []
 
         for topic, stats in topic_stats.items():
-            topic_accuracy = (
-                round(
-                    (stats["correct"] / stats["attempted"]) * 100
-                )
-                if stats["attempted"]
-                else 0
-            )
+            topic_accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
 
-            weakness = 100 - topic_accuracy
+            weakness = 100 - exam_scores.score_percent(stats["correct"], stats["total"])
 
             topics.append({
                 "topic": topic,
@@ -119953,15 +118909,9 @@ def get_student_homework_exam_report(
         )
         not_attempted = total - attempted
 
-        accuracy = (
-            round((attempted / total) * 100)
-            if total else 0
-        )
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-        score = (
-            round((correct / attempted) * 100, 2)
-            if attempted else 0
-        )
+        score = exam_scores.score_percent(correct, total)
 
         result = "Pass" if score >= 50 else "Fail"
 
@@ -120007,13 +118957,9 @@ def get_student_homework_exam_report(
         improvement_areas = []
 
         for topic, stats in topic_stats.items():
-            topic_accuracy = (
-                round((stats["correct"] / stats["attempted"]) * 100)
-                if stats["attempted"]
-                else 0
-            )
+            topic_accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
 
-            weakness = 100 - topic_accuracy
+            weakness = 100 - exam_scores.score_percent(stats["correct"], stats["total"])
 
             topics.append({
                 "topic": topic,
@@ -120121,17 +119067,9 @@ def get_student_homework_exam_report(
 
         not_attempted = total - attempted
 
-        accuracy = (
-            round((correct / attempted) * 100, 2)
-            if attempted
-            else 0
-        )
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-        score = (
-            round((correct / total) * 100, 2)
-            if total
-            else 0
-        )
+        score = exam_scores.score_percent(correct, total)
 
         result = "Pass" if score >= 50 else "Fail"
 
@@ -120177,15 +119115,9 @@ def get_student_homework_exam_report(
         improvement_areas = []
 
         for topic, stats in topic_stats.items():
-            topic_accuracy = (
-                round(
-                    (stats["correct"] / stats["attempted"]) * 100
-                )
-                if stats["attempted"]
-                else 0
-            )
+            topic_accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
 
-            weakness = 100 - topic_accuracy
+            weakness = 100 - exam_scores.score_percent(stats["correct"], stats["total"])
 
             topics.append({
                 "topic": topic,
@@ -120245,13 +119177,14 @@ def get_student_homework_exam_report(
         )
 
     total = len(responses)
-    attempted = sum(1 for r in responses if r.is_correct is not None)
+    attempted = sum(1 for r in responses if exam_scores.was_attempted(r))
     correct = sum(1 for r in responses if r.is_correct is True)
-    incorrect = sum(1 for r in responses if r.is_correct is False)
+    incorrect = attempted - correct
     not_attempted = total - attempted
 
-    accuracy = round((correct / attempted) * 100) if attempted else 0
-    result = "Pass" if accuracy >= 50 else "Fail"
+    accuracy = exam_scores.accuracy_percent(correct, attempted)
+    score = exam_scores.score_percent(correct, total)
+    result = "Pass" if score >= 50 else "Fail"
 
     summary = {
         "total_questions": total,
@@ -120260,7 +119193,7 @@ def get_student_homework_exam_report(
         "incorrect": incorrect,
         "not_attempted": not_attempted,
         "accuracy": accuracy,
-        "score": accuracy,
+        "score": score,
         "result": result,
     }
 
@@ -120292,12 +119225,8 @@ def get_student_homework_exam_report(
     improvement_areas = []
 
     for topic, stats in topic_stats.items():
-        topic_accuracy = (
-            round((stats["correct"] / stats["attempted"]) * 100)
-            if stats["attempted"]
-            else 0
-        )
-        weakness = 100 - topic_accuracy
+        topic_accuracy = exam_scores.accuracy_percent(stats["correct"], stats["attempted"])
+        weakness = 100 - exam_scores.score_percent(stats["correct"], stats["total"])
 
         topics.append({
             "topic": topic,
@@ -120833,15 +119762,11 @@ def get_class_homework_report(
 
             not_attempted = total - attempted
 
-            accuracy = (
-                round((correct / attempted) * 100)
-                if attempted
-                else 0
-            )
+            accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-            score = accuracy
+            score = exam_scores.score_percent(correct, total)
 
-            result = "Pass" if accuracy >= 50 else "Fail"
+            result = "Pass" if score >= 50 else "Fail"
 
             results.append(
                 {
@@ -120982,17 +119907,9 @@ def get_class_homework_report(
 
             not_attempted = total - attempted
 
-            accuracy = (
-                round((attempted / total) * 100)
-                if total
-                else 0
-            )
+            accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-            score = (
-                round((correct / attempted) * 100, 2)
-                if attempted
-                else 0
-            )
+            score = exam_scores.score_percent(correct, total)
 
             result = "Pass" if score >= 50 else "Fail"
 
@@ -121095,9 +120012,8 @@ def get_class_homework_report(
             not_attempted = 0 if snapshot.essay_text else 1
 
             score = (
-                round(
-                    (snapshot.writing_score / 25) * 100,
-                    2,
+                get_writing_percent(
+                    snapshot.writing_score, snapshot.ai_evaluation_json
                 )
                 if snapshot.writing_score is not None
                 else 0
@@ -121118,6 +120034,7 @@ def get_class_homework_report(
                     "accuracy": score,
                     "score": score,
                     "writing_score": snapshot.writing_score,
+                    "max_score": writing_max_score(snapshot.ai_evaluation_json),
                     "result": snapshot.readiness_band or "Pending",
                 }
             )
@@ -121237,19 +120154,11 @@ def get_class_homework_report(
 
             not_attempted = total - attempted
 
-            accuracy = (
-                round((correct / attempted) * 100, 2)
-                if attempted
-                else 0
-            )
+            accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-            score = (
-                round((correct / total) * 100, 2)
-                if total
-                else 0
-            )
+            score = exam_scores.score_percent(correct, total)
 
-            result = "Pass" if accuracy >= 50 else "Fail"
+            result = "Pass" if score >= 50 else "Fail"
 
             results.append(
                 {
@@ -121377,19 +120286,11 @@ def get_class_homework_report(
 
             not_attempted = total - attempted
 
-            accuracy = (
-                round((correct / attempted) * 100, 2)
-                if attempted
-                else 0
-            )
+            accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-            score = (
-                round((correct / total) * 100, 2)
-                if total
-                else 0
-            )
+            score = exam_scores.score_percent(correct, total)
 
-            result = "Pass" if accuracy >= 50 else "Fail"
+            result = "Pass" if score >= 50 else "Fail"
 
             results.append(
                 {
@@ -121521,17 +120422,9 @@ def get_class_homework_report(
 
             not_attempted = total - attempted
 
-            accuracy = (
-                round((correct / total) * 100, 2)
-                if total
-                else 0
-            )
+            accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-            score = (
-                round((correct / attempted) * 100, 2)
-                if attempted
-                else 0
-            )
+            score = exam_scores.score_percent(correct, total)
 
             result = "Pass" if score >= 50 else "Fail"
 
@@ -121756,17 +120649,9 @@ def get_class_homework_report(
 
             not_attempted = total - attempted
 
-            accuracy = (
-                round((correct / attempted) * 100, 2)
-                if attempted
-                else 0
-            )
+            accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-            score = (
-                round((correct / total) * 100, 2)
-                if total
-                else 0
-            )
+            score = exam_scores.score_percent(correct, total)
 
             result = "Pass" if score >= 50 else "Fail"
 
@@ -121895,17 +120780,9 @@ def get_class_homework_report(
 
             not_attempted = total - attempted
 
-            accuracy = (
-                round((correct / attempted) * 100, 2)
-                if attempted
-                else 0
-            )
+            accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-            score = (
-                round((correct / total) * 100, 2)
-                if total
-                else 0
-            )
+            score = exam_scores.score_percent(correct, total)
 
             result = "Pass" if score >= 50 else "Fail"
 
@@ -122027,17 +120904,9 @@ def get_class_homework_report(
 
             not_attempted = total - attempted
 
-            accuracy = (
-                round((correct / attempted) * 100, 2)
-                if attempted
-                else 0
-            )
+            accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-            score = (
-                round((correct / total) * 100, 2)
-                if total
-                else 0
-            )
+            score = exam_scores.score_percent(correct, total)
 
             result = "Pass" if score >= 50 else "Fail"
 
@@ -122136,7 +121005,7 @@ def get_class_homework_report(
             writing_score = response.writing_score or 0
 
             score = (
-                round((writing_score / 25) * 100, 2)
+                get_writing_percent(writing_score, response.ai_evaluation_json)
                 if response.writing_score is not None
                 else 0
             )
@@ -122148,6 +121017,7 @@ def get_class_homework_report(
                 "homework_attempt_id": admin_report.homework_attempt_id,
                 "completed_at": admin_report.completed_at,
                 "writing_score": writing_score,
+                "max_score": writing_max_score(response.ai_evaluation_json),
                 "score": score,
                 "result": response.readiness_band or "Pending",
             })
@@ -122235,11 +121105,7 @@ def get_class_homework_report(
 
         total = len(responses)
 
-        attempted = sum(
-            1
-            for response in responses
-            if response.is_correct is not None
-        )
+        attempted = sum(1 for r in responses if exam_scores.was_attempted(r))
 
         correct = sum(
             1
@@ -122247,25 +121113,13 @@ def get_class_homework_report(
             if response.is_correct is True
         )
 
-        incorrect = sum(
-            1
-            for response in responses
-            if response.is_correct is False
-        )
+        incorrect = attempted - correct
 
         not_attempted = total - attempted
 
-        accuracy = (
-            round((correct / attempted) * 100, 2)
-            if attempted
-            else 0
-        )
+        accuracy = exam_scores.accuracy_percent(correct, attempted)
 
-        score = (
-            round((correct / total) * 100, 2)
-            if total
-            else 0
-        )
+        score = exam_scores.score_percent(correct, total)
 
         results.append({
             "student_id": student.id,
@@ -122641,6 +121495,10 @@ def finish_thinking_skills_exam(
         "completed_at": attempt.completed_at
     })
 
+    # An exam that has been handed in keeps its first score.
+    if attempt.completed_at is not None:
+        return {"status": "completed", "exam_attempt_id": attempt.id}
+
     # --------------------------------------------------
     # 3️⃣ Load exam definition
     # --------------------------------------------------
@@ -122785,7 +121643,7 @@ def finish_thinking_skills_exam(
             student=student,
             exam_attempt=attempt,
             subject="thinking_skills",
-            accuracy=accuracy,
+            score_percent=exam_scores.score_percent(correct, total_questions),
             correct=correct,
             wrong=wrong,
             total_questions=total_questions
@@ -123035,6 +121893,10 @@ def submit_homework_oc_thinking_skills(
         "completed_at": attempt.completed_at
     })
 
+    # An exam that has been handed in keeps its first score.
+    if attempt.completed_at is not None:
+        return {"status": "completed", "exam_attempt_id": attempt.id}
+
     # --------------------------------------------------
     # 3️⃣ Load homework exam definition
     # --------------------------------------------------
@@ -123125,18 +121987,6 @@ def submit_homework_oc_thinking_skills(
 
     # --------------------------------------------------
     # 6️⃣ (Optional) Admin snapshot
-    # --------------------------------------------------
-    try:
-        copy_to_admin_snapshot_oc_thinking_skills(
-            db,
-            attempt.id
-        )
-        db.commit()
-    except Exception as e:
-        print("⚠️ Snapshot skipped:", repr(e))
-
-    # --------------------------------------------------
-    # 7️⃣ Create OC homework admin report
     # --------------------------------------------------
     center_code = student.center_code
 
@@ -123879,6 +122729,10 @@ def finish_oc_thinking_skills_exam(
         "started_at": attempt.started_at,
         "completed_at": attempt.completed_at
     })
+
+    # An exam that has been handed in keeps its first score.
+    if attempt.completed_at is not None:
+        return {"status": "completed", "exam_attempt_id": attempt.id}
 
     # --------------------------------------------------
     # 3️⃣ Load exam definition
@@ -130007,6 +128861,48 @@ def retrieve_week_number(request: WeekRequest, db: Session = Depends(get_db)):
        # "class_day": student.class_day
     #}
 
+def exam_admin_details(admin):
+    """What the exam site needs to know about a signed-in admin."""
+    return {
+        "user_type": admin.role,
+        "username": admin.username,
+        "name": admin.full_name,
+        "center_code": admin.center_code,
+        "email": admin.email,
+    }
+
+
+def exam_teacher_details(teacher):
+    return {
+        "user_type": "CENTER_TEACHER",
+        "role": "CENTER_TEACHER",
+        "username": teacher.username,
+        "name": teacher.full_name,
+        "center_code": teacher.center_code,
+        "email": teacher.email,
+        "phone_number": teacher.phone_number,
+        "redirect_to": "ADMIN_PANEL",
+    }
+
+
+@app.get("/exam-module/staff-session")
+def exam_module_staff_session(request: Request, db: Session = Depends(get_db)):
+    """Who a staff login belongs to, so that the exam site can open already
+    signed in from the Gem AI portal. Same details as /login-exam-module.
+
+    The account is looked up each time, so a deleted one can't get in."""
+    claims = request_claims(request) or {}
+    if claims.get("kind") == "admin":
+        admin = db.query(AdminUser).filter(AdminUser.username == claims["sub"]).first()
+        if admin:
+            return exam_admin_details(admin)
+    if claims.get("kind") == "teacher":
+        teacher = db.query(CenterTeacher).filter(CenterTeacher.username == claims["sub"]).first()
+        if teacher:
+            return exam_teacher_details(teacher)
+    raise HTTPException(status_code=401, detail="Please sign in again")
+
+
 @app.post("/login-exam-module")
 def login_exam_module(
     login_data: StudentLogin,
@@ -130065,11 +128961,7 @@ def login_exam_module(
         print("Admin login successful")
 
         admin_response = {
-            "user_type": admin_user.role,
-            "username": admin_user.username,
-            "name": admin_user.full_name,
-            "center_code": admin_user.center_code,
-            "email": admin_user.email,
+            **exam_admin_details(admin_user),
             "access_token": issue_token("admin", admin_user.username, admin_user.role, admin_user.center_code),
         }
 
@@ -130117,25 +129009,8 @@ def login_exam_module(
         print("Teacher login successful")
 
         teacher_response = {
-
-            "user_type": "CENTER_TEACHER",
-
-            "role": "CENTER_TEACHER",
-
-            "username": teacher.username,
-
-            "name": teacher.full_name,
-
-            "center_code": teacher.center_code,
-
-            "email": teacher.email,
-
-            "phone_number": teacher.phone_number,
-
-            "redirect_to": "ADMIN_PANEL",
-
+            **exam_teacher_details(teacher),
             "access_token": issue_token("teacher", teacher.username, "CENTER_TEACHER", teacher.center_code),
-
         }
 
         print("================ LOGIN REQUEST END ================\n")
@@ -130219,11 +129094,6 @@ def get_student_name(student_id: int = Query(...), db: Session = Depends(get_db)
 
     return {"student_id": student.id, "student_name": student.name}
     
-@app.get("/run-scheduler-now")
-def run_scheduler_now():
-    generate_quizzes()
-    return {"message": "Scheduler task executed"}
-
 @app.get("/get-pending-quiz/{user_id}")
 def get_pending_quiz(user_id: int, db: Session = Depends(get_db)):
     quiz = db.query(StudentQuiz).filter_by(student_id=user_id, status="pending").first()
@@ -132159,7 +131029,7 @@ def interview_booking_admin_login(
         db.query(AdminUser)
         .filter(
             AdminUser.username == data.username,
-            AdminUser.role == "CENTER_ADMIN"
+            AdminUser.role.in_(["CENTER_ADMIN", "SUPER_ADMIN"])
         )
         .first()
     )
@@ -132167,12 +131037,12 @@ def interview_booking_admin_login(
     if admin and admin.password == data.password:
         return {
             "success": True,
-            "access_token": issue_token("admin", admin.username, "CENTER_ADMIN", admin.center_code),
+            "access_token": issue_token("admin", admin.username, admin.role, admin.center_code),
             "interview_admin": {
                 "id": admin.id,
                 "username": admin.username,
                 "full_name": admin.full_name,
-                "role": "CENTER_ADMIN",
+                "role": admin.role,
                 "center_code": admin.center_code,
                 "email": admin.email,
                 "teacher_id": None,
@@ -132202,7 +131072,7 @@ def interview_booking_admin_login(
 
     raise HTTPException(
         status_code=401,
-        detail="Invalid interview admin username or password"
+        detail="Invalid username or password"
     )
 
 @app.post("/login")
@@ -132292,70 +131162,6 @@ def get_activity(student_id: int, db: Session = Depends(get_db)):
     }
 
 
-@app.get("/api/leaderboard/accumulative/{class_name}")
-def accumulative_leaderboard(
-    class_name: str = Path(..., description="Class name"),
-    day: str = Query(..., description="Class day, e.g., Monday"),
-    db: Session = Depends(get_db)
-):
-    """
-    Returns accumulative leaderboard for a given class and class day
-    within 10 weeks from admin start date.
-    """
-    # --- Get start date from AdminDate ---
-    admin_date_entry = db.query(AdminDate).first()
-    if not admin_date_entry or not admin_date_entry.date:
-        raise HTTPException(status_code=400, detail="Admin start date not set")
-    
-    # Convert to datetime if stored as string
-    if isinstance(admin_date_entry.date, str):
-        try:
-            start_date = datetime.strptime(admin_date_entry.date, "%Y-%m-%d")
-        except ValueError:
-            raise HTTPException(status_code=500, detail="Invalid date format in AdminDate")
-    else:
-        start_date = admin_date_entry.date
-
-    # Calculate end date (10 weeks from start)
-    end_date = start_date + timedelta(weeks=10)
-
-    try:
-        # Aggregate scores within date range and class day
-        results = (
-            db.query(
-                QuizResult.student_id,
-                QuizResult.student_name,
-                func.sum(QuizResult.total_score).label("total_score")
-            )
-            .filter(QuizResult.class_name == class_name)
-            .filter(QuizResult.class_day == day)
-            .filter(QuizResult.submitted_at >= start_date)
-            .filter(QuizResult.submitted_at <= end_date)
-            .group_by(QuizResult.student_id, QuizResult.student_name)
-            .order_by(func.sum(QuizResult.total_score).desc())
-            .all()
-        )
-
-        leaderboard = [
-            {
-                "student_id": r.student_id,
-                "student_name": r.student_name,
-                "total_score": r.total_score
-            }
-            for r in results
-        ]
-
-        return {
-            "class_name": class_name,
-            "class_day": day,
-            "start_date": start_date.strftime("%Y-%m-%d"),
-            "end_date": end_date.strftime("%Y-%m-%d"),
-            "leaderboard": leaderboard
-        }
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-        
 @app.get("/quiz-results")
 def get_quiz_results(
     class_name: str = Query(..., description="Class name to filter results"),
@@ -132804,142 +131610,6 @@ def calculate_week_number(date_str: str) -> int:
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD")
 
-@app.post("/student/submit-quiz-answer-old")
-def submit_quiz_answer(
-    request: SubmitQuizAnswerRequest,
-    db: Session = Depends(get_db),
-):
-
-    print("\n==============================")
-    print("SUBMIT QUIZ ANSWER")
-    print("==============================")
-
-    print(f"Student ID      : {request.student_id}")
-    print(f"Question Index  : {request.question_index}")
-    print(f"Selected Option : {request.selected_option}")
-
-    # ------------------------------------
-    # Load Student
-    # ------------------------------------
-
-    student = (
-        db.query(Student)
-        .filter(
-            Student.student_id == request.student_id
-        )
-        .first()
-    )
-
-    if not student:
-
-        raise HTTPException(
-            status_code=404,
-            detail="Student not found."
-        )
-
-    print("\nStudent Loaded")
-    print("--------------------------------")
-    print(f"Category   : {student.class_name}")
-    print(f"Year       : {student.student_year}")
-    print(f"Day        : {student.class_day}")
-
-    # ------------------------------------
-    # Load Active Academic Term
-    # ------------------------------------
-
-    term = (
-        db.query(AcademicTerm)
-        .filter(
-            AcademicTerm.center_code == student.center_code,
-            AcademicTerm.is_active == True
-        )
-        .first()
-    )
-
-    if not term:
-
-        raise HTTPException(
-            status_code=404,
-            detail="No active academic term."
-        )
-
-    today = center_today(db, student.center_code)
-
-    current_session = (
-        (today - term.start_date).days // 7
-    ) + 1
-
-    print(f"\nCurrent Session : {current_session}")
-
-    # ------------------------------------
-    # Load Generated Quiz
-    # ------------------------------------
-
-    generated_quiz = (
-        db.query(GeneratedGamifiedQuiz)
-        .filter(
-            GeneratedGamifiedQuiz.center_code == student.center_code,
-            GeneratedGamifiedQuiz.category == student.class_name,
-            GeneratedGamifiedQuiz.class_year == student.student_year,
-            GeneratedGamifiedQuiz.class_day == student.class_day,
-            GeneratedGamifiedQuiz.session == current_session,
-        )
-        .first()
-    )
-
-    if not generated_quiz:
-
-        raise HTTPException(
-            status_code=404,
-            detail="Generated quiz not found."
-        )
-
-    print("\nGenerated Quiz Loaded")
-
-    questions = generated_quiz.quiz_json.get(
-        "questions",
-        []
-    )
-
-    if request.question_index >= len(questions):
-
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid question index."
-        )
-
-    question = questions[
-        request.question_index
-    ]
-
-    print("--------------------------------")
-    print(f"Prompt         : {question['prompt']}")
-    print(f"Correct Answer : {question['answer']}")
-
-    # ------------------------------------
-    # Validate Answer
-    # ------------------------------------
-
-    is_correct = (
-        request.selected_option.strip()
-        ==
-        question["answer"].strip()
-    )
-
-    print(f"Student Answer : {request.selected_option}")
-    print(f"Correct        : {is_correct}")
-
-    return {
-
-        "correct": is_correct,
-
-        "message":
-            "Correct!"
-            if is_correct
-            else "Incorrect.",
-
-    }
-
 @app.post("/parent/gamified-welcome-quote", response_model=GamifiedWelcomeQuoteResponse)
 def get_parent_gamified_welcome_quote(
     request: ParentGamifiedQuizRequest,
@@ -133001,8 +131671,8 @@ Return ONLY valid JSON in this exact format:
 }
 """
 
-        response = client.chat.completions.create(
-            model="gpt-4o-mini",
+        response = ai_models.chat(
+            client,
             messages=[
                 {
                     "role": "system",
@@ -133016,7 +131686,7 @@ Return ONLY valid JSON in this exact format:
             temperature=0.8,
         )
 
-        raw_content = response.choices[0].message.content.strip()
+        raw_content = ai_models.json_text(response)
 
         parsed = json.loads(raw_content)
 
@@ -133153,6 +131823,14 @@ def get_parent_current_gamified_quiz(
             detail="No quiz has been generated for this class."
         )
 
+    # Made early so that the teacher can check it. It opens on the class day.
+    opens_on = quiz_dates.class_date(term.start_date, student.class_day, current_session)
+    if opens_on and today < opens_on:
+        raise HTTPException(
+            status_code=404,
+            detail=f"This week's quiz opens on {opens_on.strftime('%A')}, the day of your class."
+        )
+
     # ------------------------------------
     # Check existing attempt
     # ------------------------------------
@@ -133175,51 +131853,10 @@ def get_parent_current_gamified_quiz(
 
     if attempt and attempt.is_completed:
 
-        questions = generated_quiz.quiz_json.get(
-            "questions",
-            []
+        return quiz_delivery.finished_quiz(
+            attempt, generated_quiz.quiz_json,
+            "You have already attempted this week's quiz.",
         )
-
-        answers = attempt.answers_json or {}
-
-        review = []
-
-        for index, question in enumerate(questions):
-
-            selected_option = answers.get(
-                str(index),
-                ""
-            )
-
-            correct_answer = question.get(
-                "answer",
-                ""
-            )
-
-            review.append(
-                {
-                    "question_number": index + 1,
-                    "prompt": question.get(
-                        "prompt",
-                        ""
-                    ),
-                    "selected_option": selected_option,
-                    "correct_answer": correct_answer,
-                    "is_correct": (
-                        selected_option.strip()
-                        == correct_answer.strip()
-                    ),
-                }
-            )
-
-        return {
-            "already_attempted": True,
-            "completed": True,
-            "current_score": attempt.current_score,
-            "total_questions": attempt.total_questions,
-            "message": "You have already attempted this week's quiz.",
-            "review": review,
-        }
 
     # ------------------------------------
     # Create attempt
@@ -133256,7 +131893,8 @@ def get_parent_current_gamified_quiz(
     # Return quiz
     # ------------------------------------
 
-    return generated_quiz.quiz_json
+    return quiz_delivery.open_quiz(generated_quiz.quiz_json)
+
 @app.post("/parent/submit-quiz-answer")
 def parent_submit_quiz_answer(
     request: ParentGamifiedQuizAnswerRequest,
@@ -133348,28 +131986,6 @@ def parent_submit_quiz_answer(
             detail="Generated quiz not found."
         )
 
-    questions = generated_quiz.quiz_json.get(
-        "questions",
-        []
-    )
-
-    # ------------------------------------
-    # Validate question index
-    # ------------------------------------
-
-    if (
-        request.question_index < 0
-        or request.question_index >= len(questions)
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid question index."
-        )
-
-    # ------------------------------------
-    # Find attempt
-    # ------------------------------------
-
     attempt = (
         db.query(StudentGamifiedQuizAttempt)
         .filter(
@@ -133388,142 +132004,25 @@ def parent_submit_quiz_answer(
             detail="Quiz attempt was not initialized."
         )
 
-    if attempt.is_completed:
-        raise HTTPException(
-            status_code=400,
-            detail="This quiz has already been completed."
-        )
-
-    # ------------------------------------
-    # Validate answer
-    # ------------------------------------
-
-    question = questions[
-        request.question_index
-    ]
-
-    correct_answer = (
-        question.get("answer", "")
-    ).strip()
-
-    selected_option = (
-        request.selected_option or ""
-    ).strip()
-
-    is_correct = (
-        selected_option == correct_answer
+    reply = quiz_delivery.record_answer(
+        attempt, generated_quiz.quiz_json, request.question_index, request.selected_option
     )
-
-    # ------------------------------------
-    # Save answer
-    # ------------------------------------
-
-    answers = attempt.answers_json or {}
-
-    answers[str(request.question_index)] = (
-        selected_option
-    )
-
-    attempt.answers_json = answers
-
-    # ------------------------------------
-    # Update score
-    # ------------------------------------
-
-    if is_correct:
-        attempt.current_score = (
-            attempt.current_score + 1
-        )
-
-    # ------------------------------------
-    # Determine completion
-    # ------------------------------------
-
-    answered_count = len(answers)
-
-    completed = (
-        answered_count >= len(questions)
-    )
-
-    if completed:
-
-        attempt.is_completed = True
-        attempt.completed_at = datetime.utcnow()
-
     db.commit()
-    db.refresh(attempt)
+    return reply
 
-    # ------------------------------------
-    # Return incomplete result
-    # ------------------------------------
-
-    if not completed:
-
-        return {
-            "completed": False,
-            "correct": is_correct,
-            "message": (
-                "Correct!"
-                if is_correct
-                else "Incorrect."
-            ),
-        }
-
-    # ------------------------------------
-    # Build review
-    # ------------------------------------
-
-    review = []
-
-    for index, question in enumerate(questions):
-
-        selected = answers.get(
-            str(index),
-            ""
-        )
-
-        correct = question.get(
-            "answer",
-            ""
-        )
-
-        review.append(
-            {
-                "question_number": index + 1,
-                "prompt": question.get(
-                    "prompt",
-                    ""
-                ),
-                "selected_option": selected,
-                "correct_answer": correct,
-                "is_correct": (
-                    selected.strip()
-                    == correct.strip()
-                ),
-            }
-        )
-
-    # ------------------------------------
-    # Return completed result
-    # ------------------------------------
-
-    return {
-        "completed": True,
-        "correct": is_correct,
-        "current_score": attempt.current_score,
-        "total_questions": attempt.total_questions,
-        "review": review,
-    }
 @app.post("/guest/send-otp")
 def guest_send_otp(
     request: GuestOTPRequest,
     db: Session = Depends(get_db)
 ):
 
-    contact = request.contact.strip()
+    if request.contact_method != "email":
+        raise HTTPException(
+            status_code=400,
+            detail="Please use an email address to sign up"
+        )
 
-    if request.contact_method == "email":
-        contact = contact.lower()
+    contact = request.contact.strip().lower()
 
     print(f"[DEBUG] Guest OTP request: {contact}")
 
@@ -133586,18 +132085,12 @@ def guest_send_otp(
 
     try:
 
-        if request.contact_method == "email":
-
-            send_otp_email(contact, otp)
-
-        else:
-
-            send_otp_sms(contact, otp)
+        send_otp_email(contact, otp)
 
     except Exception as e:
 
             print("\n==========================")
-            print("TWILIO ERROR")
+            print("GUEST OTP EMAIL ERROR")
             print("==========================")
             print(f"Contact : {contact}")
             print(f"Method  : {request.contact_method}")
@@ -133704,40 +132197,6 @@ def submit_quiz_answer(
 
     print("\nGenerated Quiz Loaded")
 
-    questions = generated_quiz.quiz_json.get(
-        "questions",
-        []
-    )
-
-    if request.question_index >= len(questions):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid question index."
-        )
-
-    question = questions[request.question_index]
-
-    print("--------------------------------")
-    print(f"Prompt         : {question['prompt']}")
-    print(f"Correct Answer : {question['answer']}")
-
-    # ------------------------------------
-    # Validate Answer
-    # ------------------------------------
-
-    is_correct = (
-        request.selected_option.strip()
-        ==
-        question["answer"].strip()
-    )
-
-    print(f"Student Answer : {request.selected_option}")
-    print(f"Correct        : {is_correct}")
-
-    # ------------------------------------
-    # Load Existing Attempt
-    # ------------------------------------
-
     attempt = (
         db.query(StudentGamifiedQuizAttempt)
         .filter(
@@ -133753,122 +132212,12 @@ def submit_quiz_answer(
             detail="Quiz attempt not found. Please fetch the quiz first."
         )
 
-    print("\nExisting Attempt Found")
-    print("--------------------------------")
-    print(f"Attempt ID   : {attempt.id}")
-    print(f"Score        : {attempt.current_score}")
-    print(f"Completed    : {attempt.is_completed}")
-    print(f"Started At   : {attempt.started_at}")
-
-    # ------------------------------------
-    # Prevent Re-Submitting Completed Quiz
-    # ------------------------------------
-
-    if attempt.is_completed:
-        raise HTTPException(
-            status_code=400,
-            detail="This quiz has already been completed."
-        )
-
-    # ------------------------------------
-    # Save Student Answer
-    # ------------------------------------
-
-    answers = attempt.answers_json or {}
-    answers[str(request.question_index)] = request.selected_option
-    attempt.answers_json = answers
-
-    print("\nAnswers JSON")
-    print("--------------------------------")
-    print(attempt.answers_json)
-
-    # ------------------------------------
-    # Recalculate Score
-    # ------------------------------------
-
-    score = 0
-
-    for index, question in enumerate(questions):
-        student_answer = answers.get(str(index))
-
-        if student_answer == question["answer"]:
-            score += 1
-
-    attempt.current_score = score
-
-    print("\nScore Recalculated")
-    print("--------------------------------")
-    print(f"Current Score : {score}")
-
-    # ------------------------------------
-    # Check Completion
-    # ------------------------------------
-
-    answered_questions = len(answers)
-
-    print(f"Answered Questions : {answered_questions}")
-    print(f"Total Questions    : {attempt.total_questions}")
-
-    if answered_questions >= attempt.total_questions:
-
-        attempt.is_completed = True
-
-        attempt.completed_at = datetime.utcnow()
-
-        if attempt.started_at:
-            attempt.time_taken_seconds = int(
-                (attempt.completed_at - attempt.started_at).total_seconds()
-            )
-
-        print("\nQuiz Completed")
-        print(f"Started At         : {attempt.started_at}")
-        print(f"Completed At       : {attempt.completed_at}")
-        print(f"Time Taken Seconds : {attempt.time_taken_seconds}")
-    else:
-        print("\nQuiz Still In Progress")
-
-    # ------------------------------------
-    # Save Changes
-    # ------------------------------------
-
+    reply = quiz_delivery.record_answer(
+        attempt, generated_quiz.quiz_json, request.question_index, request.selected_option
+    )
     db.commit()
-    db.refresh(attempt)
+    return reply
 
-    print("\nSaved Answers In Database")
-    print("--------------------------------")
-    print(attempt.answers_json)
-
-    review = None
-
-    if attempt.is_completed:
-        review = []
-
-        for index, q in enumerate(questions):
-            selected_option = answers.get(str(index), "")
-            correct_answer = q.get("answer", "")
-
-            review.append({
-                "question_number": index + 1,
-                "prompt": q.get("prompt", ""),
-                "selected_option": selected_option,
-                "correct_answer": correct_answer,
-                "is_correct": selected_option.strip() == correct_answer.strip()
-            })
-
-    return {
-        "correct": is_correct,
-        "current_score": attempt.current_score,
-        "answered_questions": answered_questions,
-        "total_questions": attempt.total_questions,
-        "completed": attempt.is_completed,
-        "message": (
-            "Correct!"
-            if is_correct
-            else "Incorrect."
-        ),
-        "review": review
-    }
-    
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8002))
     uvicorn.run(app, host="0.0.0.0", port=port)

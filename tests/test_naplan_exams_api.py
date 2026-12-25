@@ -5,7 +5,7 @@ fixtures with.
 """
 import pytest
 
-from test_center_dates_api import db, get  # noqa: F401
+from test_center_dates_api import client, db, get, main  # noqa: F401
 
 STUDENT = "SYD_naplan"
 PAIRS = [{"left": "mass", "right": "kilograms"}, {"left": "length", "right": "metres"}]
