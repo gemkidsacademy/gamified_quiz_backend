@@ -164,6 +164,14 @@ def blocked_by_wordfence(response):
         "wordfence" in page or "access to this site has been limited" in page)
 
 
+def _answers(elsewhere):
+    """When a site is really down, asking it another way breaks too."""
+    try:
+        return bool(elsewhere and elsewhere())
+    except Exception:
+        return False
+
+
 def check_website(hosts, get=_get, days_left=certificate_days, pause=3, answers_elsewhere=None):
     """answers_elsewhere: asks the same site another way, for a site that may
     turn this server away while it works for everyone else."""
@@ -179,7 +187,15 @@ def check_website(hosts, get=_get, days_left=certificate_days, pause=3, answers_
             if "SSL" in type(error).__name__:  # from ssl or from requests
                 return finding(CRITICAL, f"{host} has a security certificate problem.",
                                "Check the address in Railway (Settings, Networking).")
-            return finding(CRITICAL, f"{host} didn't open.",
+            why = ("took too long to answer" if "Timeout" in type(error).__name__
+                   else "didn't accept the connection")
+            print(f"[HEALTH] {host} {why}: {type(error).__name__}")
+            if _answers(answers_elsewhere):
+                turned_away = finding(
+                    WARNING, f"{host} is up, but {why} when Gem AI's server opened its front page.",
+                    "Open it yourself to be sure. If it's slow, tell the host it runs on.")
+                continue
+            return finding(CRITICAL, f"{host} {why} when Gem AI's server tried it.",
                            "Open it yourself. If it's down, check the host it runs on.")
         status = response.status_code
         if status >= 400:
@@ -188,7 +204,7 @@ def check_website(hosts, get=_get, days_left=certificate_days, pause=3, answers_
                     WARNING, f"{host} is up, but its Wordfence firewall blocked Gem AI's server.",
                     "In WordPress, see Wordfence, Tools, Live Traffic for the reason. The "
                     "public chatbot reads this site too, so it may use older information.")
-            elif answers_elsewhere and answers_elsewhere():
+            elif _answers(answers_elsewhere):
                 turned_away = finding(
                     WARNING, f"{host} is up, but answered Gem AI's server with error {status}.",
                     "Open it yourself to be sure. Its firewall may be blocking Gem AI's server.")
@@ -196,6 +212,8 @@ def check_website(hosts, get=_get, days_left=certificate_days, pause=3, answers_
                 return finding(CRITICAL, f"{host} answered with error {status}.",
                                "Open it yourself. If it's down, check the host it runs on.")
         lowest = left if lowest is None else min(lowest, left)
+    if lowest is None:  # no address could be read
+        return turned_away
     detail = f"Opens. Its security certificate has {lowest} days left."
     if lowest < 14:
         # They renew by themselves about a month before the end.
@@ -449,6 +467,13 @@ def welcome_email():
     )
 
 
+CONFIRM_AFTER = 10 * 60  # seconds
+
+
+def urgent_ids(checks):
+    return {c["id"] for c in checks if c["status"] == CRITICAL}
+
+
 class HealthMonitor:
     def __init__(self, session_factory, sources, send_email, fetch_dates=dates.fetch_openai_list,
                  now=utc_now):
@@ -458,6 +483,7 @@ class HealthMonitor:
         self.fetch_dates = fetch_dates
         self.now = now
         self._busy = threading.Lock()
+        self._new_problem = False  # the last check found one the check before it didn't
 
     def settings(self, db):
         row = db.get(HealthSettings, 1)
@@ -477,6 +503,14 @@ class HealthMonitor:
         finally:
             self._busy.release()
 
+    def run_scheduled(self, wait=time.sleep):
+        """Looks again a little later at a new urgent problem, so that a short
+        hiccup isn't emailed or left on the dashboard until the next check."""
+        self.run()
+        if self._new_problem:
+            wait(CONFIRM_AFTER)
+            self.run()
+
     def _run(self):
         started = time.monotonic()
         now = self.now()
@@ -490,18 +524,22 @@ class HealthMonitor:
             known = json.loads(settings.openai_dates) if settings.openai_dates else dates.SAVED
             db.commit()
 
+            before = db.query(HealthRun).order_by(HealthRun.ran_at.desc(), HealthRun.id.desc()).first()
+            seen_before = urgent_ids(json.loads(before.checks)) if before else set()
             checks = collect(self.sources, known, now.date())
+            self._new_problem = bool(urgent_ids(checks) - seen_before)
             db.add(HealthRun(ran_at=now, seconds=round(time.monotonic() - started),
                              checks=json.dumps(checks), dates_read=bool(fresh)))
             db.query(HealthRun).filter(
                 HealthRun.ran_at < now - timedelta(days=KEEP_DAYS)).delete()
             db.commit()
-            self._email(db, settings, checks)
+            self._email(db, settings, checks, seen_before)
         finally:
             db.close()
 
-    def _email(self, db, settings, checks):
-        urgent = [a for a in alerts_in(checks) if a["status"] == CRITICAL]
+    def _email(self, db, settings, checks, seen_before):
+        """Only problems that two checks in a row found."""
+        urgent = [a for a in alerts_in(checks) if a["status"] == CRITICAL and a["id"] in seen_before]
         already = set(json.loads(settings.emailed))
         new = [a for a in urgent if a["id"] not in already]
         if not settings.email_alerts or not settings.email:

@@ -102,6 +102,19 @@ def test_website_gets_a_second_try():
     assert hd.check_website(["a.test"], get, lambda host: 60, pause=0)["status"] == CRITICAL
 
 
+@pytest.mark.parametrize("kind,why", [
+    ("ReadTimeout", "took too long to answer"), ("ConnectionError", "didn't accept the connection")])
+@pytest.mark.parametrize("elsewhere,status", [
+    (None, CRITICAL), (lambda: False, CRITICAL), (lambda: 1 / 0, CRITICAL), (lambda: True, WARNING)])
+def test_a_site_that_does_not_answer_says_why(kind, why, elsewhere, status):
+    def get(url):
+        raise type(kind, (Exception,), {})("http://secret")
+
+    result = hd.check_website(["a.test"], get, lambda host: 60, pause=0, answers_elsewhere=elsewhere)
+    assert result["status"] == status and why in result["detail"]
+    assert "secret" not in str(result)
+
+
 WORDFENCE = "<p>Your access to this site has been limited by the site owner</p>"
 
 
@@ -309,6 +322,8 @@ def test_emails_only_when_on_and_only_for_new_problems(world):
     assert to == "boss@example.com" and "gpt-4o-mini" in subject and "21 days" in text
 
     world.found["sendgrid"] = finding(CRITICAL, "Refused.")
+    world.monitor.run()
+    assert len(world.emails) == 1  # not until a second check finds it too
     world.fail_email = True
     world.monitor.run()
     world.fail_email = False
@@ -320,11 +335,41 @@ def test_emails_only_when_on_and_only_for_new_problems(world):
     world.monitor.run()
     world.found["sendgrid"] = finding(CRITICAL, "Refused.")
     world.monitor.run()
+    world.monitor.run()
     assert len(world.emails) == 3
 
     world.boss.put("/health-dashboard/email-alerts", json={"on": False})
     world.monitor.run()
     assert len(world.emails) == 3
+
+
+def test_a_short_hiccup_is_not_emailed(world):
+    world.found["main"] = report("gpt-6-luna")  # nothing else is urgent
+    down = finding(CRITICAL, "a.test took too long to answer.")
+    waits = []
+
+    def recovers(seconds):
+        waits.append(seconds)
+        world.found["Main website"] = FINE
+
+    def stays_down(seconds):
+        waits.append(seconds)
+
+    world.boss.put("/health-dashboard/email-alerts", json={"on": True})
+    world.emails.clear()
+    world.monitor.run_scheduled(wait=recovers)
+    assert waits == []
+
+    world.found["Main website"] = down
+    world.monitor.run_scheduled(wait=recovers)
+    assert waits == [hd.CONFIRM_AFTER] and world.emails == []
+    assert by_id(world.boss.get("/health-dashboard").json())["website-gemkidsacademy.com.au"]["status"] == OK
+
+    world.found["Main website"] = down
+    world.monitor.run_scheduled(wait=stays_down)
+    assert len(waits) == 2 and len(world.emails) == 1 and "Main website" in world.emails[0][1]
+    world.monitor.run_scheduled(wait=stays_down)  # known already
+    assert len(waits) == 2 and len(world.emails) == 1
 
 
 def test_an_admin_without_an_address_enters_one(world):

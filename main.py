@@ -9375,7 +9375,7 @@ health_monitor = health_dashboard.HealthMonitor(
 app.include_router(health_dashboard.create_router(health_monitor, require_super_admin))
 
 scheduler.add_job(
-    health_monitor.run,
+    health_monitor.run_scheduled,
     trigger="cron",
     hour="*/6",
     minute=23,
