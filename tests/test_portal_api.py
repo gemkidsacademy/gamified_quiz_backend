@@ -486,24 +486,26 @@ def booked(client, main, people, parents, boss):
     return events
 
 
-def booking_rows(main, people, code):
+def rows_left(main, people, code):
     people.expire_all()
     return {
         kind: [people.query(model).filter_by(center_code=code).count() for model in models]
-        for kind, models in main.BOOKING_RECORDS.items()
+        for kind, models in main.CLEARABLE.items()
     }
 
 
 def test_the_main_admin_clears_one_centres_bookings(main, people, parents, boss, booked):
-    full = {"interviews": [1, 2, 1, 1], "homework": [1]}
-    assert booking_rows(main, people, "SYD") == full
-    assert boss.get("/bookings/count", center_code="SYD") == {"interviews": 1, "homework": 1}
+    before = rows_left(main, people, "SYD")
+    melbourne = rows_left(main, people, "MEL")
+    assert (before["interviews"], before["homework"]) == ([1, 2, 1, 1], [1])
+    assert boss.get("/bookings/count", center_code="SYD") == {
+        "events": 1, "hours": 1, "interviews": 1, "homework": 1}
 
     assert boss.post("/bookings/clear", center_code="SYD", interviews=True, homework=True) == {
         "interviews": 1, "homework": 1}
-    assert booking_rows(main, people, "SYD") == {"interviews": [0, 0, 0, 0], "homework": [0]}
-    assert booking_rows(main, people, "MEL") == full
-    assert people.query(main.Student).filter_by(student_id=AMY).count() == 1
+    assert rows_left(main, people, "SYD") == {
+        **before, "interviews": [0, 0, 0, 0], "homework": [0]}
+    assert rows_left(main, people, "MEL") == melbourne
 
     # The event, the hours and the homework weeks are still there to book.
     assert free_times(parents[AMY], booked[AMY][0], AMY) == ["09:00", "09:20", "09:40"]
@@ -513,22 +515,39 @@ def test_the_main_admin_clears_one_centres_bookings(main, people, parents, boss,
     answer(parents[AMY], AMY, nine["id"])
 
 
-@pytest.mark.parametrize("kind,other", [("interviews", "homework"), ("homework", "interviews")])
-def test_only_the_chosen_bookings_are_cleared(main, people, boss, booked, kind, other):
-    before = booking_rows(main, people, "SYD")
-    assert boss.post("/bookings/clear", center_code="SYD", **{kind: True}) == {kind: 1}
-    after = booking_rows(main, people, "SYD")
-    assert not any(after[kind]) and after[other] == before[other]
+@pytest.mark.parametrize("chosen,gone", [
+    ("events", {"events", "hours", "interviews"}),
+    ("hours", {"hours", "interviews"}),
+    ("interviews", {"interviews"}),
+    ("homework", {"homework"}),
+])
+def test_only_the_chosen_kind_is_cleared_with_what_needs_it(
+    main, people, boss, booked, chosen, gone,
+):
+    before = rows_left(main, people, "SYD")
+    melbourne = rows_left(main, people, "MEL")
+    assert boss.post("/bookings/clear", center_code="SYD", **{chosen: True}) == dict.fromkeys(gone, 1)
+    assert rows_left(main, people, "SYD") == {
+        kind: [0] * len(rows) if kind in gone else rows for kind, rows in before.items()}
+    assert rows_left(main, people, "MEL") == melbourne
+
+
+def test_interviews_can_be_set_up_again_after_clearing(main, people, client, parents, boss, booked):
+    boss.post("/bookings/clear", center_code="SYD", events=True)
+    assert boss.get(f"{INTERVIEWS}/events", center_code="SYD")["events"] == []
+    event = set_up_interviews(client)
+    book(parents[AMY], event, AMY)
+    assert people.query(main.Student).filter_by(student_id=AMY).count() == 1
 
 
 def test_clearing_needs_a_choice_and_a_centre(main, people, boss, booked):
     boss.post("/bookings/clear", 400, center_code="SYD")
     boss.post("/bookings/clear", 404, center_code="NONE", homework=True)
-    assert booking_rows(main, people, "SYD")["homework"] == [1]
+    assert rows_left(main, people, "SYD")["homework"] == [1]
 
 
 def test_only_the_main_admin_clears_bookings(main, people, client, admin, parents, booked):
-    before = booking_rows(main, people, "SYD")
+    before = rows_left(main, people, "SYD")
     visitors = (
         (admin, 403), (world.staff_login(client, "SYD_teacher"), 401), (parents[AMY], None),
         (Visitor(client), 401),
@@ -541,4 +560,4 @@ def test_only_the_main_admin_clears_bookings(main, people, client, admin, parent
         ):
             response = client.request(method, url, headers=visitor.headers, **extra)
             assert response.status_code in ((status,) if status else (401, 403)), url
-    assert booking_rows(main, people, "SYD") == before
+    assert rows_left(main, people, "SYD") == before
