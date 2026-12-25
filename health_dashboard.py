@@ -32,9 +32,6 @@ WEBSITES = {
     "Gem AI portal": ["gemai.gemkidsacademy.com.au", "gemai.gemkidsacademy.com"],
     "Exam site": ["exam.gemkidsacademy.com.au", "exam.gemkidsacademy.com"],
     "Student chatbot": ["chatbot.gemkidsacademy.com.au", "chatbot.gemkidsacademy.com"],
-    "Gamified quiz": ["gamifiedquiz.gemkidsacademy.com.au", "gamifiedquiz.gemkidsacademy.com"],
-    "Homework support": ["homework.gemkidsacademy.com.au"],
-    "Leaderboard": ["leaderboard.gemkidsacademy.com.au"],
     "Main website": ["gemkidsacademy.com.au"],
 }
 BACKENDS = {"main": "Main backend", "chatbot": "Chatbot backend"}

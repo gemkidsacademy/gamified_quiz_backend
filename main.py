@@ -9158,19 +9158,11 @@ app.add_middleware(
     allow_origins=[
         "https://gemai.gemkidsacademy.com.au",
         "https://unified-parent-url.vercel.app",
-        "https://homework.gemkidsacademy.com.au",
-        "https://homework-support.vercel.app",
-        "https://gamified-quiz-delta.vercel.app",
         "https://chatbot.gemkidsacademy.com.au",
-        "https://gamifiedquiz.gemkidsacademy.com",
-        "https://leader-board-viewer-gamified-quiz.vercel.app",
-        "https://leaderboard.gemkidsacademy.com.au",
-        "https://gamifiedquiz.gemkidsacademy.com.au",
         "https://exam.gemkidsacademy.com.au",
         "https://exam.gemkidsacademy.com",
         "https://gemai.gemkidsacademy.com",
         "https://chatbot.gemkidsacademy.com",
-        "https://gamifiedquiz.gemkidsacademy.com",
         "https://exam-module-pink.vercel.app",
 
         # Local frontend development
