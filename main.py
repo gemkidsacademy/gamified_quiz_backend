@@ -31,6 +31,7 @@ from academy_time import (
 import exam_explanations
 from exam_answers import hide_answers, reading_label, reading_topic
 import exam_scores
+import login_codes
 import naplan_writing
 import selective_profile
 import selective_writing
@@ -113,6 +114,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import ai_models
 from centre_place import centre_place, place_rule
 from auth import AuthMiddleware, issue_token, request_claims
+from access_rules import create_access_check
 from pydantic import BaseModel, EmailStr, Field
 from dotenv import load_dotenv
 from werkzeug.security import generate_password_hash
@@ -145,6 +147,7 @@ import copy
 import pandas as pd
 
 import random 
+import secrets
 from datetime import datetime, time as datetime_time
 from sendgrid.helpers.mail import Mail
 from typing import List, Dict, Any, Optional
@@ -458,6 +461,19 @@ def require_staff(http_request: Request):
     claims = request_claims(http_request) or {}
     if claims.get("kind") not in ("admin", "teacher"):
         raise HTTPException(status_code=401, detail="Please sign in again")
+
+
+def family_students(http_request: Request, db: Session) -> Optional[set]:
+    """The student ids that a signed-in parent or student may see, or None for
+    anyone else."""
+    claims = request_claims(http_request) or {}
+    if claims.get("kind") not in ("parent", "student"):
+        return None
+    own = Student.parent_email if claims["kind"] == "parent" else Student.student_id
+    return {
+        student_id for (student_id,) in
+        db.query(Student.student_id).filter(func.lower(own) == claims["sub"].strip().lower())
+    }
 
 
 def staff_quiz_center(http_request: Request) -> str:
@@ -9206,7 +9222,11 @@ except Exception as e:
 # ---------------------------
 # FastAPI App
 # ---------------------------
-app = FastAPI(title="Gem Kids Gamified Quiz API")
+app = FastAPI(
+    title="Gem Kids Gamified Quiz API",
+    # Whose details each login may open (see access_rules.py).
+    dependencies=[Depends(create_access_check(lambda: SessionLocal(), globals()))],
+)
 
  
 # Login token check. Must be added before CORSMiddleware (see auth.py).
@@ -14344,6 +14364,7 @@ def create_parent_teacher_interview_booking(
 
 @app.get("/parent-teacher-interview/bookings")
 def get_parent_teacher_interview_bookings(
+    http_request: Request,
     center_code: str,
     teacher_id: int | None = None,
     db: Session = Depends(get_db)
@@ -14412,6 +14433,7 @@ def get_parent_teacher_interview_bookings(
 
     booked_slot_keys = set()
 
+    own_students = family_students(http_request, db)
     teacher_names = interview_teacher_names(db, [row[0].teacher_id for row in booked_rows])
 
     for (
@@ -14428,6 +14450,10 @@ def get_parent_teacher_interview_bookings(
         booked_slot_keys.add(
             (booking.event_id, booking.slot_id)
         )
+
+        # A family sees its own interviews only, not who else has booked.
+        if own_students is not None and booking.student_id not in own_students:
+            continue
 
         response_bookings.append(
             {
@@ -17252,6 +17278,8 @@ def submit_homework_support_response(
                 HomeworkSupportTimeSlot.homework_support_week_id
                 == homework_week.id
             )
+            # Other families wait here, so that two can't take the last place.
+            .with_for_update()
             .first()
         )
 
@@ -17280,38 +17308,44 @@ def submit_homework_support_response(
         .first()
     )
 
-    if existing_response:
+    # ------------------------------------
+    # Check capacity, unless the student
+    # already has a place in this slot
+    # ------------------------------------
 
-        # ------------------------------------
-        # Check capacity when changing slot
-        # ------------------------------------
+    if payload.response == "ATTENDING":
 
-        if (
-            payload.response == "ATTENDING"
-            and payload.selected_time_slot_id
-            != existing_response.selected_time_slot_id
-        ):
+        attending_count = (
+            db.query(HomeworkSupportStudentResponse)
+            .filter(
+                HomeworkSupportStudentResponse.homework_support_week_id
+                == homework_week.id,
 
-            attending_count = (
-                db.query(HomeworkSupportStudentResponse)
-                .filter(
-                    HomeworkSupportStudentResponse.homework_support_week_id
-                    == homework_week.id,
+                HomeworkSupportStudentResponse.selected_time_slot_id
+                == slot.id,
 
-                    HomeworkSupportStudentResponse.selected_time_slot_id
-                    == payload.selected_time_slot_id,
+                HomeworkSupportStudentResponse.response
+                == "ATTENDING",
 
-                    HomeworkSupportStudentResponse.response
-                    == "ATTENDING"
-                )
-                .count()
+                HomeworkSupportStudentResponse.student_id
+                != student.student_id
+            )
+            .count()
+        )
+
+        already_in_slot = (
+            existing_response is not None
+            and existing_response.response == "ATTENDING"
+            and existing_response.selected_time_slot_id == slot.id
+        )
+
+        if not already_in_slot and attending_count >= slot.capacity:
+            raise HTTPException(
+                status_code=409,
+                detail="The selected time slot is no longer available."
             )
 
-            if attending_count >= slot.capacity:
-                raise HTTPException(
-                    status_code=409,
-                    detail="The selected time slot is no longer available."
-                )
+    if existing_response:
 
         existing_response.response = payload.response
         existing_response.selected_time_slot_id = (
@@ -18948,10 +18982,22 @@ def get_homework_support_parent_invitation(
                     ),
                 }
 
+        class_day = (
+            db.query(HomeworkAutomationConfiguration.class_day)
+            .filter(
+                HomeworkAutomationConfiguration.center_code
+                == student.center_code
+            )
+            .scalar()
+        ) or "Saturday"
+
         session_date = (
             current_week_start
             + timedelta(
-                days=(5 - current_week_start.weekday()) % 7
+                days=(
+                    WEEKDAY_NUMBERS[class_day.strip().capitalize()]
+                    - current_week_start.weekday()
+                ) % 7
             )
         )
 
@@ -74194,9 +74240,15 @@ def create_quiz_mathematical_reasoning(
 
 @app.get("/get_all_students_exam_module")
 def get_all_students_exam_module(
+    http_request: Request,
     db: Session = Depends(get_db)
 ):
-    students = db.query(Student).order_by(Student.student_id.asc()).all()
+    query = db.query(Student)
+    claims = request_claims(http_request)
+    # Only a super admin gets every centre's students.
+    if claims and claims.get("role") != "SUPER_ADMIN":
+        query = query.filter(Student.center_code == claims.get("center_code"))
+    students = query.order_by(Student.student_id.asc()).all()
 
     return [
         {
@@ -130853,7 +130905,7 @@ def get_quizzes(db: Session = Depends(get_db)):
 
      
 def generate_otp():
-    return random.randint(100000, 999999)
+    return 100000 + secrets.randbelow(900000)
 
 #@app.post("/send-otp")
 #def send_otp_endpoint(request: OTPRequest, db: Session = Depends(get_db)):
@@ -130921,6 +130973,7 @@ def send_otp_endpoint(
     # --------------------------------------------------
     # Generate OTP
     # --------------------------------------------------
+    login_codes.allow_new_code(email)
     otp = generate_otp()
 
     print("[DEBUG] Generated OTP")
@@ -131105,38 +131158,9 @@ def guest_verify_otp(
             detail="Contact is required"
         )
 
-    # --------------------------------------------------
-    # Check OTP Exists
-    # --------------------------------------------------
-    record = otp_store.get(contact)
+    login_codes.check_code(otp_store, contact, otp)
+    record = otp_store[contact]
 
-    if not record:
-        raise HTTPException(
-            status_code=400,
-            detail="OTP not sent"
-        )
-
-    # --------------------------------------------------
-    # Check Expiry
-    # --------------------------------------------------
-    if time.time() > record["expiry"]:
-
-        otp_store.pop(contact, None)
-
-        raise HTTPException(
-            status_code=400,
-            detail="OTP expired"
-        )
-
-    # --------------------------------------------------
-    # Validate OTP
-    # --------------------------------------------------
-    if otp != str(record["otp"]):
-
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid OTP"
-        )
     # --------------------------------------------------
     # Save Guest User
     # --------------------------------------------------
@@ -131226,16 +131250,7 @@ def verify_otp(request: OTPVerify, db: Session = Depends(get_db)):
     if not email:
         raise HTTPException(status_code=400, detail="Email is required")
 
-    record = otp_store.get(email)
-    if not record:
-        raise HTTPException(status_code=400, detail="OTP not sent")
-
-    if time.time() > record["expiry"]:
-        otp_store.pop(email, None)
-        raise HTTPException(status_code=400, detail="OTP expired")
-
-    if otp != str(record["otp"]):
-        raise HTTPException(status_code=401, detail="Invalid OTP")
+    login_codes.check_code(otp_store, email, otp)
 
     # --------------------------------------------------
     # Check Admin
@@ -132332,6 +132347,7 @@ def guest_send_otp(
     # Generate OTP
     # --------------------------------------------------
 
+    login_codes.allow_new_code(contact)
     otp = generate_otp()
     print("[DEBUG] Generated guest OTP")
 

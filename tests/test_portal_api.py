@@ -226,7 +226,7 @@ def test_an_invitation_is_emailed_once_and_opens_the_right_event(
     assert invited == {AMY: "SENT", BEN: "NOT_SENT"}
 
 
-def test_interviews_of_two_centres_stay_apart(admin, parents, client):
+def test_interviews_of_two_centres_stay_apart(admin, parents, client, mode):
     sydney = set_up_interviews(client)
     melbourne = set_up_interviews(client, "MEL")
     book(parents[AMY], sydney, AMY)
@@ -235,10 +235,31 @@ def test_interviews_of_two_centres_stay_apart(admin, parents, client):
         rows = world.staff_login(client, f"{code}_admin").get(
             f"{INTERVIEWS}/bookings", center_code=code)["bookings"]
         assert [row["student_id"] for row in rows] == [student]
-    # A Melbourne student can't be booked into the Sydney event.
+    # A Melbourne student can't be booked into the Sydney event. Once blocking
+    # is on, a parent can't name another centre at all.
     wrong = interview_request(sydney, MIA, "09:20", "09:35")
     parents[MIA].post(f"{INTERVIEWS}/bookings", 404, **wrong)
-    parents[MIA].post(f"{INTERVIEWS}/bookings", 404, **{**wrong, "center_code": "SYD"})
+    parents[MIA].post(
+        f"{INTERVIEWS}/bookings", 403 if mode == "enforce" else 404,
+        **{**wrong, "center_code": "SYD"})
+
+
+def test_a_parent_only_receives_their_own_booking(admin, parents, client):
+    event = set_up_interviews(client)
+    book(parents[AMY], event, AMY)
+    book(parents[BEN], event, BEN, "09:20", "09:35")
+    rows = parents[AMY].get(f"{INTERVIEWS}/bookings", center_code="SYD")["bookings"]
+    assert [row["student_id"] for row in rows] == [AMY]
+    assert parent_of(BEN) not in str(rows)
+
+
+def test_a_parent_cannot_move_another_familys_interview(admin, parents, client, mode):
+    event = set_up_interviews(client)
+    booking_id = book(parents[BEN], event, BEN)["booking_id"]
+    parents[AMY].put(
+        f"{INTERVIEWS}/bookings/{booking_id}", 403 if mode == "enforce" else 200,
+        center_code="SYD", start_time="09:20", end_time="09:35",
+    )
 
 
 # ---------------------------------------------------------- homework support
@@ -333,13 +354,12 @@ def test_a_parent_cannot_change_to_a_full_homework_time(main, people, parents, c
     answer(parents[BEN], BEN, nine["id"], expect=409)
 
 
-@known_gap("places are only counted when a parent changes an earlier answer")
 def test_a_parent_cannot_book_a_full_homework_time(main, people, parents, client):
     set_up_homework(client, main, people)
     nine, _ = homework_slots(parents[AMY], AMY)
     answer(parents[AMY], AMY, nine["id"])
-    with gap_here():
-        answer(parents[BEN], BEN, nine["id"], expect=409)
+    answer(parents[BEN], BEN, nine["id"], expect=409)
+    answer(parents[AMY], AMY, nine["id"])  # keeps the place she has
 
 
 @pytest.mark.parametrize("hours_from_now,closed", [(54, False), (55, True)])
@@ -365,7 +385,6 @@ def test_homework_times_of_another_week_or_centre_are_refused(
         answer(parents[AMY], AMY, slot_id, expect=400)
 
 
-@known_gap("the page for the emailed link always shows Saturday")
 def test_the_homework_date_follows_the_centres_class_day(main, people, parents, client):
     set_up_homework(client, main, people, class_day="Sunday")
     nine, _ = homework_slots(parents[AMY], AMY)
@@ -373,8 +392,7 @@ def test_the_homework_date_follows_the_centres_class_day(main, people, parents, 
     assert homework_page(parents[AMY], AMY)["session_date"] == "Sunday, February 14, 2027"
     page = parents[AMY].post(
         f"{HOMEWORK}/parent/invitation", parent_email=parent_of(AMY))
-    with gap_here():
-        assert page["session_date"] == "Sunday, February 14, 2027"
+    assert page["session_date"] == "Sunday, February 14, 2027"
 
 
 @known_gap("the portal opens only one child for each parent email")
@@ -410,7 +428,7 @@ def test_a_notification_reaches_the_parents_of_its_centre_only(admin, parents, c
     assert tokenless_requests(client) == []
 
 
-def test_a_notification_can_be_changed_and_switched_off(admin, parents, client):
+def test_a_notification_can_be_changed_and_switched_off(admin, parents, client, mode):
     saved = admin.post("/notifications", **notification())["notification"]
     url = f"/notifications/{saved['id']}"
     admin.put(url, **notification(title="New hours"))
@@ -419,8 +437,9 @@ def test_a_notification_can_be_changed_and_switched_off(admin, parents, client):
     assert (shown["title"], shown["active"]) == ("New hours", False)
 
     melbourne = world.staff_login(client, "MEL_admin")
-    melbourne.put(url, 404, **notification(center_code="MEL"))
-    melbourne.patch(f"{url}/active", 404, center_code="MEL")
+    refused = 403 if mode == "enforce" else 404
+    melbourne.put(url, refused, **notification(center_code="MEL"))
+    melbourne.patch(f"{url}/active", refused, center_code="MEL")
 
 
 @pytest.mark.parametrize("changes", [

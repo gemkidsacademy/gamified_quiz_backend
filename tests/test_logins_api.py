@@ -172,11 +172,11 @@ def test_logging_mode_lets_a_request_without_a_login_through_and_counts_it(
 def test_a_login_is_enough_once_blocking_is_on(main, people, client, enforce):
     for visitor in (
         world.parent_login(main, client, AMY),
-        world.student_login(client, AMY),
         world.staff_login(client, "SYD_admin"),
         world.staff_login(client, "SYD_teacher"),
     ):
         visitor.get("/notifications", center_code="SYD")
+    world.student_login(client, AMY).get("/api/student/exam-access", student_id=AMY)
     assert visitor.get("/auth/audit")["tokenless_requests"] == []
 
 
