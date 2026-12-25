@@ -9323,6 +9323,7 @@ scheduler.add_job(
 # Health dashboard (super admins only): AI models, services, websites
 # ---------------------------
 import health_dashboard
+import up_check
 import service_health
 
 health_dashboard.HealthBase.metadata.create_all(bind=engine)
@@ -9373,6 +9374,7 @@ health_monitor = health_dashboard.HealthMonitor(
 )
 
 app.include_router(health_dashboard.create_router(health_monitor, require_super_admin))
+app.include_router(up_check.create_router(engine))
 
 scheduler.add_job(
     health_monitor.run_scheduled,
