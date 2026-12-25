@@ -15,6 +15,7 @@ import html
 import quiz_dates
 import academy_bookings
 from session_topics import TopicsFileError, read_topics
+import weekly_topics
 import quiz_delivery
 import quiz_generator
 from academy_time import (
@@ -3570,6 +3571,18 @@ class SessionTopic(Base):
         default=datetime.utcnow,
         onupdate=datetime.utcnow
     )
+
+
+class ConfirmedTopic(Base):
+    """A centre admin has checked this topic. It counts only while the topic
+    still reads the same, so a changed topic has to be confirmed again."""
+    __tablename__ = "confirmed_topics"
+
+    topic_id = Column(Integer, primary_key=True, autoincrement=False)
+    center_code = Column(String, nullable=False, index=True)
+    topic = Column(Text, nullable=False)
+    confirmed_by = Column(String, nullable=False)
+    confirmed_at = Column(DateTime, default=datetime.utcnow)
 
 
 class GeneratedGamifiedQuiz(Base):
@@ -24432,7 +24445,7 @@ ACADEMY_BOOKINGS_MAX_BYTES = 5 * 1024 * 1024
 
 def require_centre_admin(http_request: Request, db: Session, center_code: str):
     """Only a signed-in admin of this centre, or a super admin, may continue,
-    whatever AUTH_MODE is."""
+    whatever AUTH_MODE is. Returns the admin."""
     claims = request_claims(http_request) or {}
     admin = None
     if claims.get("kind") == "admin":
@@ -24441,6 +24454,7 @@ def require_centre_admin(http_request: Request, db: Session, center_code: str):
         raise HTTPException(status_code=401, detail="Please sign in again")
     if admin.role != "SUPER_ADMIN" and admin.center_code != center_code:
         raise HTTPException(status_code=403, detail="This belongs to another centre")
+    return admin
 
 
 async def read_academy_bookings(file: UploadFile) -> dict:
@@ -24755,6 +24769,270 @@ def list_teaching_classes(
             "has_login": bool(enrolment.student_id),
         })
     return {"classes": list(classes.values())}
+
+
+def weekly_topics_terms(db: Session, center_code: str) -> List[dict]:
+    """The centre's terms with their classes and topics, oldest first, as
+    weekly_topics.py uses them. "rows" has the SessionTopic of each topic."""
+    terms = {
+        term.id: {
+            "id": term.id, "name": term.term_name, "start": term.start_date, "end": term.end_date,
+            "weeks": term.number_of_weeks, "is_active": term.is_active,
+            "classes": [], "topics": {}, "rows": {},
+        }
+        for term in db.query(AcademicTerm).filter(
+            AcademicTerm.center_code == center_code).order_by(AcademicTerm.start_date, AcademicTerm.id)
+    }
+    for item in db.query(ClassConfiguration).filter(
+            ClassConfiguration.center_code == center_code).order_by(ClassConfiguration.id):
+        if item.term_id in terms:
+            terms[item.term_id]["classes"].append((item.category, item.class_year, item.class_day))
+    for row in db.query(SessionTopic).filter(SessionTopic.center_code == center_code):
+        if row.term_id in terms:
+            key = ((row.category, row.class_year, row.class_day), row.session)
+            terms[row.term_id]["topics"][key] = row.topic
+            terms[row.term_id]["rows"][key] = row
+    return list(terms.values())
+
+
+def confirmed_topic_ids(db: Session, center_code: str) -> set:
+    """The topics that a centre admin has checked as they read now."""
+    return {topic_id for (topic_id,) in db.query(ConfirmedTopic.topic_id).join(
+        SessionTopic, SessionTopic.id == ConfirmedTopic.topic_id,
+    ).filter(SessionTopic.center_code == center_code, SessionTopic.topic == ConfirmedTopic.topic)}
+
+
+def confirm_topics(db: Session, center_code: str, rows, admin: "AdminUser"):
+    ids = [row.id for row in rows]
+    db.query(ConfirmedTopic).filter(ConfirmedTopic.topic_id.in_(ids)).delete()
+    db.add_all(ConfirmedTopic(topic_id=row.id, center_code=center_code, topic=row.topic,
+                              confirmed_by=admin.username) for row in rows)
+
+
+def save_weekly_topics(db: Session, center_code: str, term: dict, topics: dict, admin: "AdminUser"):
+    """Adds or changes these topics. A centre admin's own save also confirms
+    them, because they have just reviewed them; a main admin's does not."""
+    rows = []
+    for (cls, week), topic in topics.items():
+        row = term["rows"].get((cls, week))
+        if not row:
+            row = SessionTopic(
+                center_code=center_code, term_id=term["id"], term_name=term["name"],
+                category=cls[0], class_year=cls[1], class_day=cls[2], session=week, topic=topic,
+            )
+            db.add(row)
+        row.topic = topic
+        rows.append(row)
+    db.flush()
+    if admin.role != "SUPER_ADMIN":
+        confirm_topics(db, center_code, rows, admin)
+
+
+def find_weekly_topics_term(terms: List[dict], term_id: int) -> dict:
+    term = next((term for term in terms if term["id"] == term_id), None)
+    if not term:
+        raise HTTPException(status_code=404, detail="Selected academic term not found.")
+    return term
+
+
+@app.get("/weekly-topics")
+def list_weekly_topics(http_request: Request, center_code: str, db: Session = Depends(get_db)):
+    """Every term's topics, one line for the days that share them."""
+    require_centre_admin(http_request, db, center_code)
+    confirmed = confirmed_topic_ids(db, center_code)
+    today = center_today(db, center_code)
+    result = []
+    for term in weekly_topics_terms(db, center_code):
+        in_list = {(cls, week): row for (cls, week), row in term["rows"].items() if cls in term["classes"]}
+        waiting = {key: row for key, row in in_list.items() if row.id not in confirmed}
+        lines = weekly_topics.lines_of(term)
+        for line in lines:
+            line["to_confirm"] = [week for week in range(1, term["weeks"] + 1) if any(
+                ((line["program"], line["year"], day), week) in waiting for day in line["days"])]
+        result.append({
+            "id": term["id"], "name": term["name"], "year": term["start"].year,
+            "weeks": term["weeks"], "is_active": term["is_active"], "lines": lines,
+            "ended": term["end"] < today,
+            "topics": len(in_list), "to_confirm": sorted(row.id for row in waiting.values()),
+        })
+    return {"terms": result}
+
+
+@app.get("/weekly-topics/file")
+def download_weekly_topics(
+    http_request: Request, center_code: str, term_id: List[int] = Query(...), db: Session = Depends(get_db),
+):
+    require_centre_admin(http_request, db, center_code)
+    terms = [term for term in weekly_topics_terms(db, center_code) if term["id"] in term_id]
+    if len(terms) != len(set(term_id)):
+        raise HTTPException(status_code=404, detail="Selected academic term not found.")
+    centre = db.query(Center).filter(Center.center_code == center_code).first()
+    return Response(
+        weekly_topics.make_file(centre.center_name if centre else center_code, terms),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=\"Weekly topics.xlsx\""},
+    )
+
+
+@app.post("/weekly-topics/upload")
+async def upload_weekly_topics(
+    http_request: Request,
+    center_code: str = Form(...),
+    save: bool = Form(False),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    """What the file would change, term by term. Saved only with save."""
+    admin = require_centre_admin(http_request, db, center_code)
+    contents = await file.read(ACADEMY_BOOKINGS_MAX_BYTES + 1)
+    if len(contents) > ACADEMY_BOOKINGS_MAX_BYTES:
+        raise HTTPException(status_code=400, detail="This file is too big to be the weekly topics file.")
+    terms = weekly_topics_terms(db, center_code)
+    in_lists = [cls for term in terms for cls in term["classes"]]
+    programs = sorted({cls[0] for cls in in_lists}) + centre_programs(db, center_code)
+    years = sorted({cls[1] for cls in in_lists}) + centre_years(db, center_code)
+    try:
+        found = weekly_topics.read_file(contents, terms, programs, years)
+    except TopicsFileError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    changes = []
+    for term in terms:
+        if term["id"] not in found:
+            continue
+        topics, new_classes = found[term["id"]]["topics"], found[term["id"]]["new_classes"]
+        changed = {key: topic for key, topic in topics.items()
+                   if term["topics"].get(key, topic) != topic}
+        quizzes = {
+            ((q.category, q.class_year, q.class_day), q.session) for q in db.query(
+                GeneratedGamifiedQuiz.category, GeneratedGamifiedQuiz.class_year,
+                GeneratedGamifiedQuiz.class_day, GeneratedGamifiedQuiz.session,
+            ).filter(GeneratedGamifiedQuiz.center_code == center_code,
+                     GeneratedGamifiedQuiz.term_id == term["id"])
+        }
+        changes.append({
+            "term": term["name"],
+            "added": len([key for key in topics if key not in term["topics"]]),
+            "changed": [
+                {"class": " ".join(cls), "week": week, "old": term["topics"][cls, week], "new": topic}
+                for (cls, week), topic in sorted(changed.items())
+            ],
+            "quizzes_made": len(quizzes & set(changed)),
+            "new_classes": weekly_topics.class_names(new_classes),
+        })
+        if save:
+            db.add_all(ClassConfiguration(
+                center_code=center_code, term_id=term["id"], term_name=term["name"],
+                category=program, class_year=year, class_day=day,
+            ) for program, year, day in new_classes)
+            save_weekly_topics(db, center_code, term, topics, admin)
+    if save:
+        db.commit()
+    return {"saved": save, "terms": changes}
+
+
+class WeeklyTopicEdit(BaseModel):
+    center_code: str
+    term_id: int
+    program: str
+    year: str
+    days: List[str]
+    week: int
+    topic: str
+
+
+@app.post("/weekly-topics/edit")
+def edit_weekly_topic(data: WeeklyTopicEdit, http_request: Request, db: Session = Depends(get_db)):
+    """Changes one week of a class, on the days given. An empty topic removes it."""
+    admin = require_centre_admin(http_request, db, data.center_code)
+    term = find_weekly_topics_term(weekly_topics_terms(db, data.center_code), data.term_id)
+    classes = [(data.program, data.year, day) for day in data.days]
+    if not classes or not set(classes) <= set(term["classes"]) or not 1 <= data.week <= term["weeks"]:
+        raise HTTPException(status_code=404, detail="This class or week is not in the term any more.")
+    topic = academy_bookings.tidy(data.topic)
+    if topic:
+        save_weekly_topics(db, data.center_code, term, {(cls, data.week): topic for cls in classes}, admin)
+    else:
+        for cls in classes:
+            if (cls, data.week) in term["rows"]:
+                db.delete(term["rows"][cls, data.week])
+    db.commit()
+    return {"topic": topic}
+
+
+class WeeklyTopicsConfirm(BaseModel):
+    center_code: str
+    topic_ids: List[int]
+
+
+@app.post("/weekly-topics/confirm")
+def confirm_weekly_topics(data: WeeklyTopicsConfirm, http_request: Request, db: Session = Depends(get_db)):
+    """Confirms the topics the admin was shown, so none that came later."""
+    admin = require_centre_admin(http_request, db, data.center_code)
+    rows = db.query(SessionTopic).filter(
+        SessionTopic.center_code == data.center_code, SessionTopic.id.in_(data.topic_ids)).all()
+    confirm_topics(db, data.center_code, rows, admin)
+    db.commit()
+    return {"confirmed": len(rows)}
+
+
+@app.get("/weekly-topics/centres")
+def weekly_topics_centres(http_request: Request, center_code: str, db: Session = Depends(get_db)):
+    """The other centres' terms that have topics to copy."""
+    require_centre_admin(http_request, db, center_code)
+    counts = dict(db.query(SessionTopic.term_id, func.count()).group_by(SessionTopic.term_id).all())
+    centres = {}
+    rows = db.query(AcademicTerm, Center.center_name).join(
+        Center, Center.center_code == AcademicTerm.center_code,
+    ).filter(AcademicTerm.center_code != center_code).order_by(Center.center_name, AcademicTerm.start_date)
+    for term, name in rows:
+        if counts.get(term.id):
+            centres.setdefault(term.center_code, {
+                "center_code": term.center_code, "name": name, "terms": [],
+            })["terms"].append({
+                "id": term.id, "name": term.term_name, "year": term.start_date.year, "topics": counts[term.id],
+            })
+    return {"centres": list(centres.values())}
+
+
+class WeeklyTopicsCopyTerm(BaseModel):
+    from_term_id: int
+    to_term_id: int
+
+
+class WeeklyTopicsCopy(BaseModel):
+    center_code: str
+    from_center_code: str
+    terms: List[WeeklyTopicsCopyTerm]
+    save: bool = False
+
+
+@app.post("/weekly-topics/copy")
+def copy_weekly_topics(data: WeeklyTopicsCopy, http_request: Request, db: Session = Depends(get_db)):
+    """Fills the centre's empty weeks from another centre. Topics it already
+    has are kept, and copied ones wait for the centre admin to confirm them."""
+    require_centre_admin(http_request, db, data.center_code)
+    targets = weekly_topics_terms(db, data.center_code)
+    sources = weekly_topics_terms(db, data.from_center_code)
+    if len({pair.to_term_id for pair in data.terms}) != len(data.terms):
+        raise HTTPException(status_code=400, detail="Copy into each term only once.")
+    result = []
+    for pair in data.terms:
+        source = find_weekly_topics_term(sources, pair.from_term_id)
+        target = find_weekly_topics_term(targets, pair.to_term_id)
+        found = weekly_topics.topics_to_copy(source, target)
+        if data.save:
+            db.add_all(SessionTopic(
+                center_code=data.center_code, term_id=target["id"], term_name=target["name"],
+                category=cls[0], class_year=cls[1], class_day=cls[2], session=week, topic=topic,
+            ) for (cls, week), topic in found["topics"].items())
+        result.append({
+            "term": target["name"], "copied": len(found["topics"]), "kept": found["kept"],
+            "without": weekly_topics.class_names(found["without"]),
+        })
+    if data.save:
+        db.commit()
+    return {"saved": data.save, "terms": result}
 
 
 @app.post("/session-topics/download-template")
