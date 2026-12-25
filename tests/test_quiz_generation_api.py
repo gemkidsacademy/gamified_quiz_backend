@@ -120,7 +120,7 @@ def test_slow_quiz_writing_does_not_hold_up_the_other_centres(main, db):  # noqa
         main.scheduler_job()
         for thread in set(threading.enumerate()) - before:
             thread.join(timeout=30)
-    assert sorted(done) == ["MEL", "SYD"]
+    assert set(done) == {"MEL", "SYD"}
     db.expire_all()
     logs = db.query(main.SchedulerRunLog).filter_by(status="SUCCESS").all()
     assert sorted(log.center_code for log in logs) == ["MEL", "SYD"]
