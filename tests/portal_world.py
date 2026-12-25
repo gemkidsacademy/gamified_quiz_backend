@@ -24,6 +24,7 @@ def set_mode(monkeypatch, value):
     monkeypatch.setenv("AUTH_TOKEN_SECRET", SECRET)
     monkeypatch.setenv("AUTH_MODE", value)
     auth._audit_counts.clear()
+    auth._not_allowed_counts.clear()
 
 
 class GapStillOpen(Exception):

@@ -85,5 +85,6 @@ def people(main):
     session = main.SessionLocal()
     portal_world.add_people(main, session)
     main.otp_store.clear()
+    main.login_codes.forget_codes_sent()
     yield session
     session.close()

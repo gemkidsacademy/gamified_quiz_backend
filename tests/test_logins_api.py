@@ -79,10 +79,32 @@ def test_students_cannot_use_the_staff_login(people, client, mode):
     )
 
 
-def test_student_who_left_cannot_log_in_to_the_exam_site(people, client, mode):
-    Visitor(client).post(
-        "/login-exam-module", 401, student_id=GONE, password=f"{GONE}-pw",
-    )
+@pytest.mark.parametrize("url", ["/login-exam-module", "/student-login"])
+def test_student_who_left_cannot_log_in(people, client, mode, url):
+    Visitor(client).post(url, 401, student_id=GONE, password=f"{GONE}-pw")
+
+
+def test_parent_of_a_student_who_left_cannot_get_a_code(main, people, client, mode):
+    with mock.patch.object(main, "send_otp_email") as send:
+        Visitor(client).post("/send-otp", 404, email=parent_of(GONE))
+    send.assert_not_called()
+
+
+def test_a_code_sent_before_the_student_left_does_not_work(main, people, client, mode):
+    visitor, email = Visitor(client), parent_of(AMY)
+    with mock.patch.object(main, "send_otp_email"), \
+            mock.patch.object(main, "generate_otp", return_value=123456):
+        visitor.post("/send-otp", email=email)
+    people.query(main.Student).filter_by(student_id=AMY).update({"is_active": False})
+    people.commit()
+    visitor.post("/verify-otp", 404, email=email, otp="123456")
+
+
+def test_a_parent_with_another_active_child_still_logs_in(main, people, client, mode):
+    people.query(main.Student).filter_by(student_id=GONE).update({"parent_email": parent_of(AMY)})
+    people.commit()
+    parent = world.parent_login(main, client, AMY)
+    assert parent.account["student"]["student_id"] == AMY
 
 
 def test_code_is_only_sent_to_a_known_email(main, people, client, mode):
@@ -172,11 +194,11 @@ def test_logging_mode_lets_a_request_without_a_login_through_and_counts_it(
 def test_a_login_is_enough_once_blocking_is_on(main, people, client, enforce):
     for visitor in (
         world.parent_login(main, client, AMY),
-        world.student_login(client, AMY),
         world.staff_login(client, "SYD_admin"),
         world.staff_login(client, "SYD_teacher"),
     ):
         visitor.get("/notifications", center_code="SYD")
+    world.student_login(client, AMY).get("/api/student/exam-access", student_id=AMY)
     assert visitor.get("/auth/audit")["tokenless_requests"] == []
 
 
