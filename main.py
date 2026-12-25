@@ -13,6 +13,7 @@ import threading
 import html
 
 import quiz_dates
+from session_topics import TopicsFileError, read_topics
 import quiz_delivery
 import quiz_generator
 from academy_time import (
@@ -46427,66 +46428,43 @@ async def upload_session_topics(
             detail="Selected academic term not found."
         )
 
-    # ---------------------------------------
-    # Read CSV
-    # ---------------------------------------
-    contents = await file.read()
-
-    # Decode without failing on bad bytes
-    csv_text = contents.decode("utf-8", errors="replace")
-
-    # Repair common artifacts
-    csv_text = (
-        csv_text
-        .replace("Ð", "-")
-        .replace("\ufffd", "-")   # Unicode replacement character
+    classes = (
+        db.query(
+            ClassConfiguration.category,
+            ClassConfiguration.class_year,
+            ClassConfiguration.class_day,
+        )
+        .filter(
+            ClassConfiguration.center_code == center_code,
+            ClassConfiguration.term_id == term_id,
+        )
+        .all()
     )
-
-    csv_file = io.StringIO(csv_text)
-    reader = csv.DictReader(csv_file)
+    try:
+        topics = read_topics(
+            await file.read(), [tuple(c) for c in classes], academic_term.number_of_weeks
+        )
+    except TopicsFileError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
     # ---------------------------------------
-    # Delete previous topics for this term only
+    # Replace this term's topics, all or nothing
     # ---------------------------------------
     db.query(SessionTopic).filter(
         SessionTopic.center_code == center_code,
         SessionTopic.term_id == term_id,
     ).delete()
-
-    db.commit()
-
-    # ---------------------------------------
-    # Insert uploaded topics
-    # ---------------------------------------
-    inserted_count = 0
-
-    for row in reader:
-        topic = (row.get("Topic") or "").strip()
-
-        if topic == "":
-            continue
-
-        db.add(
-            SessionTopic(
-                center_code=center_code,
-                term_id=term_id,
-                term_name=term_name,
-                category=(row.get("Category") or "").strip(),
-                class_year=(row.get("Class Year") or "").strip(),
-                class_day=(row.get("Class Day") or "").strip(),
-                session=int(row.get("Session")),
-                topic=topic,
-            )
-        )
-
-        inserted_count += 1
-
+    db.add_all(
+        SessionTopic(center_code=center_code, term_id=term_id, term_name=term_name, **topic)
+        for topic in topics
+    )
     db.commit()
 
     return {
         "message": f"Topics uploaded successfully for {term_name}.",
-        "inserted_topics": inserted_count,
+        "inserted_topics": len(topics),
     }
+
 @app.post("/api/admin/send-oc-report-email")
 def send_oc_report_email(
     student_id: Optional[str] = Form(None),
