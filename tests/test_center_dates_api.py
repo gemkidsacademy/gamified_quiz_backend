@@ -13,8 +13,9 @@ from unittest import mock
 
 import pytest
 
-TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
-if not TEST_DATABASE_URL:
+from conftest import client, main  # noqa: F401  (other test files import them from here)
+
+if not os.getenv("TEST_DATABASE_URL"):
     pytest.skip("TEST_DATABASE_URL is not set", allow_module_level=True)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -28,45 +29,6 @@ CENTRES = {
     "DAL": ("America/Chicago", "2026-12-18", "Friday"),
 }
 each_centre = pytest.mark.parametrize("centre", CENTRES)
-
-
-def fake_service_account():
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import rsa
-
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    return json.dumps({
-        "type": "service_account",
-        "project_id": "test",
-        "private_key_id": "test",
-        "private_key": key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption(),
-        ).decode(),
-        "client_email": "test@test.iam.gserviceaccount.com",
-        "client_id": "1",
-        "token_uri": "https://oauth2.googleapis.com/token",
-    })
-
-
-@pytest.fixture(scope="session")
-def main():
-    account = fake_service_account()
-    os.environ.update({
-        "DATABASE_URL": TEST_DATABASE_URL,
-        "AUTH_MODE": "off",
-        "OPENAI_API_KEY": "test",
-        "GOOGLE_APPLICATION_CREDENTIALS_JSON": account,
-        "NOTIFICATION_GOOGLE_APPLICATION_CREDENTIALS_JSON": account,
-        "NOTIFICATION_BUCKET_NAME": "test",
-        "GCP_SERVICE_ACCOUNT_JSON": account,
-    })
-    # The scheduler must not run jobs during the tests.
-    with mock.patch("apscheduler.schedulers.background.BackgroundScheduler.start"):
-        import main as app_module
-    app_module.Base.metadata.create_all(bind=app_module.engine)
-    return app_module
 
 
 @pytest.fixture
@@ -92,13 +54,6 @@ def db(main):
     session.commit()
     yield session
     session.close()
-
-
-@pytest.fixture
-def client(main):
-    from fastapi.testclient import TestClient
-
-    return TestClient(main.app)
 
 
 def get(client, url, **params):
