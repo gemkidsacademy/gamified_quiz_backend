@@ -10,6 +10,9 @@ from datetime import datetime, timedelta, time as datetime_time
 from zoneinfo import ZoneInfo
 import threading
 
+import html
+
+import quiz_dates
 import quiz_delivery
 import quiz_generator
 from academy_time import (
@@ -672,7 +675,7 @@ def parent_teacher_interview_reminder_scheduler_job(
             thirty_minutes_before_enabled = True
         else:
             one_day_before_enabled = settings.one_day_before_enabled
-            thirty_minutes_before_enabled = settings.thirty_minutes_before
+            thirty_minutes_before_enabled = settings.thirty_minutes_before_enabled
         
         # --------------------------------------------------
         # Convert booking date/time into center-local datetime
@@ -1154,18 +1157,36 @@ def homework_support_scheduler_job(
 
 
 
-def run_scheduled_quizzes(center_code, run_date, run_log_id):
+def quizzes_are_ready(db, center_code, class_date):
+    """True when an earlier run left no quiz to make for that date."""
+    return (
+        db.query(SchedulerRun)
+        .filter(
+            SchedulerRun.center_code == center_code,
+            SchedulerRun.run_date == class_date,
+            SchedulerRun.status == "success",
+            SchedulerRun.skipped_missing_topic == 0,
+        )
+        .first()
+        is not None
+    )
+
+
+def run_scheduled_quizzes(center_code, class_dates, run_log_id):
     db = SessionLocal()
 
     try:
 
         try:
-            generate_weekly_quizzes(
-                center_code=center_code,
-                db=db,
-                run_date=run_date,
-                scheduler_trigger="automatic",
-            )
+            for class_date in class_dates:
+                if quizzes_are_ready(db, center_code, class_date):
+                    continue
+                generate_weekly_quizzes(
+                    center_code=center_code,
+                    db=db,
+                    run_date=class_date,
+                    scheduler_trigger="automatic",
+                )
             status, message = "SUCCESS", "Scheduler completed successfully."
 
         except Exception as e:
@@ -1286,11 +1307,16 @@ def scheduler_job():
             # Parent–Teacher Interview reminders
             # ------------------------------------
             
-            parent_teacher_interview_reminder_scheduler_job(
-                center_code=center.center_code,
-                local_now=local_now,
-                db=db
-            )
+            # A reminder that can't be sent must not stop the quizzes below.
+            try:
+                parent_teacher_interview_reminder_scheduler_job(
+                    center_code=center.center_code,
+                    local_now=local_now,
+                    db=db
+                )
+            except Exception as e:
+                print(f"Interview reminders failed for {center.center_code}: {e}")
+                db.rollback()
 
 
             # ------------------------------------
@@ -1332,19 +1358,20 @@ def scheduler_job():
 
                 continue
             # ------------------------------------
-            # Check if today is enabled
+            # Find the class days to make quizzes for
             # ------------------------------------
 
-            run_today = getattr(configuration, today, False)
+            class_dates = quiz_dates.dates_to_run(configuration, local_now.date())
 
-            if not run_today:
+            if not class_dates:
 
-                print(f"Scheduler is not configured to run on {today.title()}.")
+                print("No class day is ticked for today or the next days.")
                 print("Skipping center.")
 
                 run_log.status = "SKIPPED"
                 run_log.message = (
-                    f"Scheduler is not configured to run on {today.title()}."
+                    f"No class day is ticked from {today.title()} "
+                    f"to {quiz_dates.LEAD_DAYS} days later."
                 )
                 run_log.run_completed_at = datetime.utcnow()
                 db.commit()
@@ -1356,14 +1383,14 @@ def scheduler_job():
             # ------------------------------------
 
             print("Scheduler is enabled.")
-            print(f"{today.title()} is a scheduled run day.")
+            print(f"Class dates: {class_dates}")
             print("Running quiz generation...")
 
             # Writing and checking a day's quizzes takes minutes. On this loop it
             # would delay the next centre past the minute it is waiting for.
             threading.Thread(
                 target=run_scheduled_quizzes,
-                args=(center.center_code, local_now.date(), run_log.id),
+                args=(center.center_code, class_dates, run_log.id),
                 daemon=True,
             ).start()
 
@@ -4260,6 +4287,17 @@ class CenterTeacher(Base):
         DateTime,
         default=datetime.utcnow
     )
+
+class DeletedCenterTeacher(Base):
+    """Names of deleted teachers, so that past interviews still show them.
+    It holds no login, and the id is the one the teacher had."""
+    __tablename__ = "deleted_center_teachers"
+
+    id = Column(Integer, primary_key=True, autoincrement=False)
+    full_name = Column(String, nullable=False)
+    center_code = Column(String, nullable=False)
+    deleted_at = Column(DateTime, default=datetime.utcnow)
+
 
 class QuestionUsage(Base):
     __tablename__ = "question_usage"
@@ -11069,6 +11107,270 @@ def test_parent_teacher_interview_reminder(
         )    
 from datetime import date
 
+def interview_teacher_names(db, teacher_ids):
+    """Teacher names by id, including teachers deleted since."""
+    names = {}
+    for table in (DeletedCenterTeacher, CenterTeacher):
+        rows = db.query(table.id, table.full_name).filter(table.id.in_(set(teacher_ids)))
+        names.update({teacher_id: name for teacher_id, name in rows})
+    return names
+
+
+def upcoming_interview_allocations(db, center_code):
+    """Teacher allocations of events that are not over at the centre."""
+    return (
+        db.query(ParentTeacherInterviewTeacherAllocation)
+        .join(
+            ParentTeacherInterviewEvent,
+            ParentTeacherInterviewEvent.id
+            == ParentTeacherInterviewTeacherAllocation.event_id
+        )
+        .filter(
+            ParentTeacherInterviewTeacherAllocation.center_code == center_code,
+            ParentTeacherInterviewEvent.center_code == center_code,
+            ParentTeacherInterviewEvent.event_date >= center_today(db, center_code),
+        )
+        .order_by(ParentTeacherInterviewTeacherAllocation.id)
+    )
+
+
+def interview_class(student):
+    """What decides which teacher a student can meet."""
+    return (
+        student.center_code, student.class_name, student.student_year,
+        student.class_day, student.is_active,
+    )
+
+
+def place_student_for_interviews(db, student, only_event_id=None):
+    """Gives a new or moved student a teacher in every upcoming interview event
+    whose class is already allocated. Does not commit.
+
+    Where several teachers share the class, the one with the fewest students
+    gets this one. A student who has already booked is left as they are."""
+    db.flush()
+    placed = {
+        row.event_id: row
+        for row in db.query(ParentTeacherInterviewStudentAllocation)
+        .filter(ParentTeacherInterviewStudentAllocation.student_id == student.student_id)
+    }
+    booked_events = {
+        event_id for event_id, in db.query(ParentTeacherInterviewBooking.event_id).filter(
+            ParentTeacherInterviewBooking.student_id == student.student_id,
+            ParentTeacherInterviewBooking.booking_status == "BOOKED",
+        )
+    }
+    for event_id, row in placed.items():
+        if row.center_code != student.center_code and event_id not in booked_events:
+            db.delete(row)  # moved to another centre
+    allocations = upcoming_interview_allocations(db, student.center_code).all()
+    matching_ids = set()
+    if student.is_active:
+        matching_ids = {
+            allocation_id for allocation_id, in
+            db.query(ParentTeacherInterviewTeacherAllocation.id)
+            .join(Class, Class.id == ParentTeacherInterviewTeacherAllocation.class_id)
+            .join(
+                ClassYearExamModule,
+                ClassYearExamModule.id == ParentTeacherInterviewTeacherAllocation.class_year_id
+            )
+            .filter(
+                ParentTeacherInterviewTeacherAllocation.id.in_([a.id for a in allocations]),
+                Class.class_name == student.class_name,
+                ClassYearExamModule.year_name == student.student_year,
+                ParentTeacherInterviewTeacherAllocation.class_day == student.class_day,
+            )
+        }
+
+    choices = {}
+    for allocation in allocations:
+        choices.setdefault(allocation.event_id, []).append(allocation)
+    for event_id, event_allocations in choices.items():
+        if event_id in booked_events or only_event_id not in (None, event_id):
+            continue
+        current = placed.get(event_id)
+        if current and current.allocation_id in matching_ids:
+            continue
+        if current:
+            db.delete(current)
+            db.flush()
+        options = [a.id for a in event_allocations if a.id in matching_ids]
+        if not options:
+            continue
+        sizes = dict(
+            db.query(
+                ParentTeacherInterviewStudentAllocation.allocation_id,
+                func.count(ParentTeacherInterviewStudentAllocation.id),
+            )
+            .filter(ParentTeacherInterviewStudentAllocation.allocation_id.in_(options))
+            .group_by(ParentTeacherInterviewStudentAllocation.allocation_id)
+            .all()
+        )
+        db.add(ParentTeacherInterviewStudentAllocation(
+            center_code=student.center_code,
+            event_id=event_id,
+            allocation_id=min(options, key=lambda option: (sizes.get(option, 0), option)),
+            student_id=student.student_id,
+        ))
+    db.flush()
+
+
+def booked_interview_times(db, event_id, teacher_id, except_booking_ids=()):
+    """(start, end) of every interview the teacher has booked in the event."""
+    return [
+        (start, end) for start, end in
+        db.query(ParentTeacherInterviewSlot.start_time, ParentTeacherInterviewSlot.end_time)
+        .join(
+            ParentTeacherInterviewBooking,
+            ParentTeacherInterviewBooking.slot_id == ParentTeacherInterviewSlot.id
+        )
+        .filter(
+            ParentTeacherInterviewBooking.event_id == event_id,
+            ParentTeacherInterviewBooking.teacher_id == teacher_id,
+            ParentTeacherInterviewBooking.booking_status == "BOOKED",
+            ParentTeacherInterviewBooking.id.notin_(list(except_booking_ids)),
+        )
+    ]
+
+
+def interview_time_is_taken(start, end, booked_times):
+    return any(start < other_end and other_start < end for other_start, other_end in booked_times)
+
+
+def move_interview_bookings(db, event, student_ids, new_teacher):
+    """Moves the students' bookings in an upcoming event to new_teacher, at the
+    same times. Returns the moved bookings, for tell_parents_about_new_teacher
+    once the change is committed. Raises 409, with nothing changed, if the
+    teacher can't take one of the times."""
+    if event.event_date < center_today(db, event.center_code):
+        return []
+    rows = (
+        db.query(ParentTeacherInterviewBooking, ParentTeacherInterviewSlot)
+        .join(
+            ParentTeacherInterviewSlot,
+            ParentTeacherInterviewSlot.id == ParentTeacherInterviewBooking.slot_id
+        )
+        .filter(
+            ParentTeacherInterviewBooking.event_id == event.id,
+            ParentTeacherInterviewBooking.center_code == event.center_code,
+            ParentTeacherInterviewBooking.booking_status == "BOOKED",
+            ParentTeacherInterviewBooking.student_id.in_(list(student_ids)),
+            ParentTeacherInterviewBooking.teacher_id != new_teacher.id,
+        )
+        .order_by(ParentTeacherInterviewSlot.start_time)
+        .all()
+    )
+    # Interviews that have already been held stay with the teacher who held them.
+    now = center_now(db, event.center_code)
+    rows = [
+        (booking, slot) for booking, slot in rows
+        if not interview_has_started(event.event_date, slot.start_time, now)
+    ]
+    if not rows:
+        return []
+
+    availability = {
+        row.teacher_id: row
+        for row in db.query(ParentTeacherInterviewTeacherAvailability).filter(
+            ParentTeacherInterviewTeacherAvailability.event_id == event.id,
+            ParentTeacherInterviewTeacherAvailability.center_code == event.center_code,
+        )
+    }
+    hours = availability.get(new_teacher.id)
+    if hours and not hours.is_available:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"{new_teacher.full_name} is marked as not available for {event.name}. "
+                "Choose another teacher, or change their availability first."
+            )
+        )
+
+    taken = booked_interview_times(db, event.id, new_teacher.id)
+    clashes = []
+    for _, slot in rows:
+        outside = hours and (slot.start_time < hours.start_time or slot.end_time > hours.end_time)
+        if outside or interview_time_is_taken(slot.start_time, slot.end_time, taken):
+            clashes.append(slot.start_time.strftime("%H:%M"))
+        taken.append((slot.start_time, slot.end_time))
+    if clashes:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"{new_teacher.full_name} can't take the interviews already booked at "
+                f"{', '.join(clashes)}. Choose another teacher, or change their "
+                "availability first."
+            )
+        )
+
+    old_hours = availability.get(rows[0][0].teacher_id)
+    if not hours and old_hours:
+        # The new teacher steps into the same hours, so parents can still
+        # book and change times.
+        db.add(ParentTeacherInterviewTeacherAvailability(
+            center_code=event.center_code,
+            event_id=event.id,
+            teacher_id=new_teacher.id,
+            is_available=old_hours.is_available,
+            start_time=old_hours.start_time,
+            end_time=old_hours.end_time,
+            slot_duration_minutes=old_hours.slot_duration_minutes,
+            gap_minutes=old_hours.gap_minutes,
+        ))
+    for booking, slot in rows:
+        booking.teacher_id = new_teacher.id
+        slot.teacher_id = new_teacher.id
+    return [booking for booking, _ in rows]
+
+
+def tell_parents_about_new_teacher(db, event, bookings, teacher):
+    """Emails each parent who they will now meet. Returns how many were sent."""
+    sent = 0
+    for booking in bookings:
+        slot = db.get(ParentTeacherInterviewSlot, booking.slot_id)
+        student = db.query(Student).filter(Student.student_id == booking.student_id).first()
+        if not slot or not student:
+            continue
+        event_name, student_name, teacher_name = (
+            html.escape(text) for text in (event.name, student.name, teacher.full_name)
+        )
+        message = Mail(
+            from_email="noreply@gemkidsacademy.com.au",
+            to_emails=booking.parent_email,
+            subject=f"Parent–Teacher Interview: new teacher for {student.name}",
+            html_content=f"""
+                <p>Dear Parent,</p>
+                <p>
+                    Your interview for <strong>{student_name}</strong> will now be
+                    with <strong>{teacher_name}</strong>. The date and time stay the
+                    same, so you do not need to do anything.
+                </p>
+                <p>
+                    <strong>Event:</strong> {event_name}<br>
+                    <strong>Date:</strong> {event.event_date.strftime("%A, %d %B %Y")}<br>
+                    <strong>Time:</strong> {slot.start_time.strftime("%H:%M")} – {slot.end_time.strftime("%H:%M")}
+                </p>
+                <p>Kind regards,<br>Gem Kids Academy</p>
+            """,
+        )
+        message.reply_to = Email("do-not-reply@gemkidsacademy.com.au")
+        try:
+            SendGridAPIClient(SENDGRID_API_KEY).send(message)
+            sent += 1
+        except Exception as e:
+            print(f"[INTERVIEW] New teacher email failed for booking {booking.id}: {e}")
+    return sent
+
+
+def moved_bookings_message(moved, sent):
+    if not moved:
+        return ""
+    text = f" Interviews moved to the new teacher: {moved}. Parents emailed: {sent}."
+    if sent < moved:
+        text += " Please contact the other parents."
+    return text
+
+
 @app.get("/parent-teacher-interview/my-event")
 def get_parent_teacher_interview_event(
     center_code: str,
@@ -12454,25 +12756,11 @@ def change_parent_teacher_interview_booking(
             detail="The selected time does not match the teacher's slot duration."
         )
 
-    existing_booking = (
-        db.query(ParentTeacherInterviewBooking)
-        .join(
-            ParentTeacherInterviewSlot,
-            ParentTeacherInterviewSlot.id ==
-            ParentTeacherInterviewBooking.slot_id
-        )
-        .filter(
-            ParentTeacherInterviewBooking.center_code == center_code,
-            ParentTeacherInterviewBooking.event_id == booking.event_id,
-            ParentTeacherInterviewBooking.teacher_id == booking.teacher_id,
-            ParentTeacherInterviewBooking.id != booking.id,
-            ParentTeacherInterviewSlot.start_time == request.start_time,
-            ParentTeacherInterviewSlot.end_time == request.end_time
-        )
-        .first()
+    booked_times = booked_interview_times(
+        db, booking.event_id, booking.teacher_id, except_booking_ids=[booking.id]
     )
 
-    if existing_booking:
+    if interview_time_is_taken(request.start_time, request.end_time, booked_times):
         raise HTTPException(
             status_code=400,
             detail="This interview slot has already been booked."
@@ -13583,43 +13871,7 @@ def get_parent_teacher_interview_slots(
     # Get already booked times
     # ------------------------------------
 
-    booked_slots = (
-        db.query(
-            ParentTeacherInterviewSlot.start_time,
-            ParentTeacherInterviewSlot.end_time
-        )
-        .join(
-            ParentTeacherInterviewBooking,
-            ParentTeacherInterviewBooking.slot_id
-            == ParentTeacherInterviewSlot.id
-        )
-        .filter(
-            ParentTeacherInterviewSlot.center_code
-            == center_code,
-
-            ParentTeacherInterviewSlot.event_id
-            == event_id,
-
-            ParentTeacherInterviewSlot.teacher_id
-            == teacher_id
-        )
-        .all()
-    )
-
-    
-
-    
-    
-
-    booked_times = {
-        (
-            start_time,
-            end_time
-        )
-        for start_time, end_time in booked_slots
-    }
-
-    
+    booked_times = booked_interview_times(db, event_id, teacher_id)
 
     # ------------------------------------
     # Return only currently available times
@@ -13637,10 +13889,9 @@ def get_parent_teacher_interview_slots(
             "is_available": True
         }
         for slot in generated_slots
-        if (
-            slot["start_time"],
-            slot["end_time"]
-        ) not in booked_times
+        if not interview_time_is_taken(
+            slot["start_time"], slot["end_time"], booked_times
+        )
     ]
 
     
@@ -13967,24 +14218,9 @@ def create_parent_teacher_interview_booking(
     # Check whether this time is already booked
     # ------------------------------------
 
-    existing_slot_booking = (
-        db.query(ParentTeacherInterviewBooking)
-        .join(
-            ParentTeacherInterviewSlot,
-            ParentTeacherInterviewSlot.id ==
-            ParentTeacherInterviewBooking.slot_id
-        )
-        .filter(
-            ParentTeacherInterviewBooking.center_code == center_code,
-            ParentTeacherInterviewBooking.event_id == request.event_id,
-            ParentTeacherInterviewBooking.teacher_id == request.teacher_id,
-            ParentTeacherInterviewSlot.start_time == request.start_time,
-            ParentTeacherInterviewSlot.end_time == request.end_time
-        )
-        .first()
-    )
+    booked_times = booked_interview_times(db, request.event_id, request.teacher_id)
 
-    if existing_slot_booking:
+    if interview_time_is_taken(request.start_time, request.end_time, booked_times):
         raise HTTPException(
             status_code=400,
             detail="This interview slot has already been booked."
@@ -14061,7 +14297,6 @@ def get_parent_teacher_interview_bookings(
             ParentTeacherInterviewEvent.event_date.label("event_date"),
             ParentTeacherInterviewSlot.start_time.label("start_time"),
             ParentTeacherInterviewSlot.end_time.label("end_time"),
-            CenterTeacher.full_name.label("teacher_name"),
             Student.name.label("student_name"),
             Student.class_name.label("class_name"),
             Student.student_year.label("class_year")
@@ -14077,11 +14312,6 @@ def get_parent_teacher_interview_bookings(
             ParentTeacherInterviewBooking.slot_id
         )
         .join(
-            CenterTeacher,
-            CenterTeacher.id ==
-            ParentTeacherInterviewBooking.teacher_id
-        )
-        .join(
             Student,
             Student.student_id ==
             ParentTeacherInterviewBooking.student_id
@@ -14090,7 +14320,6 @@ def get_parent_teacher_interview_bookings(
             ParentTeacherInterviewBooking.center_code == center_code,
             ParentTeacherInterviewEvent.center_code == center_code,
             ParentTeacherInterviewSlot.center_code == center_code,
-            CenterTeacher.center_code == center_code,
             Student.center_code == center_code
         )
     )
@@ -14116,13 +14345,14 @@ def get_parent_teacher_interview_bookings(
 
     booked_slot_keys = set()
 
+    teacher_names = interview_teacher_names(db, [row[0].teacher_id for row in booked_rows])
+
     for (
         booking,
         event_name,
         event_date,
         start_time,
         end_time,
-        teacher_name,
         student_name,
         class_name,
         class_year
@@ -14142,7 +14372,7 @@ def get_parent_teacher_interview_bookings(
                 "start_time": start_time,
                 "end_time": end_time,
                 "teacher_id": booking.teacher_id,
-                "teacher_name": teacher_name,
+                "teacher_name": teacher_names.get(booking.teacher_id, "Former teacher"),
                 "student_id": booking.student_id,
                 "student_name": student_name,
                 "class_name": class_name,
@@ -14869,14 +15099,23 @@ def update_parent_teacher_interview_student_allocations(
                 )
             )
 
+        # A student who comes from another teacher brings their booking along.
+        event = db.get(ParentTeacherInterviewEvent, allocation.event_id)
+        teacher = db.get(CenterTeacher, allocation.teacher_id)
+        moved = []
+        if event and teacher:
+            moved = move_interview_bookings(db, event, requested_student_ids, teacher)
+
         db.commit()
 
     except Exception:
         db.rollback()
         raise
 
+    sent = tell_parents_about_new_teacher(db, event, moved, teacher)
+
     return {
-        "message": "Student allocations updated successfully",
+        "message": "Student allocations updated successfully." + moved_bookings_message(len(moved), sent),
         "allocation_id": allocation.id,
         "student_ids": requested_student_ids,
         "student_count": len(requested_student_ids),
@@ -15759,18 +15998,72 @@ def update_parent_teacher_interview_teacher_allocation(
             detail="This teacher is already allocated to this class and class year."
         )
 
-    # Update existing allocation
-    allocation.event_id = payload.event_id
-    allocation.teacher_id = payload.teacher_id
-    allocation.class_id = payload.class_id
-    allocation.class_year_id = payload.class_year_id
-    allocation.class_day = payload.class_day.strip() if payload.class_day else None
+    class_day = payload.class_day.strip() if payload.class_day else None
 
-    db.commit()
+    student_rows = (
+        db.query(ParentTeacherInterviewStudentAllocation)
+        .filter(ParentTeacherInterviewStudentAllocation.allocation_id == allocation.id)
+        .all()
+    )
+    student_ids = [row.student_id for row in student_rows]
+
+    class_changed = (
+        allocation.event_id, allocation.class_id, allocation.class_year_id, allocation.class_day
+    ) != (payload.event_id, payload.class_id, payload.class_year_id, class_day)
+
+    moved = []
+    try:
+        if class_changed:
+            booked = (
+                db.query(ParentTeacherInterviewBooking)
+                .filter(
+                    ParentTeacherInterviewBooking.event_id == allocation.event_id,
+                    ParentTeacherInterviewBooking.student_id.in_(student_ids),
+                    ParentTeacherInterviewBooking.booking_status == "BOOKED",
+                )
+                .first()
+            )
+            if booked:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Parents have already booked interviews for this class, so only "
+                        "the teacher can be changed. Add another allocation for the other class."
+                    )
+                )
+            for row in student_rows:
+                db.delete(row)
+        else:
+            moved = move_interview_bookings(db, event, student_ids, teacher)
+
+        allocation.event_id = payload.event_id
+        allocation.teacher_id = payload.teacher_id
+        allocation.class_id = payload.class_id
+        allocation.class_year_id = payload.class_year_id
+        allocation.class_day = class_day
+        db.flush()
+
+        if class_changed:
+            for student in db.query(Student).filter(
+                Student.center_code == center_code,
+                Student.class_name == class_record.class_name,
+                Student.student_year == class_year.year_name,
+                Student.class_day == class_day,
+                Student.is_active == True,
+            ).all():
+                place_student_for_interviews(db, student, only_event_id=event.id)
+
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
     db.refresh(allocation)
 
+    sent = tell_parents_about_new_teacher(db, event, moved, teacher)
+
     return {
-        "message": "Teacher allocation updated successfully.",
+        "message": "Teacher allocation updated successfully." + moved_bookings_message(len(moved), sent),
         "allocation_id": allocation.id
     }
 
@@ -16393,6 +16686,7 @@ def get_completed_parent_teacher_interview_bookings(
     )
 
     results = []
+    teacher_names = interview_teacher_names(db, [booking.teacher_id for booking in bookings])
 
     for booking in bookings:
 
@@ -16401,15 +16695,6 @@ def get_completed_parent_teacher_interview_bookings(
             .filter(
                 Student.student_id == booking.student_id,
                 Student.center_code == center_code,
-            )
-            .first()
-        )
-
-        teacher = (
-            db.query(CenterTeacher)
-            .filter(
-                CenterTeacher.id == booking.teacher_id,
-                CenterTeacher.center_code == center_code,
             )
             .first()
         )
@@ -16424,13 +16709,13 @@ def get_completed_parent_teacher_interview_bookings(
             .first()
         )
 
-        if not student or not teacher or not slot:
+        if not student or not slot:
             continue
 
         results.append(
             {
                 "booking_id": booking.id,
-                "teacher": teacher.full_name,
+                "teacher": teacher_names.get(booking.teacher_id, "Former teacher"),
                 "class_name": student.class_name,
                 "student": student.name,
                 "parent": booking.parent_email,
@@ -20523,10 +20808,12 @@ def generate_gamified_quiz(
     print(f"Term ID   : {term.id}")
     print(f"Term Name : {term.term_name}")
     # --------------------------------------------------
-    # Calculate Current Session
+    # Calculate the Session of the Class
     # --------------------------------------------------
 
-    today = center_today(db, center_code)
+    today = quiz_dates.date_to_prepare(
+        term, request.class_day, center_today(db, center_code)
+    )
 
     days_since_start = (today - term.start_date).days
 
@@ -21877,6 +22164,26 @@ def delete_center_teacher(
             detail="Teacher not found."
         )
 
+    upcoming = (
+        upcoming_interview_allocations(db, teacher.center_code)
+        .filter(ParentTeacherInterviewTeacherAllocation.teacher_id == teacher.id)
+        .first()
+    )
+
+    if upcoming:
+        event = db.get(ParentTeacherInterviewEvent, upcoming.event_id)
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"{teacher.full_name} is still allocated to {event.name} on "
+                f"{event.event_date.strftime('%d %B %Y')}. Choose another teacher in "
+                "Parent Teacher Interviews, Teacher Allocation, and then delete this one."
+            )
+        )
+
+    db.add(DeletedCenterTeacher(
+        id=teacher.id, full_name=teacher.full_name, center_code=teacher.center_code,
+    ))
     db.delete(teacher)
     db.commit()
 
@@ -23220,6 +23527,14 @@ def get_current_gamified_quiz(
         raise HTTPException(
             status_code=404,
             detail="No quiz has been generated for this class."
+        )
+
+    # Made early so that the teacher can check it. It opens on the class day.
+    opens_on = quiz_dates.class_date(term.start_date, student.class_day, current_session)
+    if opens_on and today < opens_on:
+        raise HTTPException(
+            status_code=404,
+            detail=f"This week's quiz opens on {opens_on.strftime('%A')}, the day of your class."
         )
 
     print("\nGenerated Quiz Found")
@@ -65242,6 +65557,7 @@ async def bulk_users_exam_module(
             )
 
             db.add(student)
+            place_student_for_interviews(db, student)
             db.commit()
             db.refresh(student)
 
@@ -65506,6 +65822,7 @@ async def bulk_users_exam_module(
             )
 
             db.add(student)
+            place_student_for_interviews(db, student)
             db.commit()
             db.refresh(student)
 
@@ -73502,6 +73819,8 @@ def edit_student_exam_module(
     # Update Fields
     # =========================
 
+    class_before = interview_class(student)
+
     if payload.name is not None:
         student.name = payload.name
 
@@ -73529,6 +73848,11 @@ def edit_student_exam_module(
     if payload.password is not None:
         # Plain text intentionally
         student.password = payload.password
+
+    # Only when the class really changed: the centre may have left a student
+    # out of an event on purpose.
+    if class_before != interview_class(student):
+        place_student_for_interviews(db, student)
 
     db.commit()
     db.refresh(student)
@@ -79807,6 +80131,8 @@ def add_student_exam_module(
     print("Saving student to database...")
 
     db.add(student)
+
+    place_student_for_interviews(db, student)
 
     db.commit()
 
@@ -131357,6 +131683,14 @@ def get_parent_current_gamified_quiz(
         raise HTTPException(
             status_code=404,
             detail="No quiz has been generated for this class."
+        )
+
+    # Made early so that the teacher can check it. It opens on the class day.
+    opens_on = quiz_dates.class_date(term.start_date, student.class_day, current_session)
+    if opens_on and today < opens_on:
+        raise HTTPException(
+            status_code=404,
+            detail=f"This week's quiz opens on {opens_on.strftime('%A')}, the day of your class."
         )
 
     # ------------------------------------
