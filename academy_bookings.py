@@ -186,7 +186,10 @@ def read_class_name(name: str, brand: str = "", programs=PROGRAMS, years=YEARS) 
 
     program = _program(text, programs)
     if not program and numbers:
-        if max(numbers) > 8:
+        if re.search(r"\b(?:1|one)[ -]?(?:to|on|:|-)[ -]?(?:1|one)\b", text):
+            # Gem, 25 Dec 2026: one-to-ones use their year's booklets and quizzes.
+            program = _program("foundational", programs)
+        elif max(numbers) > 8:
             program = NO_PROGRAM
         elif re.search(r"maths? (?:&|and) english|english (?:&|and) maths?", text):
             program = _program("foundational", programs)

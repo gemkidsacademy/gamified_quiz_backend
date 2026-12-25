@@ -39,8 +39,11 @@ def excel(*rows, header=HEADER):
     ("NAPLAN - Year 3 - Sunday 11-1 pm", "NAPLAN", ["Year 3"], ["Sunday"], time(11), time(13)),
     ("Year 4 ( 1 to 1) - Foundational - Wednesday - 7:00pm to 8:00pm", "Foundational", ["Year 4"], ["Wednesday"], time(19), time(20)),
     ("Year 1 one-to-one Foundation Class 6:00-7:00 pm", "Foundational", ["Year 1"], [], time(18), time(19)),
+    # A one-to-one uses its year's booklets and quizzes.
+    ("Year 7 1:1 Maths Tuesday 4:00 pm-5:00 pm", "Foundational", ["Year 7"], ["Tuesday"], time(16), time(17)),
+    ("Year 6 Selective one on one Monday 4:00 pm-5:00 pm", "Selective", ["Year 6"], ["Monday"], time(16), time(17)),
+    ("1 to 1 Year 9 English: 04:00 pm-05:30 pm", "Foundational", ["Year 9"], [], time(16), time(17, 30)),
     # Taught, but without quizzes or booklets.
-    ("1 to 1 Year 9 English: 04:00 pm-05:30 pm", "none", ["Year 9"], [], time(16), time(17, 30)),
     ("Year 12 Maths Standard 2: Thursday 6:00 pm-8:00 pm", "none", ["Year 12"], ["Thursday"], time(18), time(20)),
     # The name says no program, so the admin is asked.
     ("Year 6-Friday 3:30 pm-6:00 pm", "", ["Year 6"], ["Friday"], time(15, 30), time(18)),
