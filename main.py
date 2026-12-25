@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, time as datetime_time
 from zoneinfo import ZoneInfo
 import threading
 
+import quiz_delivery
 import quiz_generator
 from academy_time import (
     DEFAULT_TIMEZONE,
@@ -444,6 +445,13 @@ def require_super_admin(request: Request, db: Session = Depends(get_db)):
 # The quiz pages worked only for this centre at first. It still answers for
 # anyone whose login does not say which centre they belong to.
 DEFAULT_QUIZ_CENTER = "MP001"
+
+
+def require_staff(http_request: Request):
+    """Only a signed-in admin or teacher may continue, whatever AUTH_MODE is."""
+    claims = request_claims(http_request) or {}
+    if claims.get("kind") not in ("admin", "teacher"):
+        raise HTTPException(status_code=401, detail="Please sign in again")
 
 
 def staff_quiz_center(http_request: Request) -> str:
@@ -10879,7 +10887,7 @@ def get_manage_exam_students(
         print("================================================\n")
         raise
 
-@app.get("/gamified-quiz/manage")
+@app.get("/gamified-quiz/manage", dependencies=[Depends(require_staff)])
 def get_gamified_quiz_for_management(
     center_code: str,
     category: str,
@@ -10931,7 +10939,7 @@ def get_gamified_quiz_for_management(
     }
 
     
-@app.put("/gamified-quiz/{quiz_id}")
+@app.put("/gamified-quiz/{quiz_id}", dependencies=[Depends(require_staff)])
 def update_gamified_quiz(
     quiz_id: int,
     quiz_json: dict,
@@ -10964,7 +10972,7 @@ def update_gamified_quiz(
         "quiz_json": quiz.quiz_json
     }
 
-@app.get("/gamified-quiz/latest")
+@app.get("/gamified-quiz/latest", dependencies=[Depends(require_staff)])
 def get_latest_gamified_quiz(
     center_code: str,
     db: Session = Depends(get_db)
@@ -21068,40 +21076,6 @@ def guest_submit_quiz_answer(
 
     print("\nGenerated Quiz Loaded")
 
-    questions = generated_quiz.quiz_json.get(
-        "questions",
-        []
-    )
-
-    if request.question_index >= len(questions):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid question index."
-        )
-
-    question = questions[request.question_index]
-
-    print("--------------------------------")
-    print(f"Prompt         : {question['prompt']}")
-    print(f"Correct Answer : {question['answer']}")
-
-    # --------------------------------------------------
-    # Validate Answer
-    # --------------------------------------------------
-
-    is_correct = (
-        request.selected_option.strip()
-        ==
-        question["answer"].strip()
-    )
-
-    print(f"Guest Answer : {request.selected_option}")
-    print(f"Correct      : {is_correct}")
-
-    # --------------------------------------------------
-    # Load Existing Attempt
-    # --------------------------------------------------
-
     attempt = (
         db.query(GuestGamifiedQuizAttempt)
         .filter(
@@ -21117,164 +21091,11 @@ def guest_submit_quiz_answer(
             detail="Quiz attempt not found. Please fetch the quiz first."
         )
 
-    if attempt.is_completed:
-        raise HTTPException(
-            status_code=400,
-            detail="This quiz has already been completed."
-        )
-
-    print("\nExisting Attempt Found")
-    print("--------------------------------")
-    print(f"Attempt ID : {attempt.id}")
-    print(f"Score      : {attempt.current_score}")
-
-    # --------------------------------------------------
-    # Save Answer
-    # --------------------------------------------------
-
-    answers = dict(attempt.answers_json or {})
-    print("\nLOADED ANSWERS")
-    print("---------------------")
-    print(attempt.answers_json)
-    print(type(attempt.answers_json))
-    print("\nUPDATED ANSWERS")
-    print("---------------------")
-    print(attempt.answers_json)
-
-    answers[str(request.question_index)] = request.selected_option
-
-    attempt.answers_json = answers
-
-    print("\nANSWERS DICTIONARY")
-    print("---------------------------")
-    print(answers)
-    print(type(answers))
-
-    # --------------------------------------------------
-    # Recalculate Score
-    # --------------------------------------------------
-
-    score = 0
-
-    for index, question in enumerate(questions):
-
-        selected_answer = answers.get(str(index))
-
-        if selected_answer == question["answer"]:
-            score += 1
-
-    attempt.current_score = score
-
-    # --------------------------------------------------
-    # Completion
-    # --------------------------------------------------
-
-    answered_questions = len(answers)
-    print("\nCompletion Check")
-    print("---------------------------")
-    print(f"Answered Questions : {answered_questions}")
-    print(f"Total Questions    : {attempt.total_questions}")
-
-    if answered_questions >= attempt.total_questions:
-
-        attempt.is_completed = True
-
-        attempt.completed_at = datetime.utcnow()
-
-        if attempt.started_at:
-
-            attempt.time_taken_seconds = int(
-
-                (
-                    attempt.completed_at -
-                    attempt.started_at
-                ).total_seconds()
-
-            )
-        print("\nQUIZ COMPLETED")
-        print("---------------------------")
-        print(f"Completed : {attempt.is_completed}")
-        print(f"Score     : {attempt.current_score}")
+    reply = quiz_delivery.record_answer(
+        attempt, generated_quiz.quiz_json, request.question_index, request.selected_option
+    )
     db.commit()
-
-    db.refresh(attempt)
-    print("\nAFTER COMMIT")
-    print("---------------------")
-    print(attempt.answers_json)
-    print("\nANSWERS DICTIONARY")
-    print("---------------------------")
-    print(answers)
-    print(type(answers))
-
-    # --------------------------------------------------
-    # Review
-    # --------------------------------------------------
-
-    review = None
-
-    if attempt.is_completed:
-
-        review = []
-
-        for index, q in enumerate(questions):
-
-            selected_option = answers.get(
-                str(index),
-                ""
-            )
-
-            correct_answer = q.get(
-                "answer",
-                ""
-            )
-
-            review.append({
-
-                "question_number": index + 1,
-
-                "prompt": q.get("prompt", ""),
-
-                "selected_option": selected_option,
-
-                "correct_answer": correct_answer,
-
-                "is_correct":
-                    selected_option.strip()
-                    ==
-                    correct_answer.strip()
-
-            })
-    print("\nReturning Response")
-    print("---------------------------")
-    print({
-        "completed": attempt.is_completed,
-        "current_score": attempt.current_score,
-        "answered_questions": answered_questions,
-        "total_questions": attempt.total_questions,
-    })
-
-    return {
-
-        "correct": is_correct,
-
-        "current_score": attempt.current_score,
-
-        "answered_questions": answered_questions,
-
-        "total_questions": attempt.total_questions,
-
-        "completed": attempt.is_completed,
-
-        "message": (
-            "Correct!"
-            if is_correct
-            else "Incorrect."
-        ),
-
-        "review": review,
-
-    }
-
+    return reply
 
 @app.post("/guest/current-gamified-quiz")
 def get_current_guest_quiz(
@@ -21431,47 +21252,10 @@ def get_current_guest_quiz(
 
         print("\nGuest has already completed quiz.")
 
-        questions = generated_quiz.quiz_json.get("questions", [])
-
-        answers = attempt.answers_json or {}
-
-        review = []
-
-        for index, q in enumerate(questions):
-
-            selected = answers.get(str(index), "")
-
-            correct = q.get("answer", "")
-
-            review.append({
-
-                "question_number": index + 1,
-
-                "prompt": q.get("prompt", ""),
-
-                "selected_option": selected,
-
-                "correct_answer": correct,
-
-                "is_correct": selected.strip() == correct.strip()
-
-            })
-
-        return {
-
-            "already_attempted": True,
-
-            "completed": True,
-
-            "current_score": attempt.current_score,
-
-            "total_questions": attempt.total_questions,
-
-            "message": "You have already attempted this quiz.",
-
-            "review": review
-
-        }
+        return quiz_delivery.finished_quiz(
+            attempt, generated_quiz.quiz_json,
+            "You have already attempted this quiz.",
+        )
 
     # --------------------------------------------------
     # First Attempt
@@ -21525,7 +21309,7 @@ def get_current_guest_quiz(
     # Return Quiz
     # --------------------------------------------------
 
-    return generated_quiz.quiz_json
+    return quiz_delivery.open_quiz(generated_quiz.quiz_json)
 
 @app.delete("/delete-class-years-exam-module/{id}")
 def delete_class_year_exam_module(
@@ -23128,7 +22912,8 @@ def load_leaderboard(
 
         students[row.student_id]["current_score"] += row.current_score
         students[row.student_id]["total_questions"] += row.total_questions
-        students[row.student_id]["time_taken_seconds"] += row.time_taken_seconds
+        # Quizzes taken in the parent portal had no time before December 2026.
+        students[row.student_id]["time_taken_seconds"] += row.time_taken_seconds or 0
 
         # Keep the earliest attempt for tie-breaking
         if row.started_at < students[row.student_id]["started_at"]:
@@ -23477,31 +23262,10 @@ def get_current_gamified_quiz(
         if attempt.is_completed:
             print("\nStudent has already completed this quiz.")
 
-            questions = generated_quiz.quiz_json.get("questions", [])
-            answers = attempt.answers_json or {}
-
-            review = []
-
-            for index, q in enumerate(questions):
-                selected_option = answers.get(str(index), "")
-                correct_answer = q.get("answer", "")
-
-                review.append({
-                    "question_number": index + 1,
-                    "prompt": q.get("prompt", ""),
-                    "selected_option": selected_option,
-                    "correct_answer": correct_answer,
-                    "is_correct": selected_option.strip() == correct_answer.strip()
-                })
-
-            return {
-                "already_attempted": True,
-                "completed": True,
-                "current_score": attempt.current_score,
-                "total_questions": attempt.total_questions,
-                "message": "You have already attempted this week's quiz.",
-                "review": review
-            }
+            return quiz_delivery.finished_quiz(
+                attempt, generated_quiz.quiz_json,
+                "You have already attempted this week's quiz.",
+            )
 
     # ------------------------------------
     # Create Attempt On First Quiz Access
@@ -23541,8 +23305,7 @@ def get_current_gamified_quiz(
     # Return Quiz JSON
     # ------------------------------------
 
-    return generated_quiz.quiz_json
-
+    return quiz_delivery.open_quiz(generated_quiz.quiz_json)
 
 from datetime import date
 
@@ -131383,142 +131146,6 @@ def calculate_week_number(date_str: str) -> int:
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid date format. Use YYYY-MM-DD")
 
-@app.post("/student/submit-quiz-answer-old")
-def submit_quiz_answer(
-    request: SubmitQuizAnswerRequest,
-    db: Session = Depends(get_db),
-):
-
-    print("\n==============================")
-    print("SUBMIT QUIZ ANSWER")
-    print("==============================")
-
-    print(f"Student ID      : {request.student_id}")
-    print(f"Question Index  : {request.question_index}")
-    print(f"Selected Option : {request.selected_option}")
-
-    # ------------------------------------
-    # Load Student
-    # ------------------------------------
-
-    student = (
-        db.query(Student)
-        .filter(
-            Student.student_id == request.student_id
-        )
-        .first()
-    )
-
-    if not student:
-
-        raise HTTPException(
-            status_code=404,
-            detail="Student not found."
-        )
-
-    print("\nStudent Loaded")
-    print("--------------------------------")
-    print(f"Category   : {student.class_name}")
-    print(f"Year       : {student.student_year}")
-    print(f"Day        : {student.class_day}")
-
-    # ------------------------------------
-    # Load Active Academic Term
-    # ------------------------------------
-
-    term = (
-        db.query(AcademicTerm)
-        .filter(
-            AcademicTerm.center_code == student.center_code,
-            AcademicTerm.is_active == True
-        )
-        .first()
-    )
-
-    if not term:
-
-        raise HTTPException(
-            status_code=404,
-            detail="No active academic term."
-        )
-
-    today = center_today(db, student.center_code)
-
-    current_session = (
-        (today - term.start_date).days // 7
-    ) + 1
-
-    print(f"\nCurrent Session : {current_session}")
-
-    # ------------------------------------
-    # Load Generated Quiz
-    # ------------------------------------
-
-    generated_quiz = (
-        db.query(GeneratedGamifiedQuiz)
-        .filter(
-            GeneratedGamifiedQuiz.center_code == student.center_code,
-            GeneratedGamifiedQuiz.category == student.class_name,
-            GeneratedGamifiedQuiz.class_year == student.student_year,
-            GeneratedGamifiedQuiz.class_day == student.class_day,
-            GeneratedGamifiedQuiz.session == current_session,
-        )
-        .first()
-    )
-
-    if not generated_quiz:
-
-        raise HTTPException(
-            status_code=404,
-            detail="Generated quiz not found."
-        )
-
-    print("\nGenerated Quiz Loaded")
-
-    questions = generated_quiz.quiz_json.get(
-        "questions",
-        []
-    )
-
-    if request.question_index >= len(questions):
-
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid question index."
-        )
-
-    question = questions[
-        request.question_index
-    ]
-
-    print("--------------------------------")
-    print(f"Prompt         : {question['prompt']}")
-    print(f"Correct Answer : {question['answer']}")
-
-    # ------------------------------------
-    # Validate Answer
-    # ------------------------------------
-
-    is_correct = (
-        request.selected_option.strip()
-        ==
-        question["answer"].strip()
-    )
-
-    print(f"Student Answer : {request.selected_option}")
-    print(f"Correct        : {is_correct}")
-
-    return {
-
-        "correct": is_correct,
-
-        "message":
-            "Correct!"
-            if is_correct
-            else "Incorrect.",
-
-    }
-
 @app.post("/parent/gamified-welcome-quote", response_model=GamifiedWelcomeQuoteResponse)
 def get_parent_gamified_welcome_quote(
     request: ParentGamifiedQuizRequest,
@@ -131754,51 +131381,10 @@ def get_parent_current_gamified_quiz(
 
     if attempt and attempt.is_completed:
 
-        questions = generated_quiz.quiz_json.get(
-            "questions",
-            []
+        return quiz_delivery.finished_quiz(
+            attempt, generated_quiz.quiz_json,
+            "You have already attempted this week's quiz.",
         )
-
-        answers = attempt.answers_json or {}
-
-        review = []
-
-        for index, question in enumerate(questions):
-
-            selected_option = answers.get(
-                str(index),
-                ""
-            )
-
-            correct_answer = question.get(
-                "answer",
-                ""
-            )
-
-            review.append(
-                {
-                    "question_number": index + 1,
-                    "prompt": question.get(
-                        "prompt",
-                        ""
-                    ),
-                    "selected_option": selected_option,
-                    "correct_answer": correct_answer,
-                    "is_correct": (
-                        selected_option.strip()
-                        == correct_answer.strip()
-                    ),
-                }
-            )
-
-        return {
-            "already_attempted": True,
-            "completed": True,
-            "current_score": attempt.current_score,
-            "total_questions": attempt.total_questions,
-            "message": "You have already attempted this week's quiz.",
-            "review": review,
-        }
 
     # ------------------------------------
     # Create attempt
@@ -131835,7 +131421,8 @@ def get_parent_current_gamified_quiz(
     # Return quiz
     # ------------------------------------
 
-    return generated_quiz.quiz_json
+    return quiz_delivery.open_quiz(generated_quiz.quiz_json)
+
 @app.post("/parent/submit-quiz-answer")
 def parent_submit_quiz_answer(
     request: ParentGamifiedQuizAnswerRequest,
@@ -131927,28 +131514,6 @@ def parent_submit_quiz_answer(
             detail="Generated quiz not found."
         )
 
-    questions = generated_quiz.quiz_json.get(
-        "questions",
-        []
-    )
-
-    # ------------------------------------
-    # Validate question index
-    # ------------------------------------
-
-    if (
-        request.question_index < 0
-        or request.question_index >= len(questions)
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid question index."
-        )
-
-    # ------------------------------------
-    # Find attempt
-    # ------------------------------------
-
     attempt = (
         db.query(StudentGamifiedQuizAttempt)
         .filter(
@@ -131967,132 +131532,12 @@ def parent_submit_quiz_answer(
             detail="Quiz attempt was not initialized."
         )
 
-    if attempt.is_completed:
-        raise HTTPException(
-            status_code=400,
-            detail="This quiz has already been completed."
-        )
-
-    # ------------------------------------
-    # Validate answer
-    # ------------------------------------
-
-    question = questions[
-        request.question_index
-    ]
-
-    correct_answer = (
-        question.get("answer", "")
-    ).strip()
-
-    selected_option = (
-        request.selected_option or ""
-    ).strip()
-
-    is_correct = (
-        selected_option == correct_answer
+    reply = quiz_delivery.record_answer(
+        attempt, generated_quiz.quiz_json, request.question_index, request.selected_option
     )
-
-    # ------------------------------------
-    # Save answer
-    # ------------------------------------
-
-    answers = attempt.answers_json or {}
-
-    answers[str(request.question_index)] = (
-        selected_option
-    )
-
-    attempt.answers_json = answers
-
-    # ------------------------------------
-    # Update score
-    # ------------------------------------
-
-    if is_correct:
-        attempt.current_score = (
-            attempt.current_score + 1
-        )
-
-    # ------------------------------------
-    # Determine completion
-    # ------------------------------------
-
-    answered_count = len(answers)
-
-    completed = (
-        answered_count >= len(questions)
-    )
-
-    if completed:
-
-        attempt.is_completed = True
-        attempt.completed_at = datetime.utcnow()
-
     db.commit()
-    db.refresh(attempt)
+    return reply
 
-    # ------------------------------------
-    # Return incomplete result
-    # ------------------------------------
-
-    if not completed:
-
-        return {
-            "completed": False,
-            "correct": is_correct,
-            "message": (
-                "Correct!"
-                if is_correct
-                else "Incorrect."
-            ),
-        }
-
-    # ------------------------------------
-    # Build review
-    # ------------------------------------
-
-    review = []
-
-    for index, question in enumerate(questions):
-
-        selected = answers.get(
-            str(index),
-            ""
-        )
-
-        correct = question.get(
-            "answer",
-            ""
-        )
-
-        review.append(
-            {
-                "question_number": index + 1,
-                "prompt": question.get(
-                    "prompt",
-                    ""
-                ),
-                "selected_option": selected,
-                "correct_answer": correct,
-                "is_correct": (
-                    selected.strip()
-                    == correct.strip()
-                ),
-            }
-        )
-
-    # ------------------------------------
-    # Return completed result
-    # ------------------------------------
-
-    return {
-        "completed": True,
-        "correct": is_correct,
-        "current_score": attempt.current_score,
-        "total_questions": attempt.total_questions,
-        "review": review,
-    }
 @app.post("/guest/send-otp")
 def guest_send_otp(
     request: GuestOTPRequest,
@@ -132280,40 +131725,6 @@ def submit_quiz_answer(
 
     print("\nGenerated Quiz Loaded")
 
-    questions = generated_quiz.quiz_json.get(
-        "questions",
-        []
-    )
-
-    if request.question_index >= len(questions):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid question index."
-        )
-
-    question = questions[request.question_index]
-
-    print("--------------------------------")
-    print(f"Prompt         : {question['prompt']}")
-    print(f"Correct Answer : {question['answer']}")
-
-    # ------------------------------------
-    # Validate Answer
-    # ------------------------------------
-
-    is_correct = (
-        request.selected_option.strip()
-        ==
-        question["answer"].strip()
-    )
-
-    print(f"Student Answer : {request.selected_option}")
-    print(f"Correct        : {is_correct}")
-
-    # ------------------------------------
-    # Load Existing Attempt
-    # ------------------------------------
-
     attempt = (
         db.query(StudentGamifiedQuizAttempt)
         .filter(
@@ -132329,122 +131740,12 @@ def submit_quiz_answer(
             detail="Quiz attempt not found. Please fetch the quiz first."
         )
 
-    print("\nExisting Attempt Found")
-    print("--------------------------------")
-    print(f"Attempt ID   : {attempt.id}")
-    print(f"Score        : {attempt.current_score}")
-    print(f"Completed    : {attempt.is_completed}")
-    print(f"Started At   : {attempt.started_at}")
-
-    # ------------------------------------
-    # Prevent Re-Submitting Completed Quiz
-    # ------------------------------------
-
-    if attempt.is_completed:
-        raise HTTPException(
-            status_code=400,
-            detail="This quiz has already been completed."
-        )
-
-    # ------------------------------------
-    # Save Student Answer
-    # ------------------------------------
-
-    answers = attempt.answers_json or {}
-    answers[str(request.question_index)] = request.selected_option
-    attempt.answers_json = answers
-
-    print("\nAnswers JSON")
-    print("--------------------------------")
-    print(attempt.answers_json)
-
-    # ------------------------------------
-    # Recalculate Score
-    # ------------------------------------
-
-    score = 0
-
-    for index, question in enumerate(questions):
-        student_answer = answers.get(str(index))
-
-        if student_answer == question["answer"]:
-            score += 1
-
-    attempt.current_score = score
-
-    print("\nScore Recalculated")
-    print("--------------------------------")
-    print(f"Current Score : {score}")
-
-    # ------------------------------------
-    # Check Completion
-    # ------------------------------------
-
-    answered_questions = len(answers)
-
-    print(f"Answered Questions : {answered_questions}")
-    print(f"Total Questions    : {attempt.total_questions}")
-
-    if answered_questions >= attempt.total_questions:
-
-        attempt.is_completed = True
-
-        attempt.completed_at = datetime.utcnow()
-
-        if attempt.started_at:
-            attempt.time_taken_seconds = int(
-                (attempt.completed_at - attempt.started_at).total_seconds()
-            )
-
-        print("\nQuiz Completed")
-        print(f"Started At         : {attempt.started_at}")
-        print(f"Completed At       : {attempt.completed_at}")
-        print(f"Time Taken Seconds : {attempt.time_taken_seconds}")
-    else:
-        print("\nQuiz Still In Progress")
-
-    # ------------------------------------
-    # Save Changes
-    # ------------------------------------
-
+    reply = quiz_delivery.record_answer(
+        attempt, generated_quiz.quiz_json, request.question_index, request.selected_option
+    )
     db.commit()
-    db.refresh(attempt)
+    return reply
 
-    print("\nSaved Answers In Database")
-    print("--------------------------------")
-    print(attempt.answers_json)
-
-    review = None
-
-    if attempt.is_completed:
-        review = []
-
-        for index, q in enumerate(questions):
-            selected_option = answers.get(str(index), "")
-            correct_answer = q.get("answer", "")
-
-            review.append({
-                "question_number": index + 1,
-                "prompt": q.get("prompt", ""),
-                "selected_option": selected_option,
-                "correct_answer": correct_answer,
-                "is_correct": selected_option.strip() == correct_answer.strip()
-            })
-
-    return {
-        "correct": is_correct,
-        "current_score": attempt.current_score,
-        "answered_questions": answered_questions,
-        "total_questions": attempt.total_questions,
-        "completed": attempt.is_completed,
-        "message": (
-            "Correct!"
-            if is_correct
-            else "Incorrect."
-        ),
-        "review": review
-    }
-    
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8002))
     uvicorn.run(app, host="0.0.0.0", port=port)
