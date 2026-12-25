@@ -449,3 +449,96 @@ def test_a_notification_can_be_changed_and_switched_off(admin, parents, client, 
 def test_an_incomplete_notification_is_refused(admin, client, changes):
     admin.post("/notifications", 400, **notification(**changes))
     assert admin.get("/notifications", center_code="SYD")["notifications"] == []
+
+
+# ---------------------------------------------------------- clearing bookings
+
+
+@pytest.fixture
+def boss(main, people, client, mode):
+    people.add(main.AdminUser(
+        username="boss", password="boss-pw", full_name="Boss", role="SUPER_ADMIN",
+    ))
+    people.commit()
+    return world.staff_login(client, "boss")
+
+
+@pytest.fixture
+def booked(client, main, people, parents, boss):
+    """Amy (Sydney) and Mia (Melbourne) each have an interview and a homework
+    place. Amy's interview was moved once and she has had a reminder."""
+    events = {AMY: set_up_interviews(client), MIA: set_up_interviews(client, "MEL")}
+    for who, event in events.items():
+        booking_id = book(parents[who], event, who)["booking_id"]
+        parents[who].put(
+            f"{INTERVIEWS}/bookings/{booking_id}", center_code=who[:3],
+            start_time="09:20", end_time="09:35",
+        )
+        people.add(main.ParentTeacherInterviewReminderLog(
+            center_code=who[:3], booking_id=booking_id, reminder_type="24_HOURS"))
+        people.add(main.PTIReminderDiagnosticLog(
+            center_code=who[:3], booking_id=booking_id, reminder_type="24_HOURS",
+            execution_id="x", scheduler_pid=1, triggered_at=main.datetime(2027, 2, 9),
+            status="SENT"))
+        people.commit()
+        set_up_homework(client, main, people, who[:3])
+        answer(parents[who], who, homework_slots(parents[who], who)[0]["id"])
+    return events
+
+
+def booking_rows(main, people, code):
+    people.expire_all()
+    return {
+        kind: [people.query(model).filter_by(center_code=code).count() for model in models]
+        for kind, models in main.BOOKING_RECORDS.items()
+    }
+
+
+def test_the_main_admin_clears_one_centres_bookings(main, people, parents, boss, booked):
+    full = {"interviews": [1, 2, 1, 1], "homework": [1]}
+    assert booking_rows(main, people, "SYD") == full
+    assert boss.get("/bookings/count", center_code="SYD") == {"interviews": 1, "homework": 1}
+
+    assert boss.post("/bookings/clear", center_code="SYD", interviews=True, homework=True) == {
+        "interviews": 1, "homework": 1}
+    assert booking_rows(main, people, "SYD") == {"interviews": [0, 0, 0, 0], "homework": [0]}
+    assert booking_rows(main, people, "MEL") == full
+    assert people.query(main.Student).filter_by(student_id=AMY).count() == 1
+
+    # The event, the hours and the homework weeks are still there to book.
+    assert free_times(parents[AMY], booked[AMY][0], AMY) == ["09:00", "09:20", "09:40"]
+    book(parents[AMY], booked[AMY], AMY)
+    nine, _ = homework_slots(parents[AMY], AMY)
+    assert nine["available_places"] == 1
+    answer(parents[AMY], AMY, nine["id"])
+
+
+@pytest.mark.parametrize("kind,other", [("interviews", "homework"), ("homework", "interviews")])
+def test_only_the_chosen_bookings_are_cleared(main, people, boss, booked, kind, other):
+    before = booking_rows(main, people, "SYD")
+    assert boss.post("/bookings/clear", center_code="SYD", **{kind: True}) == {kind: 1}
+    after = booking_rows(main, people, "SYD")
+    assert not any(after[kind]) and after[other] == before[other]
+
+
+def test_clearing_needs_a_choice_and_a_centre(main, people, boss, booked):
+    boss.post("/bookings/clear", 400, center_code="SYD")
+    boss.post("/bookings/clear", 404, center_code="NONE", homework=True)
+    assert booking_rows(main, people, "SYD")["homework"] == [1]
+
+
+def test_only_the_main_admin_clears_bookings(main, people, client, admin, parents, booked):
+    before = booking_rows(main, people, "SYD")
+    visitors = (
+        (admin, 403), (world.staff_login(client, "SYD_teacher"), 401), (parents[AMY], None),
+        (Visitor(client), 401),
+    )
+    for visitor, status in visitors:
+        # The login check refuses a parent first when it is blocking.
+        for method, url, extra in (
+            ("GET", "/bookings/count?center_code=SYD", {}),
+            ("POST", "/bookings/clear", {"json": {"center_code": "SYD", "interviews": True}}),
+        ):
+            response = client.request(method, url, headers=visitor.headers, **extra)
+            assert response.status_code in ((status,) if status else (401, 403)), url
+    assert booking_rows(main, people, "SYD") == before

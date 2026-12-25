@@ -24797,6 +24797,61 @@ def clear_academy_bookings(
             "removed_from_class_list": removed, "kept_in_class_list": kept}
 
 
+# What a cleared booking leaves nothing of. Interview slots are only made by
+# booking them, so none are needed once the bookings are gone.
+BOOKING_RECORDS = {
+    "interviews": (
+        ParentTeacherInterviewBooking, ParentTeacherInterviewSlot,
+        ParentTeacherInterviewReminderLog, PTIReminderDiagnosticLog,
+    ),
+    "homework": (HomeworkSupportStudentResponse,),
+}
+
+
+class ClearBookingsRequest(BaseModel):
+    center_code: str
+    interviews: bool = False
+    homework: bool = False
+
+
+@app.get("/bookings/count")
+def count_bookings(
+    center_code: str, db: Session = Depends(get_db), _admin=Depends(require_super_admin),
+):
+    """How many interview bookings and homework support answers a centre has."""
+    return {
+        kind: db.query(models[0]).filter(models[0].center_code == center_code).count()
+        for kind, models in BOOKING_RECORDS.items()
+    }
+
+
+@app.post("/bookings/clear")
+def clear_bookings(
+    request: ClearBookingsRequest, db: Session = Depends(get_db),
+    admin=Depends(require_super_admin),
+):
+    """Deletes one centre's interview bookings, homework support answers or
+    both, for good. Families are not emailed. Events, teachers' hours,
+    invitations, homework weeks and time slots stay, so families can book again.
+    """
+    chosen = [kind for kind in BOOKING_RECORDS if getattr(request, kind)]
+    if not chosen:
+        raise HTTPException(status_code=400, detail="Choose what to clear.")
+    if not db.query(Center.id).filter(Center.center_code == request.center_code).first():
+        raise HTTPException(status_code=404, detail="This centre was not found.")
+    cleared = {}
+    for kind in chosen:
+        deleted = [
+            db.query(model).filter(model.center_code == request.center_code)
+            .delete(synchronize_session=False)
+            for model in BOOKING_RECORDS[kind]
+        ]
+        cleared[kind] = deleted[0]
+    db.commit()
+    print(f"[BOOKINGS] {admin.username} cleared {cleared} for {request.center_code}")
+    return cleared
+
+
 @app.get("/academy-bookings/classes")
 def list_teaching_classes(
     http_request: Request, center_code: str, db: Session = Depends(get_db),
