@@ -1,8 +1,12 @@
 """Reading the Academy Bookings export. All people here are made up."""
 import io
+import os
+import sys
 from datetime import date, time
 
 import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from academy_bookings import ExportError, read_class_name, read_export
 

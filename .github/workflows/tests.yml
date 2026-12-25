@@ -15,7 +15,7 @@ jobs:
         with:
           python-version: "3.11"
       # Only what the tested modules need, not the whole of requirements.txt.
-      - run: pip install pytest requests fastapi==0.119.0 PyJWT==2.13.0 python-multipart==0.0.9 httpx==0.28.1 SQLAlchemy==2.0.44 boto3==1.45.5 tzdata openai==2.3.0 pytz==2026.2 email-validator==2.3.0
+      - run: pip install pytest requests fastapi==0.119.0 PyJWT==2.13.0 python-multipart==0.0.9 httpx==0.28.1 SQLAlchemy==2.0.44 boto3==1.45.5 tzdata openai==2.3.0 pytz==2026.2 email-validator==2.3.0 openpyxl==3.1.5
       - run: pytest tests -v
 
   # The same app the server runs, against a real PostgreSQL database.
