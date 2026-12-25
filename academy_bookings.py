@@ -17,6 +17,9 @@ from typing import Dict, List, Optional
 COLUMNS = ("Date", "Class", "Status", "Brand", "Student Name", "Parent Email", "Student Grade")
 DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 YEARS = ("Kindergarten",) + tuple(f"Year {n}" for n in range(1, 13))
+PROGRAMS = ("Foundational", "NAPLAN", "OC", "Selective")
+# A class that is taught but has no quizzes or booklets, such as Year 11 maths.
+NO_PROGRAM = "none"
 
 # Why a class is not a weekly teaching class, by words in its name.
 NOT_WEEKLY = (
@@ -24,7 +27,6 @@ NOT_WEEKLY = (
     (r"\bcamp\b|\bholiday\b|\bcrash\b|\bworkshop\b", "Short course"),
     (r"\bmock\b|\bfree\b|\bassessment\b", "Free test or assessment"),
     (r"\brobot|\bcoding\b|\bminecraft\b|\broblox\b|\bgame design\b|\bafter school\b", "Robotics or coding"),
-    (r"\bone[ -]to[ -]one\b|\b1 ?(?:to|:) ?1\b", "One-to-one"),
     (r"^test$", "Test entry"),
 )
 
@@ -129,8 +131,44 @@ def _times(text):
     return (start, end) if start and end and start < end else (None, None)
 
 
-def read_class_name(name: str, brand: str = "") -> dict:
-    """What a class name says. Anything it doesn't say is left empty.
+def year_number(name) -> Optional[int]:
+    """5 for "Year 5" and "Grade 5", and 0 for the first year of school."""
+    text = tidy(name).lower()
+    number = re.search(r"\d+", text)
+    if number:
+        return int(number.group())
+    return 0 if re.search(r"\bkind|\bprep\b", text) else None
+
+
+def year_names(centre_years) -> List[str]:
+    """The years to choose from, called what the centre calls them.
+
+    Students find their booklets in Google Drive by these names, so a centre
+    with "Grade 5" must not be given "Year 5".
+    """
+    own = {year_number(name): name for name in sorted(centre_years, reverse=True)}
+    return [own.get(number, name) for number, name in enumerate(YEARS)]
+
+
+def _program(text, programs) -> str:
+    """The centre's program that a class name means, or empty."""
+    named = {name.strip().lower(): name for name in programs}
+    for words, program in (
+        (r"\bselective\b", "selective"),
+        (r"\boc\b|\bopportunity class\b", "oc"),
+        (r"\bnaplan\b", "naplan"),
+        (r"\bfoundation", "foundational"),
+    ):
+        if re.search(words, text):
+            return named.get(program, "")
+    # Programs that only some centres have, longest name first.
+    return next((named[name] for name in sorted(named, key=len, reverse=True)
+                 if name and re.search(rf"\b{re.escape(name)}\b", text)), "")
+
+
+def read_class_name(name: str, brand: str = "", programs=PROGRAMS, years=YEARS) -> dict:
+    """What a class name says, in the centre's own program and year names.
+    Anything it doesn't say is left empty.
 
     skip_reason is set if it is not a weekly teaching class.
     """
@@ -139,34 +177,26 @@ def read_class_name(name: str, brand: str = "") -> dict:
     if not skip and "robothink" in brand.lower():
         skip = "Robotics or coding"
 
-    years = []
-    if re.search(r"\bkinder", text):
-        years.append("Kindergarten")
-    for group in re.findall(r"\byears? ?(\d{1,2}(?: ?(?:,|&|and) ?\d{1,2}\b)*)", text):
-        for number in re.findall(r"\d+", group):
-            if f"Year {number}" in YEARS and f"Year {number}" not in years:
-                years.append(f"Year {number}")
+    numbers = {0} if re.search(r"\bkind(?:er|y)", text) else set()
+    for group in re.findall(r"\b(?:years?|yrs?|grades?) ?(\d{1,2}(?: ?(?:,|&|and) ?\d{1,2}\b)*)", text):
+        numbers.update(int(number) for number in re.findall(r"\d+", group))
+    if not numbers and re.search(r"\bprep\b", text):
+        numbers = {0}
+    numbers = {number for number in numbers if number < len(years)}
 
-    program = ""
-    if re.search(r"\bselective\b", text):
-        program = "selective"
-    elif re.search(r"\boc\b|\bopportunity class\b", text):
-        program = "oc"
-    elif re.search(r"\bnaplan\b", text):
-        program = "naplan"
-    elif re.search(r"\bfoundation", text):
-        program = "foundational"
-    elif re.search(r"maths? (?:&|and) english|english (?:&|and) maths?", text) and years \
-            and max(YEARS.index(year) for year in years) <= 8:
-        program = "foundational"
-
-    if not skip and not program and (not years or max(YEARS.index(year) for year in years) > 8):
-        skip = "No Gem AI program in the name"
+    program = _program(text, programs)
+    if not program and numbers:
+        if max(numbers) > 8:
+            program = NO_PROGRAM
+        elif re.search(r"maths? (?:&|and) english|english (?:&|and) maths?", text):
+            program = _program("foundational", programs)
+    if not skip and not program and not numbers:
+        skip = "No year or program in the name"
 
     start, end = _times(text)
     return {
         "program": program,
-        "years": years,
+        "years": [years[number] for number in sorted(numbers)],
         "days": [day for day in DAYS if re.search(rf"\b{day.lower()}s?\b", text)],
         "start_time": start,
         "end_time": end,

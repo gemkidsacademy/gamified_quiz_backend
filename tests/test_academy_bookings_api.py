@@ -11,6 +11,7 @@ SELECTIVE = "Year 5 Selective Tuesday 5:00 PM-8:00 PM"
 SATURDAY = "Selective - Year 5 - Saturday - 9:00am to 12:00pm"
 SATURDAY_2 = "Selective - Year 5 - Saturday - 1:00pm to 4:00pm"
 UNCLEAR = "Year 6-Friday 3:30 pm-6:00 pm"
+YEAR_12 = "Year 12 Maths Standard 2: Thursday 6:00 pm-8:00 pm"
 HOMEWORK = "Homework - Saturday - 2:00 PM to 4:00 PM"
 
 
@@ -90,6 +91,8 @@ def test_saving_makes_the_class_lists(upload, main, db):  # noqa: F811
     ))
     assert result == {
         "classes": 3, "students": 3, "joined": 3, "left": 0, "without_login": 2,
+        # Amy's login still has last term's class, and the chatbot follows it.
+        "logins_that_differ": [{"name": "Amy Lee", "login": "oc Year 5 Monday", "class": SELECTIVE}],
         "added_to_class_list": ["selective Year 5 Tuesday"],
     }
     rows = roster(main, db)
@@ -112,6 +115,59 @@ def test_the_next_upload_updates_who_is_in_the_class(upload, main, db):  # noqa:
     rows = roster(main, db)
     assert {name for (_, name), row in rows.items() if row.ended_on is None} == {"Amy", "Cam"}
     assert str(rows[SELECTIVE, "Ben"].ended_on) == "2026-12-19"
+
+
+def test_a_login_is_right_if_it_names_one_of_the_classes(upload, main, db):  # noqa: F811
+    db.query(main.Student).filter_by(student_id="SYD_oc").update({
+        "name": "Amy", "parent_email": "p@example.com", "class_name": "OC, Selective", "class_day": "Saturday"})
+    db.commit()
+    assert upload(excel(booking(SELECTIVE, "Amy"), booking(SATURDAY, "Amy")))["logins_that_differ"] == []
+
+
+def test_a_class_without_a_program_has_a_list_but_no_quizzes(send, upload, main, db):  # noqa: F811
+    before = class_list(main, db)
+    contents = excel(booking(YEAR_12, "Ben", grade="Year 12"))
+    assert send("preview", contents).json()["classes"][0]["program"] == "none"
+    assert upload(contents)["classes"] == 1
+    assert (YEAR_12, "Ben") in roster(main, db)
+    assert class_list(main, db) == before
+    assert send("preview", contents).json()["classes"][0]["program"] == "none"
+
+
+def test_the_centres_own_year_names_are_used(send, main, db):  # noqa: F811
+    db.add(main.ClassYearExamModule(center_code="SYD", class_name="selective", year_name="Grade 5"))
+    db.commit()
+    body = send("preview", excel(booking(SELECTIVE, "Amy"))).json()
+    assert body["classes"][0]["years"] == ["Grade 5"] and "Year 5" not in body["years"]
+
+
+def test_clearing_undoes_the_uploads_and_nothing_else(upload, client, main, db, term):  # noqa: F811
+    before = class_list(main, db)
+    upload(excel(booking(SELECTIVE, "Amy"), booking(SATURDAY, "Ben")))
+    upload(excel(booking(SELECTIVE, "Amy"), booking("OC - Year 4 - Sunday - 9 am to 11 am", "Cam")))
+    db.add(main.SessionTopic(center_code="SYD", term_id=term.id, term_name="Term 1", category="oc",
+                             class_year="Year 4", class_day="Sunday", session=1, topic="Sums"))
+    db.add(main.TeachingClass(center_code="MEL", source_name="x", is_weekly=False))
+    db.commit()
+    students = db.query(main.Student).count()
+
+    def clear(*who):
+        return client.post("/academy-bookings/clear", json={"center_code": "SYD"},
+                           headers={"Authorization": f"Bearer {main.issue_token(*who, 'x')}"})
+
+    assert clear("teacher", "syd").status_code == 401
+    assert clear("admin", "mel").status_code == 403
+    assert roster(main, db)
+    assert clear("admin", "syd").json() == {
+        "classes": 3, "enrolments": 3, "removed_from_class_list": 1,
+        "kept_in_class_list": ["oc Year 4 Sunday"],
+    }
+    assert not roster(main, db)
+    # A class with topics stays, and so do the classes added by hand.
+    assert class_list(main, db) == before | {("oc", "Year 4", "Sunday")}
+    assert db.query(main.Student).count() == students
+    assert [c.center_code for c in db.query(main.TeachingClass)] == ["MEL"]
+    assert upload(excel(booking(SELECTIVE, "Amy")))["joined"] == 1
 
 
 def test_an_answer_is_remembered(send, upload, main, db):  # noqa: F811

@@ -3753,11 +3753,14 @@ class TeachingClass(Base):
     center_code = Column(String, nullable=False, index=True)
     source_name = Column(String, nullable=False)
     is_weekly = Column(Boolean, nullable=False)
+    # Empty for a class without quizzes or booklets.
     category = Column(String, nullable=True)
     class_years = Column(JSONB, nullable=False, default=list)
     class_days = Column(JSONB, nullable=False, default=list)
     start_time = Column(Time, nullable=True)
     end_time = Column(Time, nullable=True)
+    # The ClassConfiguration ids this class added, so clearing can undo them.
+    added_rows = Column(JSONB, nullable=False, default=list)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
@@ -24470,6 +24473,34 @@ def centre_programs(db: Session, center_code: str) -> List[str]:
     return sorted({name for (name,) in rows})
 
 
+def centre_years(db: Session, center_code: str) -> List[str]:
+    rows = db.query(ClassYearExamModule.year_name).filter(ClassYearExamModule.center_code == center_code)
+    return academy_bookings.year_names({name for (name,) in rows if name})
+
+
+def logins_that_differ(db: Session, classes_of: dict) -> List[dict]:
+    """Students whose Gem AI login names another program, year or day than all
+    of their classes. Their chatbot booklets and quizzes follow the login.
+
+    classes_of is {student_id: [TeachingClass]}.
+    """
+    differ = []
+    for student in db.query(Student).filter(Student.student_id.in_(list(classes_of))).order_by(Student.name):
+        programs = [p.strip().lower() for p in (student.class_name or "").split(",")]
+        year, day = (student.student_year or "").strip(), (student.class_day or "").strip()
+        rows = [row for row in classes_of[student.student_id] if row.category]
+        if rows and not any(
+            row.category.strip().lower() in programs and year in row.class_years
+            and (not day or day in row.class_days) for row in rows
+        ):
+            differ.append({
+                "name": student.name,
+                "login": " ".join(part for part in (student.class_name, year, day) if part),
+                "class": rows[0].source_name,
+            })
+    return differ
+
+
 def gem_ai_student_finder(db: Session, center_code: str):
     """Finds the Gem AI login of a student in the export: the same name and
     parent email, or else the only student of the centre with that name."""
@@ -24512,21 +24543,21 @@ async def preview_academy_bookings(
     academy_bookings_term(db, center_code, term_id)
     export = await read_academy_bookings(file)
     programs = centre_programs(db, center_code)
-    program_named = {name.strip().lower(): name for name in programs}
+    years = centre_years(db, center_code)
     known = {row.source_name: row for row in
              db.query(TeachingClass).filter(TeachingClass.center_code == center_code)}
 
     classes = []
     for name, found in export.items():
-        read = academy_bookings.read_class_name(name, found["brand"])
+        read = academy_bookings.read_class_name(name, found["brand"], programs, years)
         saved = known.get(name)
         if saved:
-            answer = dict(weekly=saved.is_weekly, program=saved.category or "",
+            answer = dict(weekly=saved.is_weekly,
+                          program=saved.category or (academy_bookings.NO_PROGRAM if saved.is_weekly else ""),
                           years=saved.class_years, days=saved.class_days)
         else:
             answer = dict(weekly=not read["skip_reason"],
-                          program=program_named.get(read["program"], ""),
-                          years=read["years"], days=read["days"])
+                          program=read["program"], years=read["years"], days=read["days"])
         start, end = read["start_time"], read["end_time"]
         classes.append({
             "name": name,
@@ -24544,7 +24575,7 @@ async def preview_academy_bookings(
     return {
         "classes": classes,
         "programs": programs,
-        "years": list(academy_bookings.YEARS),
+        "years": years,
         "days": list(academy_bookings.DAYS),
         "enrolled_now": len(enrolled),
         "leaving": len(set(enrolled) - in_export),
@@ -24583,13 +24614,14 @@ async def save_academy_bookings(
         raise HTTPException(status_code=400, detail="The classes could not be read. Please try again.")
 
     programs = centre_programs(db, center_code)
+    years = centre_years(db, center_code)
     for name in export:
         answer = answers.get(name)
         if not answer:
             raise HTTPException(status_code=400, detail=f"Please check the class \"{name}\" first.")
         if answer.weekly and not (
-            answer.program in programs
-            and answer.years and set(answer.years) <= set(academy_bookings.YEARS)
+            answer.program in (*programs, academy_bookings.NO_PROGRAM)
+            and answer.years and set(answer.years) <= set(years)
             and answer.days and set(answer.days) <= set(academy_bookings.DAYS)
         ):
             raise HTTPException(
@@ -24607,16 +24639,18 @@ async def save_academy_bookings(
     ).filter(ClassConfiguration.center_code == center_code, ClassConfiguration.term_id == term.id)}
 
     joined, added, staying, no_login = 0, [], set(), set()
+    classes_of = defaultdict(list)
     for name, found in export.items():
         answer = answers[name]
         row = known.get(name)
         if not row:
-            row = TeachingClass(center_code=center_code, source_name=name)
+            row = TeachingClass(center_code=center_code, source_name=name, added_rows=[])
             db.add(row)
         read = academy_bookings.read_class_name(name, found["brand"])
         row.is_weekly = answer.weekly
-        row.category = answer.program if answer.weekly else None
-        row.class_years = [y for y in academy_bookings.YEARS if y in answer.years] if answer.weekly else []
+        has_program = answer.weekly and answer.program != academy_bookings.NO_PROGRAM
+        row.category = answer.program if has_program else None
+        row.class_years = [y for y in years if y in answer.years] if answer.weekly else []
         row.class_days = [d for d in academy_bookings.DAYS if d in answer.days] if answer.weekly else []
         row.start_time, row.end_time = read["start_time"], read["end_time"]
         if not answer.weekly:
@@ -24635,17 +24669,24 @@ async def save_academy_bookings(
                 joined += 1
             enrolment.grade = student["grade"]
             enrolment.student_id = find_student(key)
-            if not enrolment.student_id:
+            if enrolment.student_id:
+                classes_of[enrolment.student_id].append(row)
+            else:
                 no_login.add(key)
+        if not row.category:
+            continue
         for year in row.class_years:
             for day in row.class_days:
                 if (row.category, year, day) not in listed:
                     listed.add((row.category, year, day))
                     added.append(f"{row.category} {year} {day}")
-                    db.add(ClassConfiguration(
+                    new = ClassConfiguration(
                         center_code=center_code, term_id=term.id, term_name=term.term_name,
                         category=row.category, class_year=year, class_day=day,
-                    ))
+                    )
+                    db.add(new)
+                    db.flush()
+                    row.added_rows = [*row.added_rows, new.id]
 
     left = [row for key, row in enrolled.items() if key not in staying]
     for row in left:
@@ -24658,7 +24699,43 @@ async def save_academy_bookings(
         "left": len(left),
         "added_to_class_list": sorted(added),
         "without_login": len(no_login),
+        "logins_that_differ": logins_that_differ(db, classes_of),
     }
+
+
+@app.post("/academy-bookings/clear")
+def clear_academy_bookings(
+    request: CenterCodeRequest, http_request: Request, db: Session = Depends(get_db),
+):
+    """Deletes everything the centre's uploads made, to start again.
+
+    A class stays in the term's class list if it has topics or quizzes by now.
+    Students, their logins and classes added by hand are not touched.
+    """
+    center_code = request.center_code
+    require_centre_admin(http_request, db, center_code)
+    db.query(Center.id).filter(Center.center_code == center_code).with_for_update().first()
+    rows = db.query(TeachingClass).filter(TeachingClass.center_code == center_code)
+    added = {row_id for row in rows for row_id in row.added_rows}
+    students = db.query(ClassEnrolment).filter(
+        ClassEnrolment.center_code == center_code).delete(synchronize_session=False)
+    classes = rows.delete(synchronize_session=False)
+
+    removed, kept = 0, []
+    for item in db.query(ClassConfiguration).filter(
+        ClassConfiguration.id.in_(added), ClassConfiguration.center_code == center_code,
+    ).order_by(ClassConfiguration.id):
+        same_class = dict(center_code=center_code, term_id=item.term_id, category=item.category,
+                          class_year=item.class_year, class_day=item.class_day)
+        if any(db.query(model.id).filter_by(**same_class).first()
+               for model in (SessionTopic, GeneratedGamifiedQuiz)):
+            kept.append(f"{item.category} {item.class_year} {item.class_day}")
+        else:
+            db.delete(item)
+            removed += 1
+    db.commit()
+    return {"classes": classes, "enrolments": students,
+            "removed_from_class_list": removed, "kept_in_class_list": kept}
 
 
 @app.get("/academy-bookings/classes")

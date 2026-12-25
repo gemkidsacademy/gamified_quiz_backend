@@ -8,7 +8,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from academy_bookings import ExportError, read_class_name, read_export
+from academy_bookings import ExportError, read_class_name, read_export, year_names
 
 HEADER = ("Date", "Class", "Status", "Brand", "Student Name", "Parent Name", "Parent Email",
           "Parent Mobile", "Student DOB", "Student Grade", "Student Medical")
@@ -31,12 +31,17 @@ def excel(*rows, header=HEADER):
 
 
 @pytest.mark.parametrize("name, program, years, days, start, end", [
-    ("Kindergarten-Monday: Maths & English 6:00-8:00 PM", "foundational", ["Kindergarten"], ["Monday"], time(18), time(20)),
-    ("Year 6- Tuesday-Foundational Maths & English 3:30 pm-06:00 pm", "foundational", ["Year 6"], ["Tuesday"], time(15, 30), time(18)),
-    ("Year 1,2 - Foundational - Maths - Monday & Friday - 3:15pm to 5.45pm", "foundational", ["Year 1", "Year 2"], ["Monday", "Friday"], time(15, 15), time(17, 45)),
-    ("Year 5 Selective Tuesday 5:00 PM-8:00 PM", "selective", ["Year 5"], ["Tuesday"], time(17), time(20)),
-    ("OC - Friday - 3:30pm to 6.00pm", "oc", [], ["Friday"], time(15, 30), time(18)),
-    ("NAPLAN - Year 3 - Sunday 11-1 pm", "naplan", ["Year 3"], ["Sunday"], time(11), time(13)),
+    ("Kindergarten-Monday: Maths & English 6:00-8:00 PM", "Foundational", ["Kindergarten"], ["Monday"], time(18), time(20)),
+    ("Year 6- Tuesday-Foundational Maths & English 3:30 pm-06:00 pm", "Foundational", ["Year 6"], ["Tuesday"], time(15, 30), time(18)),
+    ("Year 1,2 - Foundational - Maths - Monday & Friday - 3:15pm to 5.45pm", "Foundational", ["Year 1", "Year 2"], ["Monday", "Friday"], time(15, 15), time(17, 45)),
+    ("Year 5 Selective Tuesday 5:00 PM-8:00 PM", "Selective", ["Year 5"], ["Tuesday"], time(17), time(20)),
+    ("OC - Friday - 3:30pm to 6.00pm", "OC", [], ["Friday"], time(15, 30), time(18)),
+    ("NAPLAN - Year 3 - Sunday 11-1 pm", "NAPLAN", ["Year 3"], ["Sunday"], time(11), time(13)),
+    ("Year 4 ( 1 to 1) - Foundational - Wednesday - 7:00pm to 8:00pm", "Foundational", ["Year 4"], ["Wednesday"], time(19), time(20)),
+    ("Year 1 one-to-one Foundation Class 6:00-7:00 pm", "Foundational", ["Year 1"], [], time(18), time(19)),
+    # Taught, but without quizzes or booklets.
+    ("1 to 1 Year 9 English: 04:00 pm-05:30 pm", "none", ["Year 9"], [], time(16), time(17, 30)),
+    ("Year 12 Maths Standard 2: Thursday 6:00 pm-8:00 pm", "none", ["Year 12"], ["Thursday"], time(18), time(20)),
     # The name says no program, so the admin is asked.
     ("Year 6-Friday 3:30 pm-6:00 pm", "", ["Year 6"], ["Friday"], time(15, 30), time(18)),
 ])
@@ -52,14 +57,24 @@ def test_a_class_name_is_read(name, program, years, days, start, end):
     ("Year 6 Selective Crash Course", "Short course"),
     ("Selective Test - Boot Camp - 14/04/2025 to 16/04/2025", "Short course"),
     ("Free Mock Test - OC", "Free test or assessment"),
-    ("Year 4 ( 1 to 1) - Foundational - Wednesday - 7:00pm to 8:00pm", "One-to-one"),
-    ("Year 1 one-to-one Foundation Class 6:00-7:00 pm", "One-to-one"),
     ("Game Design-Friday- 6:00-7:15 PM", "Robotics or coding"),
-    ("Year 12 Maths Advance: 6:30 pm-8:30 pm", "No Gem AI program in the name"),
+    ("Abacus Monday", "No year or program in the name"),
+    ("PreK-Monday: Maths & English 7:00-8:00 PM", "No year or program in the name"),
     ("TEST", "Test entry"),
 ])
 def test_a_class_that_is_not_a_weekly_class_says_why(name, reason):
     assert read_class_name(name)["skip_reason"] == reason
+
+
+def test_a_centre_keeps_its_own_program_and_year_names():
+    """The chatbot finds booklets by these names."""
+    years = year_names({"Grade 5", "Grade 3", "Prep"})
+    assert years[:6] == ["Prep", "Year 1", "Year 2", "Grade 3", "Year 4", "Grade 5"]
+    read = read_class_name("Grade 5 STAAR Monday 5-6 pm", programs=["foundational ", "STAAR"], years=years)
+    assert (read["program"], read["years"]) == ("STAAR", ["Grade 5"])
+    read = read_class_name("Kindergarten Foundation Monday", programs=["foundational "], years=years)
+    assert (read["program"], read["years"]) == ("foundational ", ["Prep"])
+    assert read_class_name("OC - Year 3 - Monday", programs=["Selective"])["program"] == ""
 
 
 def test_the_brand_tells_a_robotics_class():
