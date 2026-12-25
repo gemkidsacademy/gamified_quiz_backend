@@ -5,7 +5,8 @@ auth.py checks that a request carries a valid login. This checks that the
 login may have what the request asks for:
 
 * Students, parents and guests may only use the endpoints in FAMILY_ENDPOINTS,
-  and only for themselves, their own children and their own centre.
+  and only for themselves, their own children and their own centre. A student
+  marked inactive has nothing to open, even with a login from before.
 * Admins and teachers may only use their own centre and its students.
 * Super admins may use everything.
 
@@ -358,7 +359,9 @@ def create_access_check(open_session: Callable, models: dict):
 
         Student = models["Student"]
         mine = Student.parent_email if kind == PARENT else Student.student_id
-        children = db.query(Student).filter(func.lower(mine) == me).all()
+        children = db.query(Student).filter(func.lower(mine) == me, Student.is_active.is_(True)).all()
+        if not children:
+            raise NotAllowed("no active student")
 
         asked_for = list(_named(fields, STUDENT_KEYS))
         asked_for += behind(db, STUDENT_BEHIND, endpoint, fields, "student_id")

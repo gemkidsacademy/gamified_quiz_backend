@@ -89,6 +89,15 @@ def test_a_student_opens_their_own_sitting_only(enforce, main, people, client, u
     assert response.status_code != REFUSED
 
 
+def test_a_login_from_before_the_student_left_opens_nothing(
+    enforce, main, people, amy, amys_parent,
+):
+    people.query(main.Student).filter_by(student_id=AMY).update({"is_active": False})
+    people.commit()
+    amy.get("/api/student/exam-access", REFUSED, student_id=AMY)
+    amys_parent.get("/notifications", REFUSED, center_code="SYD")
+
+
 def test_families_cannot_use_staff_pages(enforce, amy, amys_parent):
     for family in (amy, amys_parent):
         family.get(

@@ -426,6 +426,10 @@ print("=============================================\n")
 otp_store = {}
 user_vectorstores_initialized = {} 
 
+# Said to a student marked inactive, and to a parent whose children all are.
+NO_LONGER_ACTIVE = "This account is no longer active. Please contact your centre."
+
+
 def get_db():
     db = SessionLocal()
     try:
@@ -472,7 +476,8 @@ def family_students(http_request: Request, db: Session) -> Optional[set]:
     own = Student.parent_email if claims["kind"] == "parent" else Student.student_id
     return {
         student_id for (student_id,) in
-        db.query(Student.student_id).filter(func.lower(own) == claims["sub"].strip().lower())
+        db.query(Student.student_id).filter(
+            func.lower(own) == claims["sub"].strip().lower(), Student.is_active.is_(True))
     }
 
 
@@ -25533,6 +25538,9 @@ def student_login(
             status_code=401,
             detail="Invalid Username or Password"
         )
+
+    if not student.is_active:
+        raise HTTPException(status_code=401, detail=NO_LONGER_ACTIVE)
 
     return {
         "message": "Login successful",
@@ -130961,6 +130969,7 @@ def send_otp_endpoint(
         student = (
             db.query(Student)
             .filter(Student.parent_email == email)
+            .order_by(Student.is_active.desc())
             .first()
         )
 
@@ -130969,6 +130978,9 @@ def send_otp_endpoint(
                 status_code=404,
                 detail="Email not registered"
             )
+
+        if not student.is_active:
+            raise HTTPException(status_code=404, detail=NO_LONGER_ACTIVE)
 
     # --------------------------------------------------
     # Generate OTP
@@ -131286,6 +131298,7 @@ def verify_otp(request: OTPVerify, db: Session = Depends(get_db)):
     student = (
         db.query(Student)
         .filter(Student.parent_email == email)
+        .order_by(Student.is_active.desc())
         .first()
     )
 
@@ -131294,6 +131307,9 @@ def verify_otp(request: OTPVerify, db: Session = Depends(get_db)):
             status_code=404,
             detail="Email not registered"
         )
+
+    if not student.is_active:
+        raise HTTPException(status_code=404, detail=NO_LONGER_ACTIVE)
 
     otp_store.pop(email, None)
 
