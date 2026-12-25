@@ -25548,6 +25548,10 @@ def update_center(
         }
     }
 
+# When a new centre's quiz scheduler runs, in the centre's own time zone.
+NEW_CENTER_QUIZ_TIME = datetime_time(18, 0)
+
+
 @app.post("/centers/add-center", dependencies=[Depends(require_super_admin)])
 def add_center(
     payload: AddCenterRequest,
@@ -25589,6 +25593,20 @@ def add_center(
     )
 
     db.add(new_center)
+
+    # Weekly quizzes start by themselves. An admin can change the time or
+    # switch them off. Settings left from an earlier centre with this code stay.
+    if not (
+        db.query(SchedulerConfiguration)
+        .filter(SchedulerConfiguration.center_code == payload.center_code)
+        .first()
+    ):
+        db.add(SchedulerConfiguration(
+            center_code=payload.center_code,
+            scheduler_enabled=True,
+            run_time=NEW_CENTER_QUIZ_TIME,
+            timezone=payload.time_zone,
+        ))
 
     db.commit()
 

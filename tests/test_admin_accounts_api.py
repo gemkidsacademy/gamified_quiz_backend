@@ -113,6 +113,30 @@ def test_super_admin_manages_teachers_and_centres(client, people):  # noqa: F811
     assert client.delete("/centers/delete-center/NEW", headers=boss).status_code == 200
 
 
+def test_a_new_centre_starts_with_the_quiz_scheduler_on(client, main, db, people):  # noqa: F811
+    boss = login(client, "boss")
+    before = db.query(main.SchedulerConfiguration).count()
+
+    def settings():
+        body = client.post(
+            "/scheduler/configuration/load", json={"center_code": "NEW"}, headers=boss).json()
+        return body["configuration"]
+
+    dallas = {**CENTRE, "time_zone": "America/Chicago"}
+    assert client.post("/centers/add-center", json=dallas, headers=boss).status_code == 200
+    on = settings()
+    assert (on["scheduler_enabled"], on["run_time"], on["timezone"]) == (True, "18:00", "America/Chicago")
+    assert db.query(main.SchedulerConfiguration).count() == before + 1  # other centres are untouched
+
+    # A centre added again keeps what its admin chose.
+    client.post("/scheduler/configuration", headers=boss, json={
+        "center_code": "NEW", "scheduler_enabled": False, "run_time": "09:30", "timezone": ""})
+    assert client.delete("/centers/delete-center/NEW", headers=boss).status_code == 200
+    assert client.post("/centers/add-center", json=dallas, headers=boss).status_code == 200
+    again = settings()
+    assert (again["scheduler_enabled"], again["run_time"]) == (False, "09:30")
+
+
 def test_deleting_an_admin_ends_their_login(client, main, db, people):  # noqa: F811
     boss = login(client, "boss")
     db.query(main.AdminUser).filter_by(username="boss").delete()
