@@ -1,5 +1,5 @@
 # main.py (new feature branch)
-from fastapi import FastAPI, HTTPException, Depends, Response, Query, Path, File, UploadFile, Body, Request    
+from fastapi import FastAPI, HTTPException, Depends, Response, Query, Path, File, UploadFile, Body, Form, Request    
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from passlib.context import CryptContext     
@@ -13,6 +13,7 @@ import threading
 import html
 
 import quiz_dates
+import academy_bookings
 from session_topics import TopicsFileError, read_topics
 import quiz_delivery
 import quiz_generator
@@ -3735,6 +3736,48 @@ class ClassConfiguration(Base):
         default=datetime.utcnow,
         onupdate=datetime.utcnow
     )
+
+class TeachingClass(Base):
+    """A class in a centre's Academy Bookings, and what its name means here.
+
+    Two classes of the same program, year and day stay apart. Classes that are
+    not weekly teaching classes are kept too, so nobody is asked about them
+    again, but their students are not.
+    """
+    __tablename__ = "teaching_classes"
+    __table_args__ = (
+        UniqueConstraint("center_code", "source_name", name="uq_teaching_class"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    center_code = Column(String, nullable=False, index=True)
+    source_name = Column(String, nullable=False)
+    is_weekly = Column(Boolean, nullable=False)
+    category = Column(String, nullable=True)
+    class_years = Column(JSONB, nullable=False, default=list)
+    class_days = Column(JSONB, nullable=False, default=list)
+    start_time = Column(Time, nullable=True)
+    end_time = Column(Time, nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class ClassEnrolment(Base):
+    """A student in a teaching class. ended_on is set when they leave, so the
+    class's history stays."""
+    __tablename__ = "class_enrolments"
+
+    id = Column(Integer, primary_key=True, index=True)
+    class_id = Column(Integer, ForeignKey("teaching_classes.id"), nullable=False, index=True)
+    center_code = Column(String, nullable=False, index=True)
+    student_name = Column(String, nullable=False)
+    parent_email = Column(String, nullable=False)
+    grade = Column(String, nullable=True)
+    booked_on = Column(Date, nullable=True)
+    # Student.student_id, empty until the student has a Gem AI login.
+    student_id = Column(String, nullable=True, index=True)
+    started_on = Column(Date, nullable=False)
+    ended_on = Column(Date, nullable=True)
+
 
 class CreateClassConfigurationRequest(BaseModel):
     center_code: str
@@ -24385,6 +24428,262 @@ def delete_class_configuration(
     return {
         "message": "Class configuration deleted successfully."
     }
+
+
+ACADEMY_BOOKINGS_MAX_BYTES = 5 * 1024 * 1024
+
+
+def require_centre_admin(http_request: Request, db: Session, center_code: str):
+    """Only a signed-in admin of this centre, or a super admin, may continue,
+    whatever AUTH_MODE is."""
+    claims = request_claims(http_request) or {}
+    admin = None
+    if claims.get("kind") == "admin":
+        admin = db.query(AdminUser).filter(AdminUser.username == claims["sub"]).first()
+    if not admin:
+        raise HTTPException(status_code=401, detail="Please sign in again")
+    if admin.role != "SUPER_ADMIN" and admin.center_code != center_code:
+        raise HTTPException(status_code=403, detail="This belongs to another centre")
+
+
+async def read_academy_bookings(file: UploadFile) -> dict:
+    contents = await file.read(ACADEMY_BOOKINGS_MAX_BYTES + 1)
+    if len(contents) > ACADEMY_BOOKINGS_MAX_BYTES:
+        raise HTTPException(status_code=400, detail="This file is too big to be the enrolments export.")
+    try:
+        return academy_bookings.read_export(contents)
+    except academy_bookings.ExportError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+def academy_bookings_term(db: Session, center_code: str, term_id: int) -> "AcademicTerm":
+    term = db.query(AcademicTerm).filter(
+        AcademicTerm.id == term_id, AcademicTerm.center_code == center_code,
+    ).first()
+    if not term:
+        raise HTTPException(status_code=404, detail="Selected academic term not found.")
+    return term
+
+
+def centre_programs(db: Session, center_code: str) -> List[str]:
+    rows = db.query(Class.class_name).filter(Class.center_code == center_code)
+    return sorted({name for (name,) in rows})
+
+
+def gem_ai_student_finder(db: Session, center_code: str):
+    """Finds the Gem AI login of a student in the export: the same name and
+    parent email, or else the only student of the centre with that name."""
+    by_both, by_name = {}, defaultdict(set)
+    rows = db.query(Student.student_id, Student.name, Student.parent_email).filter(
+        Student.center_code == center_code, Student.is_active.is_(True))
+    for student_id, name, email in rows:
+        key = academy_bookings.person_key(name)
+        by_both[key, (email or "").strip().lower()] = student_id
+        by_name[key].add(student_id)
+
+    def find(key):
+        same_name = by_name.get(key[0], ())
+        return by_both.get(key) or (next(iter(same_name)) if len(same_name) == 1 else None)
+
+    return find
+
+
+def current_enrolments(db: Session, center_code: str) -> dict:
+    """The centre's current enrolments, by (class name, (student, parent email))."""
+    rows = db.query(ClassEnrolment, TeachingClass.source_name).join(
+        TeachingClass, TeachingClass.id == ClassEnrolment.class_id,
+    ).filter(ClassEnrolment.center_code == center_code, ClassEnrolment.ended_on.is_(None))
+    return {
+        (name, (academy_bookings.person_key(row.student_name), row.parent_email)): row
+        for row, name in rows
+    }
+
+
+@app.post("/academy-bookings/preview")
+async def preview_academy_bookings(
+    http_request: Request,
+    center_code: str = Form(...),
+    term_id: int = Form(...),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    """What the export would change. Nothing is saved."""
+    require_centre_admin(http_request, db, center_code)
+    academy_bookings_term(db, center_code, term_id)
+    export = await read_academy_bookings(file)
+    programs = centre_programs(db, center_code)
+    program_named = {name.strip().lower(): name for name in programs}
+    known = {row.source_name: row for row in
+             db.query(TeachingClass).filter(TeachingClass.center_code == center_code)}
+
+    classes = []
+    for name, found in export.items():
+        read = academy_bookings.read_class_name(name, found["brand"])
+        saved = known.get(name)
+        if saved:
+            answer = dict(weekly=saved.is_weekly, program=saved.category or "",
+                          years=saved.class_years, days=saved.class_days)
+        else:
+            answer = dict(weekly=not read["skip_reason"],
+                          program=program_named.get(read["program"], ""),
+                          years=read["years"], days=read["days"])
+        start, end = read["start_time"], read["end_time"]
+        classes.append({
+            "name": name,
+            **answer,
+            "skip_reason": read["skip_reason"],
+            "time": f"{start:%H:%M} to {end:%H:%M}" if start else "",
+            "students": len(found["students"]),
+            "grades": academy_bookings.usual_grades(found["students"]),
+            "checked_before": bool(saved),
+        })
+    classes.sort(key=lambda item: (not item["weekly"], item["name"].lower()))
+
+    enrolled = current_enrolments(db, center_code)
+    in_export = {(name, key) for name, found in export.items() for key in found["students"]}
+    return {
+        "classes": classes,
+        "programs": programs,
+        "years": list(academy_bookings.YEARS),
+        "days": list(academy_bookings.DAYS),
+        "enrolled_now": len(enrolled),
+        "leaving": len(set(enrolled) - in_export),
+    }
+
+
+class AcademyBookingsClass(BaseModel):
+    name: str
+    weekly: bool
+    program: str = ""
+    years: List[str] = []
+    days: List[str] = []
+
+
+@app.post("/academy-bookings/save")
+async def save_academy_bookings(
+    http_request: Request,
+    center_code: str = Form(...),
+    term_id: int = Form(...),
+    classes: str = Form(...),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    """Saves the reviewed classes and who is in them, all or nothing.
+
+    Students no longer in the export have left. Classes the term's class list
+    doesn't have yet are added to it; none is removed, because that would also
+    delete its topics and quizzes.
+    """
+    require_centre_admin(http_request, db, center_code)
+    term = academy_bookings_term(db, center_code, term_id)
+    export = await read_academy_bookings(file)
+    try:
+        answers = {item["name"]: AcademyBookingsClass(**item) for item in json.loads(classes)}
+    except (ValueError, TypeError, KeyError):
+        raise HTTPException(status_code=400, detail="The classes could not be read. Please try again.")
+
+    programs = centre_programs(db, center_code)
+    for name in export:
+        answer = answers.get(name)
+        if not answer:
+            raise HTTPException(status_code=400, detail=f"Please check the class \"{name}\" first.")
+        if answer.weekly and not (
+            answer.program in programs
+            and answer.years and set(answer.years) <= set(academy_bookings.YEARS)
+            and answer.days and set(answer.days) <= set(academy_bookings.DAYS)
+        ):
+            raise HTTPException(
+                status_code=400, detail=f"Please choose a program, year and day for \"{name}\".")
+
+    # Two people saving at once wait for each other.
+    db.query(Center.id).filter(Center.center_code == center_code).with_for_update().first()
+    today = center_today(db, center_code)
+    known = {row.source_name: row for row in
+             db.query(TeachingClass).filter(TeachingClass.center_code == center_code)}
+    enrolled = current_enrolments(db, center_code)
+    find_student = gem_ai_student_finder(db, center_code)
+    listed = {tuple(row) for row in db.query(
+        ClassConfiguration.category, ClassConfiguration.class_year, ClassConfiguration.class_day,
+    ).filter(ClassConfiguration.center_code == center_code, ClassConfiguration.term_id == term.id)}
+
+    joined, added, staying, no_login = 0, [], set(), set()
+    for name, found in export.items():
+        answer = answers[name]
+        row = known.get(name)
+        if not row:
+            row = TeachingClass(center_code=center_code, source_name=name)
+            db.add(row)
+        read = academy_bookings.read_class_name(name, found["brand"])
+        row.is_weekly = answer.weekly
+        row.category = answer.program if answer.weekly else None
+        row.class_years = [y for y in academy_bookings.YEARS if y in answer.years] if answer.weekly else []
+        row.class_days = [d for d in academy_bookings.DAYS if d in answer.days] if answer.weekly else []
+        row.start_time, row.end_time = read["start_time"], read["end_time"]
+        if not answer.weekly:
+            continue
+        db.flush()
+        for key, student in found["students"].items():
+            staying.add((name, key))
+            enrolment = enrolled.get((name, key))
+            if not enrolment:
+                enrolment = ClassEnrolment(
+                    class_id=row.id, center_code=center_code, student_name=student["name"],
+                    parent_email=student["parent_email"], booked_on=student["booked_on"],
+                    started_on=today,
+                )
+                db.add(enrolment)
+                joined += 1
+            enrolment.grade = student["grade"]
+            enrolment.student_id = find_student(key)
+            if not enrolment.student_id:
+                no_login.add(key)
+        for year in row.class_years:
+            for day in row.class_days:
+                if (row.category, year, day) not in listed:
+                    listed.add((row.category, year, day))
+                    added.append(f"{row.category} {year} {day}")
+                    db.add(ClassConfiguration(
+                        center_code=center_code, term_id=term.id, term_name=term.term_name,
+                        category=row.category, class_year=year, class_day=day,
+                    ))
+
+    left = [row for key, row in enrolled.items() if key not in staying]
+    for row in left:
+        row.ended_on = today
+    db.commit()
+    return {
+        "classes": sum(answers[name].weekly for name in export),
+        "students": len({key for _, key in staying}),
+        "joined": joined,
+        "left": len(left),
+        "added_to_class_list": sorted(added),
+        "without_login": len(no_login),
+    }
+
+
+@app.get("/academy-bookings/classes")
+def list_teaching_classes(
+    http_request: Request, center_code: str, db: Session = Depends(get_db),
+):
+    """The centre's weekly classes that have students, and who is in them."""
+    require_centre_admin(http_request, db, center_code)
+    rows = db.query(TeachingClass, ClassEnrolment).join(
+        ClassEnrolment, ClassEnrolment.class_id == TeachingClass.id,
+    ).filter(
+        TeachingClass.center_code == center_code, ClassEnrolment.ended_on.is_(None),
+    ).order_by(TeachingClass.source_name, ClassEnrolment.student_name)
+    classes = {}
+    for row, enrolment in rows:
+        classes.setdefault(row.id, {
+            "id": row.id, "name": row.source_name, "program": row.category,
+            "years": row.class_years, "days": row.class_days,
+            "time": f"{row.start_time:%H:%M} to {row.end_time:%H:%M}" if row.start_time else "",
+            "students": [],
+        })["students"].append({
+            "name": enrolment.student_name, "grade": enrolment.grade,
+            "has_login": bool(enrolment.student_id),
+        })
+    return {"classes": list(classes.values())}
 
 
 @app.post("/session-topics/download-template")
