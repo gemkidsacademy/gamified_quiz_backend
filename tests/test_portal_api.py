@@ -449,3 +449,115 @@ def test_a_notification_can_be_changed_and_switched_off(admin, parents, client, 
 def test_an_incomplete_notification_is_refused(admin, client, changes):
     admin.post("/notifications", 400, **notification(**changes))
     assert admin.get("/notifications", center_code="SYD")["notifications"] == []
+
+
+# ---------------------------------------------------------- clearing bookings
+
+
+@pytest.fixture
+def boss(main, people, client, mode):
+    people.add(main.AdminUser(
+        username="boss", password="boss-pw", full_name="Boss", role="SUPER_ADMIN",
+    ))
+    people.commit()
+    return world.staff_login(client, "boss")
+
+
+@pytest.fixture
+def booked(client, main, people, parents, boss):
+    """Amy (Sydney) and Mia (Melbourne) each have an interview and a homework
+    place. Amy's interview was moved once and she has had a reminder."""
+    events = {AMY: set_up_interviews(client), MIA: set_up_interviews(client, "MEL")}
+    for who, event in events.items():
+        booking_id = book(parents[who], event, who)["booking_id"]
+        parents[who].put(
+            f"{INTERVIEWS}/bookings/{booking_id}", center_code=who[:3],
+            start_time="09:20", end_time="09:35",
+        )
+        people.add(main.ParentTeacherInterviewReminderLog(
+            center_code=who[:3], booking_id=booking_id, reminder_type="24_HOURS"))
+        people.add(main.PTIReminderDiagnosticLog(
+            center_code=who[:3], booking_id=booking_id, reminder_type="24_HOURS",
+            execution_id="x", scheduler_pid=1, triggered_at=main.datetime(2027, 2, 9),
+            status="SENT"))
+        people.commit()
+        set_up_homework(client, main, people, who[:3])
+        answer(parents[who], who, homework_slots(parents[who], who)[0]["id"])
+    return events
+
+
+def rows_left(main, people, code):
+    people.expire_all()
+    return {
+        kind: [people.query(model).filter_by(center_code=code).count() for model in models]
+        for kind, models in main.CLEARABLE.items()
+    }
+
+
+def test_the_main_admin_clears_one_centres_bookings(main, people, parents, boss, booked):
+    before = rows_left(main, people, "SYD")
+    melbourne = rows_left(main, people, "MEL")
+    assert (before["interviews"], before["homework"]) == ([1, 2, 1, 1], [1])
+    assert boss.get("/bookings/count", center_code="SYD") == {
+        "events": 1, "hours": 1, "interviews": 1, "homework": 1}
+
+    assert boss.post("/bookings/clear", center_code="SYD", interviews=True, homework=True) == {
+        "interviews": 1, "homework": 1}
+    assert rows_left(main, people, "SYD") == {
+        **before, "interviews": [0, 0, 0, 0], "homework": [0]}
+    assert rows_left(main, people, "MEL") == melbourne
+
+    # The event, the hours and the homework weeks are still there to book.
+    assert free_times(parents[AMY], booked[AMY][0], AMY) == ["09:00", "09:20", "09:40"]
+    book(parents[AMY], booked[AMY], AMY)
+    nine, _ = homework_slots(parents[AMY], AMY)
+    assert nine["available_places"] == 1
+    answer(parents[AMY], AMY, nine["id"])
+
+
+@pytest.mark.parametrize("chosen,gone", [
+    ("events", {"events", "hours", "interviews"}),
+    ("hours", {"hours", "interviews"}),
+    ("interviews", {"interviews"}),
+    ("homework", {"homework"}),
+])
+def test_only_the_chosen_kind_is_cleared_with_what_needs_it(
+    main, people, boss, booked, chosen, gone,
+):
+    before = rows_left(main, people, "SYD")
+    melbourne = rows_left(main, people, "MEL")
+    assert boss.post("/bookings/clear", center_code="SYD", **{chosen: True}) == dict.fromkeys(gone, 1)
+    assert rows_left(main, people, "SYD") == {
+        kind: [0] * len(rows) if kind in gone else rows for kind, rows in before.items()}
+    assert rows_left(main, people, "MEL") == melbourne
+
+
+def test_interviews_can_be_set_up_again_after_clearing(main, people, client, parents, boss, booked):
+    boss.post("/bookings/clear", center_code="SYD", events=True)
+    assert boss.get(f"{INTERVIEWS}/events", center_code="SYD")["events"] == []
+    event = set_up_interviews(client)
+    book(parents[AMY], event, AMY)
+    assert people.query(main.Student).filter_by(student_id=AMY).count() == 1
+
+
+def test_clearing_needs_a_choice_and_a_centre(main, people, boss, booked):
+    boss.post("/bookings/clear", 400, center_code="SYD")
+    boss.post("/bookings/clear", 404, center_code="NONE", homework=True)
+    assert rows_left(main, people, "SYD")["homework"] == [1]
+
+
+def test_only_the_main_admin_clears_bookings(main, people, client, admin, parents, booked):
+    before = rows_left(main, people, "SYD")
+    visitors = (
+        (admin, 403), (world.staff_login(client, "SYD_teacher"), 401), (parents[AMY], None),
+        (Visitor(client), 401),
+    )
+    for visitor, status in visitors:
+        # The login check refuses a parent first when it is blocking.
+        for method, url, extra in (
+            ("GET", "/bookings/count?center_code=SYD", {}),
+            ("POST", "/bookings/clear", {"json": {"center_code": "SYD", "interviews": True}}),
+        ):
+            response = client.request(method, url, headers=visitor.headers, **extra)
+            assert response.status_code in ((status,) if status else (401, 403)), url
+    assert rows_left(main, people, "SYD") == before

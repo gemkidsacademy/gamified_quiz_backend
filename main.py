@@ -24829,6 +24829,73 @@ def clear_academy_bookings(
             "removed_from_class_list": removed, "kept_in_class_list": kept}
 
 
+# What clearing deletes, counted by the first table of each. Interview slots
+# are only made by booking them, so none are needed once the bookings are gone.
+CLEARABLE = {
+    "events": (
+        ParentTeacherInterviewEvent, ParentTeacherInterviewTeacherAllocation,
+        ParentTeacherInterviewStudentAllocation, ParentTeacherInterviewInvitation,
+        ParentTeacherInterviewReminder, ParentTeacherInterviewReminderSettings,
+        ParentTeacherInterviewEventHistory,
+    ),
+    "hours": (ParentTeacherInterviewTeacherAvailability,),
+    "interviews": (
+        ParentTeacherInterviewBooking, ParentTeacherInterviewSlot,
+        ParentTeacherInterviewReminderLog, PTIReminderDiagnosticLog,
+    ),
+    "homework": (HomeworkSupportStudentResponse,),
+}
+# A booking makes no sense without its event and the teacher's hours.
+CLEARED_WITH = {"events": {"hours", "interviews"}, "hours": {"interviews"}}
+
+
+class ClearBookingsRequest(BaseModel):
+    center_code: str
+    events: bool = False
+    hours: bool = False
+    interviews: bool = False
+    homework: bool = False
+
+
+@app.get("/bookings/count")
+def count_bookings(
+    center_code: str, db: Session = Depends(get_db), _admin=Depends(require_super_admin),
+):
+    """How much of each kind in CLEARABLE a centre has."""
+    return {
+        kind: db.query(models[0]).filter(models[0].center_code == center_code).count()
+        for kind, models in CLEARABLE.items()
+    }
+
+
+@app.post("/bookings/clear")
+def clear_bookings(
+    request: ClearBookingsRequest, db: Session = Depends(get_db),
+    admin=Depends(require_super_admin),
+):
+    """Deletes the chosen kinds of one centre's bookings and interview set-up,
+    for good, with what depends on them (CLEARED_WITH). Families are not
+    emailed. Homework weeks and time slots, students and teachers stay.
+    """
+    chosen = {kind for kind in CLEARABLE if getattr(request, kind)}
+    if not chosen:
+        raise HTTPException(status_code=400, detail="Choose what to clear.")
+    if not db.query(Center.id).filter(Center.center_code == request.center_code).first():
+        raise HTTPException(status_code=404, detail="This centre was not found.")
+    chosen = chosen.union(*(CLEARED_WITH.get(kind, set()) for kind in chosen))
+    cleared = {}
+    for kind in chosen:
+        deleted = [
+            db.query(model).filter(model.center_code == request.center_code)
+            .delete(synchronize_session=False)
+            for model in CLEARABLE[kind]
+        ]
+        cleared[kind] = deleted[0]
+    db.commit()
+    print(f"[BOOKINGS] {admin.username} cleared {cleared} for {request.center_code}")
+    return cleared
+
+
 @app.get("/academy-bookings/classes")
 def list_teaching_classes(
     http_request: Request, center_code: str, db: Session = Depends(get_db),
