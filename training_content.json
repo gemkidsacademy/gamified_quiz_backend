@@ -2552,7 +2552,7 @@
     "right": "Show with paper strips that 2/5 is less than 1/2",
     "wrong": [
      "Give them the rule for a common denominator",
-     "Mark it wrong and move on to the next question, to keep pace",
+     "Mark it wrong and move on to the next one, to keep pace",
      "Let them check it on a calculator"
     ],
     "why": "Adding something to a half cannot give less than a half. Once they see that, the rule makes sense."
