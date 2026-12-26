@@ -325,7 +325,17 @@ def test_the_first_modules_are_complete(module):
     edit = training.ModuleEdit(**{**content, "live": True, "revision": 1})
     cleaned = training.clean_module(edit)
     assert cleaned["guide"] == content["guide"] and cleaned["quiz"] == content["quiz"]
-    assert len(content["quiz"]) == 5
+    assert len(content["quiz"]) == (10 if module == "course-oc" else 5)
+    for question in content["quiz"]:
+        assert question["right"] not in question["wrong"] and len(set(question["wrong"])) == len(question["wrong"])
+
+
+def test_a_new_edition_of_a_module_has_its_own_number(world):
+    """A teacher with the old Opportunity Class quiz still open is asked to start again."""
+    world.set_up(courses=["course-oc"])
+    world.open()
+    assert world.teacher.get("/training/me/modules/course-oc")["revision"] == 2
+    world.teacher.post("/training/me/modules/course-oc/answer", 409, revision=1, question=0, answer="No")
 
 
 def test_a_state_without_a_safety_page_is_never_ready(world, main):

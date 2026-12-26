@@ -239,7 +239,7 @@
   "id": "course-oc",
   "title": "Opportunity Class",
   "summary": "NSW, Year 4 for Year 5 · next 11 or 12 May 2027",
-  "minutes": 10,
+  "minutes": 20,
   "section": "work",
   "course": {
    "states": [
@@ -259,19 +259,19 @@
      ],
      [
       "Reading",
-      "14, some with several parts",
+      "14, with 33 answers in total",
       "40 min",
       "One third"
      ],
      [
       "Mathematical reasoning",
-      "35",
+      "35, each with 5 choices",
       "40 min",
       "One third"
      ],
      [
       "Thinking skills",
-      "30",
+      "30, each with 4 choices",
       "30 min",
       "One third"
      ]
@@ -282,13 +282,243 @@
     "kind": "list",
     "rows": [
      [
-      "Everything is multiple choice and on a computer."
+      "The three sections are taken in that order, on a computer. Everything is multiple choice and there is no writing section."
      ],
      [
-      "There is no writing section."
+      "Three reading questions have several parts. Each part is worth a mark, so a student who skips one of them loses several marks."
      ],
      [
-      "There is no calculator, but students get paper for working out."
+      "Rulers, calculators and dictionaries are not allowed. Paper for working out is provided, so practise with paper beside the screen."
+     ],
+     [
+      "The time is about 1 minute for a thinking skills question and a little over 1 minute for a maths question."
+     ],
+     [
+      "The Department’s PDF practice tests were made for the older paper test. They are good for question types, but use the online practice test to rehearse the real format."
+     ]
+    ]
+   },
+   {
+    "heading": "What each section really tests",
+    "kind": "table",
+    "rows": [
+     [
+      "Section",
+      "What the student must do",
+      "What to teach"
+     ],
+     [
+      "Reading",
+      "Work out what is meant, not only what is said, in stories, poems, articles and reports",
+      "Point to the exact words that prove an answer"
+     ],
+     [
+      "Mathematical reasoning",
+      "Use Year 4 maths in problems they have not seen before, often in two or three steps",
+      "Draw it, make a table, work backwards, then check against every condition"
+     ],
+     [
+      "Thinking skills",
+      "Reason from the facts given. No earlier knowledge is needed",
+      "Separate what must be true from what could be true"
+     ]
+    ]
+   },
+   {
+    "heading": "Reading: where marks are lost",
+    "kind": "table",
+    "rows": [
+     [
+      "Question type",
+      "How to teach it",
+      "Common trap"
+     ],
+     [
+      "Feelings and reasons in a story",
+      "Ask which action or word shows it",
+      "Choosing how the student would feel, not the character"
+     ],
+     [
+      "Poems",
+      "Read it twice, and say each verse in plain words",
+      "Taking an image literally"
+     ],
+     [
+      "Missing sentences",
+      "Track words such as “this”, “they” and “however” on both sides of the gap",
+      "Choosing a sentence on the same topic that does not join up"
+     ],
+     [
+      "Comparing texts",
+      "Decide what each text says before looking at the choices",
+      "Matching a word that appears in the text, not the idea"
+     ]
+    ]
+   },
+   {
+    "heading": "Maths: what comes up",
+    "kind": "table",
+    "rows": [
+     [
+      "Topic",
+      "What makes it hard"
+     ],
+     [
+      "Number and place value",
+      "Several conditions at once, such as different digits, even, and a digit sum"
+     ],
+     [
+      "Fractions",
+      "A fraction of what is left, not of the whole"
+     ],
+     [
+      "Patterns, balance and unknowns",
+      "Two facts that must be used together"
+     ],
+     [
+      "Area and perimeter",
+      "Finding a side first, and not counting inside edges"
+     ],
+     [
+      "Time and money",
+      "Clocks that are fast or slow, and the cheapest way to buy an exact number"
+     ],
+     [
+      "Shapes and space",
+      "Folding, turning and counting faces that cannot be seen"
+     ],
+     [
+      "Data",
+      "Graphs with missing numbers, and groups that overlap"
+     ]
+    ]
+   },
+   {
+    "heading": "Thinking skills: the main types",
+    "kind": "table",
+    "rows": [
+     [
+      "Question type",
+      "What to ask the student",
+      "Common trap"
+     ],
+     [
+      "Must be true",
+      "Can you think of one case where it is false?",
+      "Choosing something likely, not certain"
+     ],
+     [
+      "If … then rules",
+      "Does the rule say anything about this case?",
+      "Turning the rule around"
+     ],
+     [
+      "Find the mistake",
+      "What else could explain it?",
+      "Choosing a true fact that does not touch the reasoning"
+     ],
+     [
+      "Best supports the claim",
+      "Which one gives a reason for this exact claim?",
+      "Choosing a sentence on the same topic"
+     ],
+     [
+      "Order and position",
+      "Draw a line or a grid. Is there a second way to fill it?",
+      "Stopping at the first arrangement that works"
+     ],
+     [
+      "Truth and lies",
+      "Suppose each person did it. How many statements are then true?",
+      "Guessing from what sounds honest"
+     ],
+     [
+      "Shapes and nets",
+      "Follow one corner or one face all the way",
+      "Turning the whole shape in one go"
+     ]
+    ]
+   },
+   {
+    "heading": "Worked example: maths",
+    "kind": "text",
+    "rows": [
+     [
+      "Sam spends one quarter of his money on a book, then half of what is left on lunch. He has $18 now. How much did he start with?"
+     ],
+     [
+      "Draw a bar in four equal parts. The book takes one part, so three are left."
+     ],
+     [
+      "Lunch takes half of those three parts. That leaves one and a half parts, which is $18, so one part is $12 and the whole bar is $48."
+     ],
+     [
+      "Check it forwards: $48 less $12 is $36, and half of $36 is $18."
+     ],
+     [
+      "The usual mistake is to take both fractions from the whole: a quarter and a half leave a quarter, which gives $72. Ask “half of what?” before the student calculates."
+     ]
+    ]
+   },
+   {
+    "heading": "Worked example: thinking skills",
+    "kind": "text",
+    "rows": [
+     [
+      "Every student who finished the project got a sticker. Ben has a sticker. Ana says, “So Ben finished the project.” Is she right?"
+     ],
+     [
+      "Say the rule as “if finished, then sticker”. It does not say that a sticker can only come from the project."
+     ],
+     [
+      "Look for one case that breaks her conclusion: Ben may have got his sticker for helping. So Ana is not right."
+     ],
+     [
+      "What does follow? A student with no sticker did not finish the project. Teach both directions together, because the test offers both as choices."
+     ]
+    ]
+   },
+   {
+    "heading": "What you see and what to do",
+    "kind": "table",
+    "rows": [
+     [
+      "You see",
+      "Do this"
+     ],
+     [
+      "Right at home, but many blanks in a timed test",
+      "Teach them to mark a hard question, move on and come back"
+     ],
+     [
+      "Quick answers that miss one condition",
+      "Tick off each condition in the question before choosing"
+     ],
+     [
+      "Stuck between two choices",
+      "Find the word in one of them that the text or facts do not support"
+     ],
+     [
+      "Correct, but cannot explain why",
+      "Ask why each of the other choices is wrong"
+     ]
+    ]
+   },
+   {
+    "heading": "In your lesson",
+    "kind": "list",
+    "rows": [
+     [
+      "Work one question together aloud, then let them try one alone, then compare methods."
+     ],
+     [
+      "Go over the wrong choices too. Each one is usually a mistake a student really makes."
+     ],
+     [
+      "Do some questions against the clock every week, and some with no clock, where they must explain each step."
+     ],
+     [
+      "Never leave an answer blank. A blank cannot score, so make a best choice before time runs out."
      ]
     ]
    }
@@ -297,55 +527,118 @@
    [
     "Test format, NSW Department of Education",
     "https://education.nsw.gov.au/schooling/students/oc-and-shs/going-to-an-opportunity-class/get-ready-for-the-opportunity-class-placement-test"
+   ],
+   [
+    "Practice tests, NSW Department of Education",
+    "https://education.nsw.gov.au/schooling/parents-and-carers/choosing-a-school-setting/selective-high-schools/placement-test/opportunity-class-practice-tests"
    ]
   ],
   "quiz": [
    {
-    "question": "Is there a writing test in the OC exam?",
-    "right": "No",
+    "question": "How many answers does a student give in the reading section?",
+    "right": "33, because some questions have several parts",
     "wrong": [
-     "Yes, 30 minutes",
-     "Yes, two short tasks"
+     "14, one for each question",
+     "30, one for each minute",
+     "35, the same as in maths"
     ],
-    "why": "Writing is only in the Selective test."
+    "why": "There are 14 questions, but three of them have several parts. Each part is worth a mark."
    },
    {
-    "question": "About how long is there for each thinking skills question?",
-    "right": "One minute",
+    "question": "Student question: Two fifths of the counters in a box are red. One third of the rest are blue. The other 24 are green. How many counters are in the box?",
+    "right": "60",
     "wrong": [
-     "Two minutes",
-     "Thirty seconds"
+     "40",
+     "72",
+     "80",
+     "90"
     ],
-    "why": "30 questions in 30 minutes."
+    "why": "Three fifths are not red. A third of that is one fifth, so blue is one fifth and green is two fifths. Two fifths is 24, so the box holds 60. A student who answers 90 took one third of the whole box."
    },
    {
-    "question": "How is the result made up?",
-    "right": "Each section counts for one third",
+    "question": "Student question: Three straight cuts divide a square into 4 identical rectangles. Each rectangle has a perimeter of 40 cm. What is the perimeter of the square?",
+    "right": "64 cm",
     "wrong": [
-     "Maths counts for half",
-     "Reading counts for half"
+     "80 cm",
+     "100 cm",
+     "128 cm",
+     "160 cm"
     ],
-    "why": "All three sections are equal."
+    "why": "The long side of a rectangle is 4 times its short side, so the perimeter is 10 short sides. A short side is 4 cm and the square’s side is 16 cm. A student who answers 160 cm counted the inside edges."
    },
    {
-    "question": "Three whole numbers in a row add to 72. What is the largest?",
-    "right": "25",
+    "question": "Student question: Adult tickets cost $7 and child tickets cost $4. Exactly 20 tickets cost $101. How many were child tickets?",
+    "right": "13",
     "wrong": [
-     "24",
-     "26"
+     "7",
+     "10",
+     "12",
+     "14"
     ],
-    "why": "23 + 24 + 25 = 72."
+    "why": "If all 20 were child tickets they would cost $80. The extra $21 is 7 adults at $3 more each, so 13 were children. A student who answers 7 found the adults and stopped."
    },
    {
-    "question": "All of Priya’s red pencils are sharp. Which must be true?",
-    "right": "Any pencil that is not sharp is not red",
+    "question": "Student question: Everyone in the chess club wears a badge. No one in the band wears a badge. Ravi wears a badge. Which must be true?",
+    "right": "Ravi is not in the band",
     "wrong": [
-     "All her sharp pencils are red",
-     "None of her blue pencils are sharp"
+     "Ravi is in the chess club",
+     "Only chess club members wear badges",
+     "Some band members are in the chess club"
     ],
-    "why": "If a blunt pencil were red, the first sentence would be false."
+    "why": "A band member never wears a badge, so Ravi cannot be one. He may have his badge for a reason other than chess."
+   },
+   {
+    "question": "Student question: One of three children ate the last biscuit. Only one of them is telling the truth. Anu: “It was Ben.” Ben: “It was not me.” Cass: “It was not me.” Who ate it?",
+    "right": "Cass",
+    "wrong": [
+     "Anu",
+     "Ben",
+     "It cannot be worked out"
+    ],
+    "why": "Test each child. If it was Anu, Ben and Cass both tell the truth. If it was Ben, Anu and Cass both do. If it was Cass, only Ben does."
+   },
+   {
+    "question": "Student question: A principal says, “Starting school 30 minutes later would help our students concentrate in the morning.” Which statement, if true, best supports this?",
+    "right": "Students who sleep longer concentrate better, and most would use the time to sleep",
+    "wrong": [
+     "Many teachers would also like a later start",
+     "Reading and maths are usually taught in the morning",
+     "Several nearby schools already start later"
+    ],
+    "why": "Only this one links the later start to better concentration. The others are on the topic but give no reason for the claim."
+   },
+   {
+    "question": "Student question: “Mei read the letter twice, folded it along its old creases and slid it back under the clock. ‘Nothing interesting,’ she told her brother, a little too quickly.” What does this suggest?",
+    "right": "Mei does not want her brother to know what the letter says",
+    "wrong": [
+     "Mei found the letter boring",
+     "Mei is angry with the person who wrote it",
+     "Mei wants her brother to read the letter"
+    ],
+    "why": "“A little too quickly” and putting it back exactly as it was are the proof. A student who chooses “boring” believed what Mei said."
+   },
+   {
+    "question": "The rule is “If this plant gets sun, it will flower.” It got no sun, and your student chooses “It will not flower”. What do you teach?",
+    "right": "The rule says nothing about a plant that gets no sun",
+    "wrong": [
+     "The student is right, so move on",
+     "A rule like this always works in both directions",
+     "The student needs to learn more about plants"
+    ],
+    "why": "“If sun, then flower” does not mean “only if sun”. What does follow is that a plant with no flower got no sun."
+   },
+   {
+    "question": "A student gets 30 of 35 in maths with no time limit. In timed tests the first 25 are nearly all right and the last 10 are blank. What do you work on first?",
+    "right": "Leaving a hard question and coming back to it",
+    "wrong": [
+     "Teaching every topic again from the start",
+     "More practice with no time limit",
+     "Checking every answer twice before moving on"
+    ],
+    "why": "The student knows the maths. The marks are lost because they never reach the last questions."
    }
-  ]
+  ],
+  "revision": 2
  },
  {
   "id": "course-sel",
