@@ -15,7 +15,7 @@ from typing import Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import JSON, Boolean, Column, Date, DateTime, Integer, String
+from sqlalchemy import JSON, Boolean, Column, Date, DateTime, Integer, String, text
 from sqlalchemy.orm import declarative_base
 
 from academy_time import local_date, local_today
@@ -80,8 +80,17 @@ class TrainingTeacher(TrainingBase):
     check_expiry = Column(Date)
     check_by = Column(String)
     check_at = Column(DateTime)
+    # Sees training before it is open to every teacher, to try it out.
+    early = Column(Boolean, nullable=False, default=False, server_default="false")
     signed_name = Column(String)
     signed_at = Column(DateTime)
+
+
+def add_missing_columns(engine):
+    """create_all does not add columns to a table that already exists."""
+    with engine.begin() as connection:
+        connection.execute(text(
+            "ALTER TABLE training_teachers ADD COLUMN IF NOT EXISTS early BOOLEAN NOT NULL DEFAULT false"))
 
 
 class TrainingResult(TrainingBase):
@@ -144,6 +153,7 @@ class Signature(BaseModel):
 class TeacherSetup(BaseModel):
     courses: List[str]
     relief_only: bool = False
+    early: Optional[bool] = None  # left out: stays as it is
     check_type: Optional[str] = None
     check_number: Optional[str] = Field(None, max_length=60)
     check_expiry: Optional[date] = None
@@ -242,7 +252,7 @@ def progress(teacher, setup, results, modules, place, time_zone, opened_at) -> d
         deadline = local_date(opened_at, time_zone) + timedelta(days=DAYS_FOR_CURRENT_TEACHERS)
     return {
         "id": teacher.id, "name": teacher.full_name, "modules": rows, "left": left, "missing": missing,
-        "relief_only": bool(setup.relief_only), "courses": setup.courses,
+        "relief_only": bool(setup.relief_only), "early": bool(setup.early), "courses": setup.courses,
         "signed": setup.signed_name, "can_sign": can_sign, "ready": ready, "deadline": deadline,
         "late": bool(deadline and deadline < today and not (can_sign and setup.signed_at)),
         "check": {
@@ -301,6 +311,10 @@ def create_router(session_factory, Teacher, Centre, place_of, require_centre_adm
         row = db.get(TrainingSettings, 1)
         return row.opened_at if row else None
 
+    def can_see(db, teacher) -> bool:
+        setup = db.get(TrainingTeacher, teacher.id)
+        return bool(opened(db) or (setup and setup.early))
+
     def signed_in_teacher(request: Request, db=Depends(session)):
         claims = request_claims(request) or {}
         teacher = None
@@ -326,7 +340,7 @@ def create_router(session_factory, Teacher, Centre, place_of, require_centre_adm
         return standings(db, centre, [teacher])[0]
 
     def my_module(db, teacher, module_id) -> dict:
-        if not opened(db):
+        if not can_see(db, teacher):
             raise HTTPException(status_code=404, detail="Training is not open yet.")
         if module_id not in [m["id"] for m in standing(db, teacher)["modules"]]:
             raise HTTPException(status_code=404, detail="This module is not part of your training.")
@@ -340,7 +354,7 @@ def create_router(session_factory, Teacher, Centre, place_of, require_centre_adm
 
     @router.get("/me")
     def me(teacher=Depends(signed_in_teacher), db=Depends(session)):
-        if not opened(db):
+        if not can_see(db, teacher):
             return {"open": False}
         return {"open": True, "agreement": AGREEMENT, **standing(db, teacher)}
 
@@ -389,7 +403,7 @@ def create_router(session_factory, Teacher, Centre, place_of, require_centre_adm
 
     @router.post("/me/agreement")
     def sign(data: Signature, teacher=Depends(signed_in_teacher), db=Depends(session)):
-        if not opened(db) or not standing(db, teacher)["can_sign"]:
+        if not can_see(db, teacher) or not standing(db, teacher)["can_sign"]:
             raise HTTPException(status_code=400, detail="Please finish every module first.")
         if data.agreed != AGREEMENT or not data.name.strip():
             raise HTTPException(status_code=400, detail="Please tick every line and type your name.")
@@ -446,6 +460,8 @@ def create_router(session_factory, Teacher, Centre, place_of, require_centre_adm
             raise HTTPException(status_code=400, detail="Please choose one of the listed checks.")
         row = setup_of(db, teacher_id)
         row.courses, row.relief_only = sorted(set(data.courses)), data.relief_only
+        if data.early is not None:
+            row.early = data.early
         if check != (row.check_type, row.check_number, row.check_expiry):
             row.check_type, row.check_number, row.check_expiry = check
             row.check_by, row.check_at = admin.username, datetime.utcnow()

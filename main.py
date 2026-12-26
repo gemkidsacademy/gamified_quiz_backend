@@ -9458,6 +9458,7 @@ app.include_router(up_check.create_router(engine))
 import training
 
 training.TrainingBase.metadata.create_all(bind=engine)
+training.add_missing_columns(engine)
 
 
 def _classes_of_teachers(db, center_code):
