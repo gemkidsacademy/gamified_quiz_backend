@@ -68,6 +68,33 @@ def test_teachers_see_nothing_until_head_office_opens_training(world):
     assert world.teacher.get("/training/me") == {"open": False}
 
 
+def test_one_teacher_can_try_training_early(world, main):
+    world.set_up(early=True)
+    assert "about" in world.modules()
+    assert world.take("about")["passed"] is True
+    assert world.on_page()["early"] is True
+    assert world.vic.get("/training/me") == {"open": False}
+    # Saving without a word about it changes nothing; unticking hides it again.
+    world.set_up()
+    assert world.teacher.get("/training/me")["open"] is True
+    world.set_up(early=False)
+    assert world.teacher.get("/training/me") == {"open": False}
+    # What they did is kept for when training opens.
+    world.open()
+    assert world.teacher.get("/training/me")["modules"][0]["done"] is True
+
+
+def test_the_new_column_is_added_to_the_table_already_live(world, main):
+    db = world.db
+    world.set_up(courses=["course-oc"])
+    db.rollback()
+    db.execute(main.text("ALTER TABLE training_teachers DROP COLUMN early"))
+    db.commit()
+    training.add_missing_columns(main.engine)
+    training.add_missing_columns(main.engine)
+    assert (world.on_page()["courses"], world.on_page()["early"]) == (["course-oc"], False)
+
+
 def test_modules_follow_the_state_the_courses_and_the_role(world):
     world.open()
     basics = ["students", "parents", "rules", "start-here", "quiz-check"]
