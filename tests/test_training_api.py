@@ -325,7 +325,7 @@ def test_the_first_modules_are_complete(module):
     edit = training.ModuleEdit(**{**content, "live": True, "revision": 1})
     cleaned = training.clean_module(edit)
     assert cleaned["guide"] == content["guide"] and cleaned["quiz"] == content["quiz"]
-    assert len(content["quiz"]) == (10 if module == "course-oc" else 5)
+    assert len(content["quiz"]) == (10 if module.startswith("course-") else 5)
     for question in content["quiz"]:
         assert question["right"] not in question["wrong"] and len(set(question["wrong"])) == len(question["wrong"])
 

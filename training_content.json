@@ -113,7 +113,7 @@
   "id": "course-naplan",
   "title": "NAPLAN",
   "summary": "Years 3, 5, 7 and 9 · next 10 to 22 March 2027",
-  "minutes": 10,
+  "minutes": 20,
   "section": "work",
   "course": {
    "states": "Australia"
@@ -160,19 +160,203 @@
     "kind": "list",
     "rows": [
      [
-      "Writing is always first. It is narrative or persuasive, and students are not told which."
+      "Writing is always first. It is narrative or persuasive, and students are not told which, so prepare both."
      ],
      [
       "Tests are online, except Year 3 writing, which is on paper."
      ],
      [
-      "Every test except writing adapts. Harder questions can be a good sign."
+      "Every test except writing adapts to the student. Harder questions can be a good sign."
      ],
      [
       "Calculators are only for Years 7 and 9, and only for part of numeracy."
      ],
      [
-      "No one passes or fails. Results are Exceeding, Strong, Developing, or Needs additional support."
+      "Results are Exceeding, Strong, Developing or Needs additional support. No one passes or fails."
+     ]
+    ]
+   },
+   {
+    "heading": "How writing is marked",
+    "kind": "table",
+    "rows": [
+     [
+      "What markers look at",
+      "Most marks"
+     ],
+     [
+      "Audience: does it hold the reader?",
+      "6"
+     ],
+     [
+      "Sentence structure",
+      "6"
+     ],
+     [
+      "Spelling",
+      "6"
+     ],
+     [
+      "Ideas",
+      "5"
+     ],
+     [
+      "Vocabulary",
+      "5"
+     ],
+     [
+      "Punctuation",
+      "5"
+     ],
+     [
+      "Text structure: a beginning, middle and end that work",
+      "4"
+     ],
+     [
+      "Cohesion: how sentences and parts link",
+      "4"
+     ],
+     [
+      "Character and setting, or persuasive devices",
+      "4"
+     ],
+     [
+      "Paragraphs",
+      "2 in a narrative, 3 in a persuasive text"
+     ]
+    ]
+   },
+   {
+    "heading": "What to teach in each test",
+    "kind": "table",
+    "rows": [
+     [
+      "Test",
+      "Focus on",
+      "Common trap"
+     ],
+     [
+      "Reading",
+      "What the writer suggests, why a text was written, and what a word means in this sentence",
+      "Choosing words copied from the text that do not answer the question"
+     ],
+     [
+      "Conventions of language",
+      "Finding and fixing spelling mistakes, apostrophes, commas, verb forms and joining words",
+      "Choosing what sounds right in casual speech"
+     ],
+     [
+      "Numeracy",
+      "Problems in words, with more than one step",
+      "Doing the first step and choosing that number"
+     ],
+     [
+      "Writing",
+      "A clear plan, paragraphs and varied sentences",
+      "Many ideas and no ending"
+     ]
+    ]
+   },
+   {
+    "heading": "Numeracy by year",
+    "kind": "table",
+    "rows": [
+     [
+      "Year",
+      "What often causes trouble"
+     ],
+     [
+      "3",
+      "What to do with a remainder, reading scales, and time to the quarter hour"
+     ],
+     [
+      "5",
+      "Time across the hour, equivalent fractions, and area and perimeter"
+     ],
+     [
+      "7",
+      "Percentages without a calculator, negative numbers, and order of operations"
+     ],
+     [
+      "9",
+      "Equations with brackets, Pythagoras, and rates"
+     ]
+    ]
+   },
+   {
+    "heading": "Worked example: numeracy",
+    "kind": "text",
+    "rows": [
+     [
+      "Year 5: Ali pours 1.5 litres of juice into cups that hold 200 mL. How many cups can he fill to the top?"
+     ],
+     [
+      "Use one unit: 1.5 litres is 1,500 mL."
+     ],
+     [
+      "1,500 ÷ 200 is 7, with 100 mL left over."
+     ],
+     [
+      "Read the question again. It asks for full cups, so the answer is 7. If it asked how many cups he needs for all the juice, the answer would be 8."
+     ],
+     [
+      "Ask students to say what the remainder means before they choose."
+     ]
+    ]
+   },
+   {
+    "heading": "Worked example: improving a sentence",
+    "kind": "text",
+    "rows": [
+     [
+      "A student writes: “Then the dog ran. Then it jumped the fence. Then it was gone.”"
+     ],
+     [
+      "Ask what the reader should feel, then join and vary: “The dog ran, cleared the fence in one leap, and was gone.”"
+     ],
+     [
+      "This lifts sentence structure, audience and cohesion together. Then let the student improve the next three sentences alone."
+     ]
+    ]
+   },
+   {
+    "heading": "What you see and what to do",
+    "kind": "table",
+    "rows": [
+     [
+      "You see",
+      "Do this"
+     ],
+     [
+      "One long block of writing",
+      "Plan one idea for each paragraph before writing"
+     ],
+     [
+      "Panic when questions get harder",
+      "Explain that the test adapts, and practise staying calm on hard ones"
+     ],
+     [
+      "Good maths, wrong answers in word problems",
+      "Have them underline what is asked and answer it in a sentence"
+     ],
+     [
+      "Writing that stops in the middle",
+      "Set a time to begin the ending"
+     ]
+    ]
+   },
+   {
+    "heading": "Talking with families",
+    "kind": "list",
+    "rows": [
+     [
+      "NAPLAN shows how a student is going on a few days. Class work shows the rest."
+     ],
+     [
+      "Explain a result with one strength and one next step."
+     ],
+     [
+      "Never promise a result, and do not compare a child with other students."
      ]
     ]
    }
@@ -185,55 +369,119 @@
    [
     "Question numbers (2025 tests)",
     "https://nap.edu.au/docs/default-source/naplan/naplan-2025-technical-report.pdf"
+   ],
+   [
+    "Narrative marking guide",
+    "https://www.nap.edu.au/_resources/2010_marking_guide.pdf"
+   ],
+   [
+    "Persuasive marking guide",
+    "https://nap.edu.au/_resources/2013_Persuasive_Writing_Marking_Guide.pdf"
    ]
   ],
   "quiz": [
    {
-    "question": "Which NAPLAN test comes first?",
-    "right": "Writing",
+    "question": "Which parts of NAPLAN writing carry the most marks?",
+    "right": "Audience, sentence structure and spelling, up to 6 each",
     "wrong": [
-     "Numeracy",
-     "Reading"
+     "Ideas, up to 10",
+     "Length, up to 6",
+     "Every part has the same marks"
     ],
-    "why": "Writing is first for every year level."
+    "why": "Ideas are worth up to 5. Practising sentences and spelling is worth as much as practising plots."
    },
    {
-    "question": "A Year 5 student asks to use a calculator. What do you say?",
-    "right": "Calculators are only for Years 7 and 9",
+    "question": "Year 3 question: Stickers come in packs of 8. Mia needs 50 stickers. How many packs must she buy?",
+    "right": "7",
     "wrong": [
-     "Yes, for the whole test",
-     "Yes, for the last ten questions"
+     "6",
+     "8",
+     "42"
     ],
-    "why": "Years 7 and 9 use an on-screen calculator for part of numeracy."
+    "why": "Six packs give only 48. A student who answers 6 divided correctly but ignored the 2 stickers still needed."
    },
    {
-    "question": "A student says the questions kept getting harder. What do you tell them?",
-    "right": "That often means you were doing well",
+    "question": "Year 5 question: A film starts at 6:45 pm. It runs for 135 minutes, with a 20-minute break in the middle. When does it end?",
+    "right": "9:20 pm",
     "wrong": [
-     "You must have made mistakes early",
-     "The computer had a problem"
+     "8:20 pm",
+     "9:00 pm",
+     "9:40 pm"
     ],
-    "why": "The test adapts to each student."
+    "why": "135 + 20 is 155 minutes, or 2 hours 35 minutes. A student who answers 9:00 pm forgot the break."
    },
    {
-    "question": "Year 5 question: A bus leaves at 8:45 am and travels for 1 hour 35 minutes. When does it arrive?",
-    "right": "10:20 am",
+    "question": "Year 7 question, no calculator: An $80 jacket is reduced by 25%. A member then gets 10% off the reduced price. What does the member pay?",
+    "right": "$54",
     "wrong": [
-     "10:10 am",
-     "9:80 am"
+     "$45",
+     "$52",
+     "$60"
     ],
-    "why": "8:45 plus 1 hour is 9:45, plus 35 minutes is 10:20."
+    "why": "25% off gives $60, and 10% off $60 gives $54. A student who answers $52 added the percentages and took 35% off."
    },
    {
-    "question": "Year 7 question, no calculator: What is 25% of 84?",
-    "right": "21",
+    "question": "Year 9 question: Solve 3(2x − 5) = 4x + 7.",
+    "right": "x = 11",
     "wrong": [
-     "24",
-     "25"
+     "x = −4",
+     "x = 1",
+     "x = 6"
     ],
-    "why": "A quarter of 84 is 21."
+    "why": "6x − 15 = 4x + 7, so 2x = 22. A student who answers 6 did not multiply the 5 by 3."
+   },
+   {
+    "question": "Year 9 question: A 2.5 m ladder leans on a wall. Its foot is 0.7 m from the wall. How high up the wall does it reach?",
+    "right": "2.4 m",
+    "wrong": [
+     "1.8 m",
+     "2.6 m",
+     "3.2 m"
+    ],
+    "why": "2.5² − 0.7² = 5.76, and its square root is 2.4. A student who answers 1.8 m subtracted the lengths."
+   },
+   {
+    "question": "Language question: There are several girls and one teacher. Which sentence is correct?",
+    "right": "The girls’ bags were on the teacher’s desk.",
+    "wrong": [
+     "The girl’s bags were on the teachers’ desk.",
+     "The girls bags’ were on the teacher’s desk.",
+     "The girls’ bags were on the teachers desk."
+    ],
+    "why": "For several girls the apostrophe goes after the s. For one teacher it goes before."
+   },
+   {
+    "question": "Reading question: “‘Of course I’m not worried,’ said Dad, checking his phone for the fifth time.” What does this suggest?",
+    "right": "Dad is worried but does not want to say so",
+    "wrong": [
+     "Dad is not worried at all",
+     "Dad is bored with waiting",
+     "Dad has lost his phone"
+    ],
+    "why": "What he does shows more than what he says. Ask which words prove it."
+   },
+   {
+    "question": "A Year 5 story has a strong idea, but it is one block and nearly every sentence starts with “Then”. What do you teach first?",
+    "right": "Paragraphs and different ways to start a sentence",
+    "wrong": [
+     "A more exciting plot",
+     "Longer and harder words",
+     "Writing twice as much, so there is more to mark"
+    ],
+    "why": "The idea is already strong. Marks are being lost on paragraphs, sentence structure and cohesion."
+   },
+   {
+    "question": "A parent sees “Developing” in numeracy and asks if their child has failed. What do you say?",
+    "right": "No. They are working towards what is expected, and this is our next step",
+    "wrong": [
+     "Yes, but it is only one test and they can sit it again next year",
+     "No, Developing means above average",
+     "It does not matter, so do not worry"
+    ],
+    "why": "No one passes or fails. Be honest about the level, and always give a next step."
    }
-  ]
+  ],
+  "revision": 2
  },
  {
   "id": "course-oc",
@@ -644,7 +892,7 @@
   "id": "course-sel",
   "title": "Selective High School",
   "summary": "NSW, Year 6 for Year 7 · next 13 or 14 May 2027",
-  "minutes": 10,
+  "minutes": 20,
   "section": "work",
   "course": {
    "states": [
@@ -664,25 +912,25 @@
      ],
      [
       "Reading",
-      "17, some with several parts",
+      "17, with 38 answers in total",
       "45 min",
       "25%"
      ],
      [
       "Mathematical reasoning",
-      "35",
+      "35, each with 5 choices",
       "40 min",
       "25%"
      ],
      [
       "Thinking skills",
-      "40",
+      "40, each with 4 choices",
       "40 min",
       "25%"
      ],
      [
       "Writing",
-      "1 typed task",
+      "1 task, typed",
       "30 min",
       "25%"
      ]
@@ -693,13 +941,211 @@
     "kind": "list",
     "rows": [
      [
-      "No calculators or dictionaries."
+      "The four sections are taken one after another on a computer. Paper for working out is provided."
      ],
      [
-      "Writing is marked on ideas, purpose and audience, then structure, grammar and vocabulary."
+      "Rulers, calculators and dictionaries are not allowed."
      ],
      [
-      "Writing off the topic loses marks."
+      "Three reading questions have several parts, which is why 17 questions need 38 answers."
+     ],
+     [
+      "Writing now counts as much as maths. A student who never practises it gives away a quarter of the result."
+     ],
+     [
+      "Writing that does not address the topic gets lower marks, however good it is."
+     ]
+    ]
+   },
+   {
+    "heading": "What each section really tests",
+    "kind": "table",
+    "rows": [
+     [
+      "Section",
+      "What the student must do",
+      "What to teach"
+     ],
+     [
+      "Reading",
+      "Compare texts, read poems closely and see what a writer implies",
+      "Prove each answer with words from the text"
+     ],
+     [
+      "Mathematical reasoning",
+      "Combine two or three ideas in a problem they have not seen",
+      "Write down what is known, choose a method, then check every condition"
+     ],
+     [
+      "Thinking skills",
+      "Judge arguments and solve puzzles using only the facts given",
+      "Name the conclusion and the reasons before looking at the choices"
+     ],
+     [
+      "Writing",
+      "Write for a set purpose and reader in 30 minutes",
+      "Decide who is reading and why before writing a word"
+     ]
+    ]
+   },
+   {
+    "heading": "Maths: what comes up",
+    "kind": "table",
+    "rows": [
+     [
+      "Topic",
+      "What makes it hard"
+     ],
+     [
+      "Fractions, ratio and percentages",
+      "The whole changes part of the way through"
+     ],
+     [
+      "Averages",
+      "Working from the total, not from the average"
+     ],
+     [
+      "Number",
+      "Multiples, remainders and digits, with several conditions at once"
+     ],
+     [
+      "Unknowns and balance",
+      "Two facts that must be compared or combined"
+     ],
+     [
+      "Measurement",
+      "Faulty clocks and scales, and shapes made of other shapes"
+     ],
+     [
+      "Space",
+      "Painted cubes, nets, reflections and views from another side"
+     ],
+     [
+      "Statements 1, 2 and 3",
+      "Each statement must be tested on its own"
+     ]
+    ]
+   },
+   {
+    "heading": "Thinking skills: the main types",
+    "kind": "table",
+    "rows": [
+     [
+      "Question type",
+      "What to ask the student",
+      "Common trap"
+     ],
+     [
+      "Main conclusion",
+      "What does the writer want us to accept?",
+      "Choosing one of the reasons"
+     ],
+     [
+      "Weakens or strengthens",
+      "Does this change how far we believe the conclusion?",
+      "Choosing a fact that is on the topic but changes nothing"
+     ],
+     [
+      "Flaw in the reasoning",
+      "What else could explain the evidence?",
+      "Saying the conclusion is false, not that it is unproven"
+     ],
+     [
+      "Must be true",
+      "Can you build one case where it fails?",
+      "Choosing something likely"
+     ],
+     [
+      "Order, truth and codes",
+      "Have you listed every possible case?",
+      "Stopping at the first case that works"
+     ]
+    ]
+   },
+   {
+    "heading": "Writing: how to use 30 minutes",
+    "kind": "table",
+    "rows": [
+     [
+      "Time",
+      "What to do"
+     ],
+     [
+      "First 5 minutes",
+      "Read the task twice. Note the form, the reader and the purpose. Plan three or four parts"
+     ],
+     [
+      "Next 20 minutes",
+      "Write, keeping to the plan. Give each part its own paragraph"
+     ],
+     [
+      "Last 5 minutes",
+      "Check the ending, then sentences, punctuation and spelling"
+     ]
+    ]
+   },
+   {
+    "heading": "Worked example: maths",
+    "kind": "text",
+    "rows": [
+     [
+      "Three quarters of the students in a club are girls. After 6 more boys join, two thirds are girls. How many girls are there?"
+     ],
+     [
+      "The number of girls does not change, so build everything on it."
+     ],
+     [
+      "At first the boys are one third of the number of girls. Afterwards the boys are one half of the number of girls."
+     ],
+     [
+      "The difference, one half less one third, is one sixth of the girls. That is 6 boys, so there are 36 girls."
+     ],
+     [
+      "Check it: 36 girls and 12 boys is three quarters girls. 36 girls and 18 boys is two thirds girls."
+     ]
+    ]
+   },
+   {
+    "heading": "Worked example: thinking skills",
+    "kind": "text",
+    "rows": [
+     [
+      "“Students who eat breakfast get better marks. So if every student ate breakfast, everyone’s marks would go up.” What is wrong with this?"
+     ],
+     [
+      "Separate the evidence from the conclusion. The evidence is that two things happen together. The conclusion is that one causes the other."
+     ],
+     [
+      "Ask what else could explain it. Students who eat breakfast may also sleep more or have more help at home."
+     ],
+     [
+      "So the flaw is treating a link as a cause. The conclusion might still be true. It has just not been shown."
+     ]
+    ]
+   },
+   {
+    "heading": "What you see and what to do",
+    "kind": "table",
+    "rows": [
+     [
+      "You see",
+      "Do this"
+     ],
+     [
+      "A lovely story that ignores the task",
+      "Have them underline the form, reader and purpose before planning"
+     ],
+     [
+      "The same memorised story for every task",
+      "Give a task it cannot fit, such as a letter or advice sheet"
+     ],
+     [
+      "Answers from general knowledge in thinking skills",
+      "Ask them to point to the fact in the question"
+     ],
+     [
+      "Many blanks at the end",
+      "Practise leaving a hard question and coming back"
      ]
     ]
    }
@@ -708,61 +1154,124 @@
    [
     "Test format, NSW Department of Education",
     "https://education.nsw.gov.au/schooling/students/oc-and-shs/going-to-a-selective-high-school/get-ready-for-the-selective-high-school-placement-test"
+   ],
+   [
+    "Practice tests, NSW Department of Education",
+    "https://education.nsw.gov.au/schooling/parents-and-carers/choosing-a-school-setting/selective-high-schools/placement-test/selective-high-school-practice-tests"
    ]
   ],
   "quiz": [
    {
-    "question": "How much of the result is writing?",
-    "right": "25%",
+    "question": "The task asks for an advice sheet for new Year 7 students. A student writes an exciting story about a first day at school. What do you tell them?",
+    "right": "It must do what the task asks: give advice to new students",
     "wrong": [
-     "10%",
-     "50%"
+     "The story is fine if the writing is strong",
+     "Keep the story, and add two or three facts about the school",
+     "Make the story longer so it scores more"
     ],
-    "why": "All four sections are equal."
+    "why": "Writing that does not address the topic gets lower marks. Form, reader and purpose come first."
    },
    {
-    "question": "A student writes a lovely story that ignores the prompt. What happens?",
-    "right": "It gets lower marks",
+    "question": "Student question: Ava and Ben have stickers in the ratio 5 : 3. Ava gives Ben 12 stickers and then they have the same number. How many stickers do they have altogether?",
+    "right": "96",
     "wrong": [
-     "It gets full marks for creativity",
-     "It is not marked at all"
+     "48",
+     "64",
+     "72",
+     "120"
     ],
-    "why": "Teach students to answer the task."
+    "why": "Giving 12 away closes a gap of 24. The gap is 2 parts, so a part is 12 and 8 parts are 96. A student who answers 48 thought the gap was 12."
    },
    {
-    "question": "How long is the thinking skills section?",
-    "right": "40 minutes for 40 questions",
+    "question": "Student question: The average of five numbers is 18. One number is removed and the average of the other four is 16. Which number was removed?",
+    "right": "26",
     "wrong": [
-     "30 minutes for 30 questions",
-     "45 minutes for 17 questions"
+     "2",
+     "18",
+     "20",
+     "24"
     ],
-    "why": "One minute a question."
+    "why": "The totals are 5 × 18 = 90 and 4 × 16 = 64, so the number was 26. A student who answers 2 took one average from the other."
    },
    {
-    "question": "A tank is one third full. After adding 20 litres it is three quarters full. How much does it hold?",
-    "right": "48 litres",
+    "question": "Student question: How many whole numbers from 1 to 100 are multiples of 4 or of 6, but not of both?",
+    "right": "25",
     "wrong": [
-     "60 litres",
-     "40 litres"
+     "17",
+     "29",
+     "33",
+     "41"
     ],
-    "why": "20 litres is 5/12 of the tank."
+    "why": "There are 25 multiples of 4 and 16 of 6. The 8 multiples of 12 are in both lists, so 17 + 8 = 25. A student who answers 33 left the shared ones in."
    },
    {
-    "question": "“If it rains, sport is cancelled. Sport was cancelled, so it rained.” What is wrong?",
-    "right": "Sport could be cancelled for another reason",
+    "question": "Student question: Ana, Ben and Cal ran a race with no ties. Ana says, “I beat Ben.” Ben says, “I beat Cal.” Cal says, “I beat Ana.” Exactly one of them is wrong. Which finishing order is not possible?",
+    "right": "Ben, Ana, Cal",
     "wrong": [
-     "Nothing is wrong",
-     "Sport is never cancelled"
+     "Ana, Ben, Cal",
+     "Ben, Cal, Ana",
+     "Cal, Ana, Ben"
     ],
-    "why": "Rain is one cause, not the only one."
+    "why": "In the order Ben, Ana, Cal, both Ana and Cal are wrong. In each of the other orders only one person is."
+   },
+   {
+    "question": "Student question: “Accidents in our town fell by a quarter after speed cameras were put up. The cameras have made our roads safer.” Which fact most weakens this argument?",
+    "right": "Accidents fell by the same amount in nearby towns with no cameras",
+    "wrong": [
+     "The cameras cost the town much more than was first planned",
+     "Some drivers do not like the cameras",
+     "A few accidents still happen in the town"
+    ],
+    "why": "If towns without cameras improved just as much, something else may be the cause."
+   },
+   {
+    "question": "Student question: “Most students finish sport at 5:30, but the library shuts at 5. A library that is closed when people are free is of little use. It should stay open later.” What is the main conclusion?",
+    "right": "The library should stay open later",
+    "wrong": [
+     "Most students finish sport at 5:30",
+     "A library that is closed is of little use",
+     "The library shuts at 5"
+    ],
+    "why": "The other three are the reasons. Ask which sentence the rest are there to support."
+   },
+   {
+    "question": "Student question: “The harbour wears its evening gold / like something borrowed, to return.” What do these lines suggest about the light?",
+    "right": "It is beautiful, but it will not last long",
+    "wrong": [
+     "It belongs to someone rich",
+     "It is weaker than on other evenings",
+     "It will be paid for the next day"
+    ],
+    "why": "Something borrowed has to be given back. A student who chooses “rich” took “gold” literally."
+   },
+   {
+    "question": "In thinking skills, a student keeps choosing what is true in real life. What do you teach?",
+    "right": "Use only the facts given in the question",
+    "wrong": [
+     "Read more about science and the news",
+     "Choose the answer with the most detail",
+     "Trust what you already know, and use the facts as a check"
+    ],
+    "why": "No earlier knowledge is needed. A choice can be true and still not follow from the facts."
+   },
+   {
+    "question": "A student plans for 15 of the 30 writing minutes and never reaches the ending. What do you change first?",
+    "right": "Plan for about 5 minutes and keep a few at the end to check",
+    "wrong": [
+     "Stop planning and start writing at once",
+     "Learn one story by heart and use it every time",
+     "Keep the plan and leave out the ending"
+    ],
+    "why": "A short plan keeps the writing on task and leaves time for a finished piece."
    }
-  ]
+  ],
+  "revision": 2
  },
  {
   "id": "course-vsel",
   "title": "Selective Entry (Victoria)",
   "summary": "Year 8 for Year 9 · next 5 June 2027",
-  "minutes": 10,
+  "minutes": 20,
   "section": "work",
   "course": {
    "states": [
@@ -806,16 +1315,198 @@
     "kind": "list",
     "rows": [
      [
-      "It is on paper and answered in pen, with no calculator or dictionary."
+      "It is on paper. Answers are shaded in pen in an answer booklet, so practise shading and correcting carefully."
      ],
      [
-      "The full visit takes about four hours."
+      "Calculators, dictionaries and extra paper are not allowed."
+     ],
+     [
+      "The content does not go past Year 8. The difficulty comes from how the ideas are used."
+     ],
+     [
+      "The exam takes 2 hours 35 minutes, and the whole visit about four hours."
+     ],
+     [
+      "A printed admission ticket and a photo ID are required. Without the ticket a student cannot sit the exam."
      ],
      [
       "The official pages do not give the number of multiple choice questions, so do not quote one."
      ],
      [
-      "It is not the NSW Selective test, which is for Year 6."
+      "It is not the NSW Selective test, which is for Year 6 and on a computer."
+     ]
+    ]
+   },
+   {
+    "heading": "What each part tests",
+    "kind": "table",
+    "rows": [
+     [
+      "Part",
+      "What the student must do",
+      "What to teach"
+     ],
+     [
+      "Mathematics",
+      "Use Year 8 maths in real situations",
+      "Set out each step, and estimate before calculating"
+     ],
+     [
+      "Quantitative reasoning",
+      "See the rule in numbers, patterns and shapes",
+      "Test a rule on every term, not only the first two"
+     ],
+     [
+      "Reading",
+      "Find information, then interpret and judge it",
+      "Say what the writer thinks, and which words show it"
+     ],
+     [
+      "Verbal reasoning",
+      "Work with word meanings, links and logic",
+      "Put the link between two words into a sentence"
+     ],
+     [
+      "Writing",
+      "Give clear, organised ideas in two tasks",
+      "Plan quickly, and finish both"
+     ]
+    ]
+   },
+   {
+    "heading": "Maths: where marks are lost",
+    "kind": "table",
+    "rows": [
+     [
+      "Topic",
+      "Common trap"
+     ],
+     [
+      "Percentages",
+      "Adding percentages that are taken from different amounts"
+     ],
+     [
+      "Speed and rates",
+      "Averaging two speeds instead of using total distance and total time"
+     ],
+     [
+      "Algebra",
+      "Losing a minus sign when expanding a bracket"
+     ],
+     [
+      "Probability",
+      "Not listing every possible result"
+     ],
+     [
+      "Patterns",
+      "Finding a rule that fits only the first terms"
+     ]
+    ]
+   },
+   {
+    "heading": "Verbal reasoning: the main types",
+    "kind": "table",
+    "rows": [
+     [
+      "Question type",
+      "What to ask",
+      "Common trap"
+     ],
+     [
+      "Word pairs",
+      "How does the first word go with the second?",
+      "Choosing a word that is only on the same topic"
+     ],
+     [
+      "Odd one out",
+      "What do the others share?",
+      "Judging by the sound or length of the word"
+     ],
+     [
+      "All, some and none",
+      "Can you draw circles to show it?",
+      "Reading “some” as “all”"
+     ]
+    ]
+   },
+   {
+    "heading": "Worked example: maths",
+    "kind": "text",
+    "rows": [
+     [
+      "Pump A fills a tank in 6 hours and pump B in 3 hours. How long do they take together?"
+     ],
+     [
+      "Think about one hour. Pump A fills one sixth of the tank and pump B fills one third."
+     ],
+     [
+      "Together they fill one sixth plus two sixths, which is one half. So the tank takes 2 hours."
+     ],
+     [
+      "Check that it makes sense: together they must be faster than pump B alone, so an answer of 4.5 hours cannot be right."
+     ]
+    ]
+   },
+   {
+    "heading": "Worked example: verbal reasoning",
+    "kind": "text",
+    "rows": [
+     [
+      "Author is to novel as composer is to …"
+     ],
+     [
+      "Make a sentence: an author creates a novel. So a composer creates a symphony."
+     ],
+     [
+      "“Piano” is on the topic, but a composer does not create a piano. The sentence shows why it is wrong."
+     ]
+    ]
+   },
+   {
+    "heading": "Writing: two tasks in 40 minutes",
+    "kind": "table",
+    "rows": [
+     [
+      "Step",
+      "What to do"
+     ],
+     [
+      "Share the time",
+      "Give each task about half, unless the paper says something else"
+     ],
+     [
+      "Plan",
+      "Two or three minutes: the main idea and the order"
+     ],
+     [
+      "Write",
+      "Short, clear paragraphs, each with one idea"
+     ],
+     [
+      "Stop",
+      "Move to the second task even if the first could be better"
+     ]
+    ]
+   },
+   {
+    "heading": "What you see and what to do",
+    "kind": "table",
+    "rows": [
+     [
+      "You see",
+      "Do this"
+     ],
+     [
+      "Strong in class, slow on paper",
+      "Weekly timed sets, with a rule for when to move on"
+     ],
+     [
+      "Second writing task missing",
+      "Practise two short tasks back to back"
+     ],
+     [
+      "Working done only in the head",
+      "Ask for one written line for each step"
      ]
     ]
    }
@@ -832,57 +1523,113 @@
   ],
   "quiz": [
    {
-    "question": "Who sits this exam, and how?",
-    "right": "Year 8 students, on paper",
+    "question": "A parent asks how many maths questions there are. What do you say?",
+    "right": "The official pages give the time, 60 minutes, but not the number",
     "wrong": [
-     "Year 6 students, on a computer",
-     "Year 8 students, on a computer"
+     "60, so one a minute",
+     "50, the same as last year",
+     "35, the same as in NSW"
     ],
-    "why": "It is for entry to Year 9."
+    "why": "Do not guess. Point families to the official pages."
    },
    {
-    "question": "How many writing tasks are there?",
-    "right": "Two, in 40 minutes",
+    "question": "Student question: A price goes up by 20% and then down by 20%. How does it compare with the first price?",
+    "right": "It is 4% lower",
     "wrong": [
-     "One, in 30 minutes",
-     "Three, in 60 minutes"
+     "It is the same",
+     "It is 4% higher",
+     "It is 2% lower"
     ],
-    "why": "Planning quickly matters."
+    "why": "$100 becomes $120, then $96. The second 20% is taken from a larger amount."
    },
    {
-    "question": "What comes next? 3, 7, 15, 31, …",
-    "right": "63",
+    "question": "Student question: Sam rides 60 km at 40 km/h and rides back at 60 km/h. What is the average speed for the whole trip?",
+    "right": "48 km/h",
     "wrong": [
-     "47",
-     "62"
+     "45 km/h",
+     "50 km/h",
+     "52 km/h"
     ],
-    "why": "Double and add 1."
+    "why": "120 km takes 1.5 + 1 = 2.5 hours, which is 48 km/h. A student who answers 50 averaged the two speeds."
    },
    {
-    "question": "Reluctant is to eager as scarce is to …",
-    "right": "plentiful",
+    "question": "Student question: What is the 10th number in the pattern 2, 6, 12, 20, 30, …?",
+    "right": "110",
     "wrong": [
-     "rare",
-     "careful"
+     "90",
+     "100",
+     "132"
     ],
-    "why": "They are opposites."
+    "why": "The numbers are 1 × 2, 2 × 3, 3 × 4 and so on, so the 10th is 10 × 11. A student who answers 90 stopped at the 9th."
    },
    {
-    "question": "Solve 5 − 2x = 11.",
-    "right": "x = −3",
+    "question": "Student question: Two ordinary dice are rolled. What is the chance that the total is 9 or more?",
+    "right": "5/18",
     "wrong": [
-     "x = 3",
-     "x = −8"
+     "1/4",
+     "1/6",
+     "1/3"
     ],
-    "why": "−2x = 6, so x = −3."
+    "why": "There are 4, 3, 2 and 1 ways to make 9, 10, 11 and 12. That is 10 of 36. A student who answers 1/6 left out the total of 9."
+   },
+   {
+    "question": "Student question: Drought is to rain as famine is to …",
+    "right": "food",
+    "wrong": [
+     "hunger",
+     "farm",
+     "thirst"
+    ],
+    "why": "A drought is a lack of rain, and a famine is a lack of food. “Hunger” is what a famine causes."
+   },
+   {
+    "question": "Student question: Which word does not belong with the others?",
+    "right": "evasive",
+    "wrong": [
+     "candid",
+     "frank",
+     "blunt"
+    ],
+    "why": "The other three describe someone who speaks openly. Someone evasive avoids the question."
+   },
+   {
+    "question": "Student question: No poets are engineers. Some engineers are musicians. Which must be true?",
+    "right": "Some musicians are not poets",
+    "wrong": [
+     "No musicians are poets",
+     "Some poets are musicians",
+     "All musicians are engineers"
+    ],
+    "why": "The musicians who are engineers cannot be poets. We know nothing about the other musicians."
+   },
+   {
+    "question": "A student spends 30 of the 40 writing minutes on the first task. What do you teach?",
+    "right": "Give each task about half the time and move on",
+    "wrong": [
+     "Finish the first task perfectly, because first impressions count most",
+     "Write both tasks without a plan",
+     "Do only the task they like best"
+    ],
+    "why": "Two sound answers are safer than one polished answer and one that is barely started."
+   },
+   {
+    "question": "A family has bought NSW Selective practice papers for this exam. What is the best advice?",
+    "right": "Use a few for practice, but that test is for Year 6 and has other sections",
+    "wrong": [
+     "They are the same test, so use only these",
+     "They are harder than this exam, so they are the best practice there is",
+     "Do no practice at all"
+    ],
+    "why": "Some puzzles are useful, but the level and format differ. ACER’s own samples show the right style."
    }
-  ]
+  ],
+  "revision": 2
  },
  {
   "id": "course-hsc",
   "title": "HSC English and maths",
   "summary": "NSW, Year 12 · first exam on the new syllabuses is 2027",
-  "minutes": 10,
+  "minutes": 20,
   "section": "work",
   "course": {
    "states": [
@@ -897,32 +1644,38 @@
      [
       "Paper",
       "Working time",
-      "Marks"
+      "Marks",
+      "How it is set out"
      ],
      [
       "English Paper 1",
       "1 h 30 min",
-      "40"
+      "40",
+      "Short answers on unseen texts (20), one essay (20)"
      ],
      [
       "English Paper 2",
       "2 h",
-      "60"
+      "60",
+      "Three sections of 20"
      ],
      [
       "Mathematics Standard 2",
       "2 h 30 min",
-      "100"
+      "100",
+      "Multiple choice (15), written answers (85)"
      ],
      [
       "Mathematics Advanced",
       "3 h",
-      "100"
+      "100",
+      "Multiple choice (10), written answers (90)"
      ],
      [
       "Mathematics Extension 1",
       "2 h",
-      "70"
+      "70",
+      "Multiple choice (10), written answers (60)"
      ]
     ]
    },
@@ -931,13 +1684,169 @@
     "kind": "list",
     "rows": [
      [
-      "The 2027 HSC is the first for the new English and maths syllabuses."
-     ],
-     [
-      "Check that an older practice paper still fits before you use it."
+      "The 2027 HSC is the first for the new English and maths syllabuses. Check that an older practice question still fits before you use it."
      ],
      [
       "Reading time is extra: 10 minutes, or 5 for English Paper 2."
+     ],
+     [
+      "Every maths paper comes with a reference sheet, and NESA-approved calculators are allowed."
+     ],
+     [
+      "Year 11 work is assumed in Mathematics Advanced, and it can be examined."
+     ],
+     [
+      "Mathematics Advanced has at least two questions worth 4 or 5 marks. These need clear working, not only an answer."
+     ]
+    ]
+   },
+   {
+    "heading": "English Advanced: what each section wants",
+    "kind": "table",
+    "rows": [
+     [
+      "Section",
+      "What the student must do",
+      "Common trap"
+     ],
+     [
+      "Paper 1, short answers",
+      "Say how an unseen text creates meaning, in proportion to the marks",
+      "Naming a technique without saying what it does"
+     ],
+     [
+      "Paper 1, essay",
+      "Answer the question using the prescribed text",
+      "A learnt essay that never mentions the question"
+     ],
+     [
+      "Paper 2, textual conversations",
+      "Show how two texts speak to each other",
+      "Writing about one text, then the other"
+     ],
+     [
+      "Paper 2, critical study",
+      "Give a personal, well-supported judgement of one text",
+      "Retelling the plot or repeating critics"
+     ],
+     [
+      "Paper 2, craft of writing",
+      "Write for a purpose, and explain choices if asked",
+      "A piece that ignores the stimulus"
+     ]
+    ]
+   },
+   {
+    "heading": "Using the time",
+    "kind": "table",
+    "rows": [
+     [
+      "Paper",
+      "Plan for"
+     ],
+     [
+      "English Paper 1",
+      "About 45 minutes for each section"
+     ],
+     [
+      "English Paper 2",
+      "About 40 minutes for each section"
+     ],
+     [
+      "Mathematics Standard 2",
+      "About 1.5 minutes a mark"
+     ],
+     [
+      "Mathematics Advanced",
+      "Just under 2 minutes a mark"
+     ],
+     [
+      "Mathematics Extension 1",
+      "About 1.7 minutes a mark"
+     ]
+    ]
+   },
+   {
+    "heading": "Maths: where marks are lost",
+    "kind": "table",
+    "rows": [
+     [
+      "Topic",
+      "Common trap"
+     ],
+     [
+      "Calculus",
+      "Forgetting the product or chain rule, or the sign of an area below the axis"
+     ],
+     [
+      "Financial maths",
+      "Using the yearly rate with monthly periods"
+     ],
+     [
+      "Statistics",
+      "Reading the wrong tail of the normal curve"
+     ],
+     [
+      "Trigonometry",
+      "Finding one solution and missing the rest"
+     ],
+     [
+      "Counting (Extension 1)",
+      "Counting the same arrangement twice"
+     ]
+    ]
+   },
+   {
+    "heading": "Worked example: maths",
+    "kind": "text",
+    "rows": [
+     [
+      "Advanced: Find the equation of the tangent to y = x³ − 2x at the point where x = 1."
+     ],
+     [
+      "Find the point: y = 1 − 2 = −1, so it is (1, −1)."
+     ],
+     [
+      "Find the gradient: the derivative is 3x² − 2, which is 1 when x = 1."
+     ],
+     [
+      "Write the line: y + 1 = 1(x − 1), so y = x − 2."
+     ],
+     [
+      "Ask the student which mark each line earns. A student who writes only the answer risks all of them if it is wrong."
+     ]
+    ]
+   },
+   {
+    "heading": "Worked example: English",
+    "kind": "text",
+    "rows": [
+     [
+      "Weak: “The writer uses a metaphor to make it more interesting.”"
+     ],
+     [
+      "Better: “Calling the house ‘a held breath’ suggests that everyone inside is waiting for something to go wrong.”"
+     ],
+     [
+      "The second sentence quotes, explains and links to an idea. Have the student rewrite three of their own sentences this way."
+     ]
+    ]
+   },
+   {
+    "heading": "Helping without doing it for them",
+    "kind": "list",
+    "rows": [
+     [
+      "Never write or rewrite any part of a school assessment."
+     ],
+     [
+      "Ask questions: What is your point here? Which words prove it?"
+     ],
+     [
+      "Mark practice work with the published marking guidelines, so students see what each mark needs."
+     ],
+     [
+      "If you are not sure about a syllabus point, check NESA before you teach it."
      ]
     ]
    }
@@ -950,61 +1859,125 @@
    [
     "NESA, English Advanced",
     "https://curriculum.nsw.edu.au/learning-areas/english/english-advanced-11-12-2024/assessment/hsc-examinations"
+   ],
+   [
+    "NESA, Mathematics Standard",
+    "https://curriculum.nsw.edu.au/learning-areas/mathematics/mathematics-standard-11-12-2024/assessment/hsc-examinations"
+   ],
+   [
+    "NESA, Mathematics Extension 1",
+    "https://curriculum.nsw.edu.au/learning-areas/mathematics/mathematics-extension-1-11-12-2024/assessment/hsc-examinations"
    ]
   ],
   "quiz": [
    {
-    "question": "Why be careful with a 2025 HSC maths paper?",
-    "right": "It was written for the old syllabus",
+    "question": "English Paper 2 has three sections. How should a student share the two hours?",
+    "right": "About 40 minutes each, because each is worth 20 marks",
     "wrong": [
-     "It is too long",
-     "Its answers are secret"
+     "An hour on the first section, because it sets the marker’s view of the student",
+     "30 minutes each, then half an hour to check",
+     "As long as each one needs"
     ],
-    "why": "2027 is the first exam on the new syllabus."
+    "why": "Equal marks should get equal time. The last few marks in one essay are harder to win than the first few in the next."
    },
    {
-    "question": "How many marks is English Paper 1?",
-    "right": "40",
+    "question": "A student writes a polished essay they learnt by heart. It never uses the words of the question. What do you teach?",
+    "right": "Build each paragraph around the question’s key ideas",
     "wrong": [
+     "Learn a second essay as well",
+     "Use longer quotations",
+     "Write a longer introduction"
+    ],
+    "why": "The essay is marked on how well it answers this question. Prepared ideas help only when they are shaped to it."
+   },
+   {
+    "question": "Advanced question: $500 is invested at the end of each month at 0.5% a month. Which gives the value after 12 months?",
+    "right": "500 × (1.005¹² − 1) ÷ 0.005",
+    "wrong": [
+     "500 × 12 × 1.005¹²",
+     "500 × 1.005¹²",
+     "500 × (1.005¹² − 1)"
+    ],
+    "why": "Each payment earns interest for a different time, so it is a sum of a series. A student who chooses 500 × 12 × 1.005¹² gave every payment a full year."
+   },
+   {
+    "question": "Advanced question: What is the derivative of x² ln x?",
+    "right": "2x ln x + x",
+    "wrong": [
+     "2x ln x",
+     "2",
+     "2x ln x + x²"
+    ],
+    "why": "Product rule: 2x × ln x + x² × 1/x. A student who answers 2 multiplied the two derivatives."
+   },
+   {
+    "question": "Standard 2 or Advanced question: Test scores are normally distributed with mean 62 and standard deviation 8. About what percentage of scores are above 78?",
+    "right": "2.5%",
+    "wrong": [
+     "5%",
+     "16%",
+     "47.5%"
+    ],
+    "why": "78 is two standard deviations above the mean. About 5% lie outside two, and only half of those are at the top."
+   },
+   {
+    "question": "Advanced question: What is the area enclosed by y = x² − 4 and the x-axis?",
+    "right": "32/3 square units",
+    "wrong": [
+     "−32/3 square units",
+     "16/3 square units",
+     "8/3 square units"
+    ],
+    "why": "The integral from −2 to 2 is −32/3 because the region is below the axis. An area is positive. A student who answers 16/3 found only half."
+   },
+   {
+    "question": "Extension 1 question: In how many ways can 5 people sit in a row if two of them must not sit together?",
+    "right": "72",
+    "wrong": [
+     "48",
      "60",
-     "100"
+     "96"
     ],
-    "why": "Two sections of 20."
+    "why": "There are 120 ways in all, and 48 with the two together. A student who answers 48 counted the ways that are not allowed."
    },
    {
-    "question": "How long is Mathematics Advanced?",
-    "right": "3 hours, plus reading time",
+    "question": "A student wants to practise with a 2023 HSC maths paper. What do you do?",
+    "right": "Check each question against the new syllabus first",
     "wrong": [
-     "2 hours, plus reading time",
-     "90 minutes, plus reading time"
+     "Use it all, because maths does not change",
+     "Tell them that papers from before 2027 are of no use now",
+     "Give it to them with the answers"
     ],
-    "why": "It is worth 100 marks."
+    "why": "2027 is the first HSC on the new syllabuses. Many old questions still fit, but not all."
    },
    {
-    "question": "$4,000 earns 5% a year, compounded yearly. What is it worth after 2 years?",
-    "right": "$4,410",
+    "question": "A student gives only the correct answer to a 4-mark maths question. What do you tell them?",
+    "right": "Show the reasoning, because marks are given for it",
     "wrong": [
-     "$4,400",
-     "$4,200"
+     "It is fine, because a correct answer always gets full marks",
+     "Write the answer twice to be safe",
+     "Leave these questions until last"
     ],
-    "why": "4,000 × 1.05 × 1.05."
+    "why": "Working can earn marks even when the final answer is wrong."
    },
    {
-    "question": "A student asks you to write part of an assessment. What do you do?",
-    "right": "Say no, and help them plan it themselves",
+    "question": "A student asks you to rewrite two paragraphs of a school assessment “so it flows”. What do you do?",
+    "right": "Point out where it is unclear and let them rewrite it",
     "wrong": [
-     "Write only the introduction",
-     "Write it, if the parent agrees"
+     "Rewrite them and highlight your changes",
+     "Rewrite one as a model, and let them do the other",
+     "Tell them to use an AI tool"
     ],
-    "why": "Feedback on their own work is fine."
+    "why": "It has to be their own work. Good questions teach them to fix it themselves."
    }
-  ]
+  ],
+  "revision": 2
  },
  {
   "id": "course-vce",
   "title": "VCE English and maths",
   "summary": "Victoria, Year 12",
-  "minutes": 10,
+  "minutes": 20,
   "section": "work",
   "course": {
    "states": [
@@ -1019,32 +1992,50 @@
      [
       "Exam",
       "Writing time",
-      "Marks"
+      "Marks",
+      "Calculator"
      ],
      [
       "English",
       "3 h",
-      "60"
+      "60",
+      "No"
      ],
      [
       "General Mathematics 1",
       "1 h 30 min",
-      "40"
+      "40",
+      "Yes"
      ],
      [
       "General Mathematics 2",
       "1 h 30 min",
-      "60"
+      "60",
+      "Yes"
+     ],
+     [
+      "Mathematical Methods 1",
+      "1 h",
+      "40",
+      "No, and no notes"
+     ],
+     [
+      "Mathematical Methods 2",
+      "2 h",
+      "80",
+      "Yes"
      ],
      [
       "Specialist Mathematics 1",
       "1 h",
-      "40"
+      "40",
+      "No, and no notes"
      ],
      [
       "Specialist Mathematics 2",
       "2 h",
-      "80"
+      "80",
+      "Yes"
      ]
     ]
    },
@@ -1053,13 +2044,159 @@
     "kind": "list",
     "rows": [
      [
-      "Each exam also has 15 minutes of reading time."
+      "Each exam also has 15 minutes of reading time. Teach students to use it to plan, not only to read."
      ],
      [
-      "From 2027, CAS calculators must be in a restricted mode, so students need to practise that way."
+      "From 2027, CAS calculators must be in a restricted mode in exams, so students need to practise that way."
      ],
      [
-      "Mathematical Methods Exam 1 allows no calculator. Exam 2 does."
+      "Methods Exam 2 has 20 multiple choice questions and 60 marks of longer questions. One bound reference is allowed."
+     ],
+     [
+      "Methods gives students a formula sheet. They still need to know when to use each formula."
+     ],
+     [
+      "Students may use a dictionary in the English exam."
+     ]
+    ]
+   },
+   {
+    "heading": "English: three sections of 20 marks",
+    "kind": "table",
+    "rows": [
+     [
+      "Section",
+      "What the student must do",
+      "Common trap"
+     ],
+     [
+      "A: response to a text",
+      "Argue a view on one of two topics, using the text closely",
+      "Retelling the story, or simply agreeing with the topic"
+     ],
+     [
+      "B: creating a text",
+      "Write for a clear purpose, using the framework, its title and at least one stimulus",
+      "A learnt piece that ignores the title"
+     ],
+     [
+      "C: argument and language",
+      "Show how an unseen text tries to persuade its audience",
+      "Listing techniques, or giving their own opinion"
+     ]
+    ]
+   },
+   {
+    "heading": "Methods: where marks are lost",
+    "kind": "table",
+    "rows": [
+     [
+      "Topic",
+      "Common trap"
+     ],
+     [
+      "Calculus",
+      "Not saying whether a point is a maximum or a minimum"
+     ],
+     [
+      "Trigonometric equations",
+      "Missing solutions when the angle is 2x or 3x"
+     ],
+     [
+      "Functions",
+      "Forgetting the domain, above all for an inverse"
+     ],
+     [
+      "Probability",
+      "Reading “at least one” as “exactly one”"
+     ],
+     [
+      "Exam 2",
+      "Writing calculator commands, not mathematics"
+     ]
+    ]
+   },
+   {
+    "heading": "General Mathematics: where marks are lost",
+    "kind": "table",
+    "rows": [
+     [
+      "Topic",
+      "Common trap"
+     ],
+     [
+      "Loans",
+      "Using the yearly rate for a month"
+     ],
+     [
+      "Data",
+      "Mixing up which variable explains the other"
+     ],
+     [
+      "Rounding",
+      "Rounding too early, or not as the question asks"
+     ]
+    ]
+   },
+   {
+    "heading": "Worked example: Methods",
+    "kind": "text",
+    "rows": [
+     [
+      "The function f(x) = √(x − 3) + 1 has an inverse. Find its rule and its domain."
+     ],
+     [
+      "Swap x and y: x = √(y − 3) + 1."
+     ],
+     [
+      "Make y the subject: y = (x − 1)² + 3."
+     ],
+     [
+      "The domain of the inverse is the range of f, so x ≥ 1. Without that, the answer is a whole parabola, which is wrong."
+     ],
+     [
+      "Ask “which half?” every time a student squares to find an inverse."
+     ]
+    ]
+   },
+   {
+    "heading": "Worked example: English, Section C",
+    "kind": "text",
+    "rows": [
+     [
+      "Weak: “The writer uses statistics to persuade the reader.”"
+     ],
+     [
+      "Better: “By noting that ‘nine in ten’ parents already agree, the writer makes any reader who does not feel like the odd one out.”"
+     ],
+     [
+      "The second names the evidence, the audience and the effect. Those three make a good checklist."
+     ]
+    ]
+   },
+   {
+    "heading": "What you see and what to do",
+    "kind": "table",
+    "rows": [
+     [
+      "You see",
+      "Do this"
+     ],
+     [
+      "Strong with CAS, weak in Exam 1",
+      "Short sets by hand every week: exact values, fractions, calculus"
+     ],
+     [
+      "Section A runs over time",
+      "Set an hour for each section and practise stopping"
+     ],
+     [
+      "Right method, lost marks",
+      "Mark together with a VCAA examination report, line by line"
+     ],
+     [
+      "Asking you to fix a school task",
+      "Ask questions and point to problems, but never write any of it"
      ]
     ]
    }
@@ -1068,61 +2205,129 @@
    [
     "VCAA, Mathematical Methods",
     "https://vcaa.vic.edu.au/assessment/vce/examination-specifications-past-examinations-and-examination-reports/mathematical-methods"
+   ],
+   [
+    "VCAA, Methods Exam 1 (2026)",
+    "https://www.vcaa.vic.edu.au/sites/default/files/2026-12/2026-MathMethods1.pdf"
+   ],
+   [
+    "VCAA, Methods Exam 2 (2026)",
+    "https://www.vcaa.vic.edu.au/sites/default/files/2026-12/2026-MathMethods2.pdf"
+   ],
+   [
+    "VCAA, sample English exam",
+    "https://www.vcaa.vic.edu.au/sites/default/files/Documents/exams/english/english-samp-w.pdf"
    ]
   ],
   "quiz": [
    {
-    "question": "Which Mathematical Methods exam allows a calculator?",
-    "right": "Exam 2 only",
+    "question": "Which is true of Mathematical Methods Exam 1?",
+    "right": "It has 40 marks in 1 hour, with no calculator and no notes",
     "wrong": [
-     "Exam 1 only",
-     "Both"
+     "It has 80 marks in 2 hours, with CAS",
+     "It has 40 marks in 1 hour, with one bound reference",
+     "It has 60 marks in 90 minutes, with no calculator"
     ],
-    "why": "Exam 1 has no calculator and no notes."
+    "why": "The bound reference and CAS are for Exam 2 only."
    },
    {
-    "question": "What changes for CAS calculators in 2027?",
-    "right": "They must be in a restricted mode",
+    "question": "Methods question: What are the stationary points of y = x³ − 3x²?",
+    "right": "A maximum at (0, 0) and a minimum at (2, −4)",
     "wrong": [
-     "They are banned",
-     "Any model is allowed"
+     "A minimum at (0, 0) and a maximum at (2, −4)",
+     "Only a minimum at (2, −4)",
+     "Points at (0, 0) and (3, 0)"
     ],
-    "why": "Practise in that mode."
+    "why": "3x² − 6x is zero at 0 and 2, and changes from positive to negative at 0. A student who gives (3, 0) solved y = 0."
    },
    {
-    "question": "How long is the VCE English exam?",
-    "right": "3 hours, plus reading time",
+    "question": "Methods question: X is binomial with n = 4 and p = 1/3. What is the probability that X is at least 1?",
+    "right": "65/81",
     "wrong": [
-     "2 hours, plus reading time",
-     "90 minutes, plus reading time"
+     "16/81",
+     "32/81",
+     "80/81"
     ],
-    "why": "Three sections of 20 marks."
+    "why": "Take the chance of none, (2/3)⁴ = 16/81, from 1. A student who answers 32/81 found exactly one."
    },
    {
-    "question": "Where are the stationary points of y = x³ − 3x?",
-    "right": "x = 1 and x = −1",
+    "question": "Methods question: Solve sin(2x) = 1/2 for 0 ≤ x ≤ π.",
+    "right": "x = π/12 and 5π/12",
     "wrong": [
-     "x = 0 and x = 3",
-     "x = 3 only"
+     "x = π/6 and 5π/6",
+     "x = π/12 only",
+     "x = π/12 and 11π/12"
     ],
-    "why": "The derivative 3x² − 3 is zero at ±1."
+    "why": "2x runs from 0 to 2π, so 2x is π/6 or 5π/6. A student who answers π/6 and 5π/6 forgot to halve."
    },
    {
-    "question": "What does Section C of English ask for?",
-    "right": "An analysis of how an unseen text persuades",
+    "question": "General question: A $20,000 loan charges 6% a year, worked out monthly. The payment is $400 a month. What is owed after one payment?",
+    "right": "$19,700",
     "wrong": [
-     "A creative story",
-     "A summary of a novel"
+     "$18,800",
+     "$19,600",
+     "$20,800"
     ],
-    "why": "It is about argument and language."
+    "why": "One month’s interest is 0.5%, or $100. Then $400 is paid. A student who answers $20,800 added a full year’s interest."
+   },
+   {
+    "question": "A Section C answer says, “The writer uses a rhetorical question and statistics.” What is missing?",
+    "right": "How each one is meant to make this audience think or feel",
+    "wrong": [
+     "Whether the student agrees with the writer, and the reasons why",
+     "More names of techniques",
+     "A summary of the whole article"
+    ],
+    "why": "The task is to analyse how the text persuades. Naming a technique is only the start."
+   },
+   {
+    "question": "What must a student use in English Section B?",
+    "right": "The framework, its title and at least one stimulus",
+    "wrong": [
+     "A quotation from the Section A text",
+     "All of the stimulus material",
+     "Any topic they have prepared"
+    ],
+    "why": "A learnt piece that ignores the title or stimulus does not do what is asked."
+   },
+   {
+    "question": "The topic is “Power always corrupts in this text.” Which opening idea is strongest?",
+    "right": "Power corrupts those who fear losing it, but others resist it",
+    "wrong": [
+     "Power is an important theme in the text",
+     "I agree that power always corrupts, as many people have shown",
+     "The text was written at a time of change"
+    ],
+    "why": "It takes a clear position and tests the word “always”. The others leave nothing to argue."
+   },
+   {
+    "question": "A Year 12 student does all Exam 2 practice with the CAS in its normal mode. What do you say?",
+    "right": "Practise in the restricted mode the exam requires",
+    "wrong": [
+     "That is fine, as long as they switch in the week of the exam",
+     "Stop using CAS completely",
+     "Buy another model"
+    ],
+    "why": "The rule starts in 2027. Exam day is a bad time to find that a familiar function is missing."
+   },
+   {
+    "question": "A student does well on Methods Exam 2 papers but poorly on Exam 1. What do you work on?",
+    "right": "Regular short practice by hand, with exact answers",
+    "wrong": [
+     "More Exam 2 papers",
+     "Learning the whole formula sheet by heart, with timed tests",
+     "Faster use of the calculator"
+    ],
+    "why": "Exam 1 has no calculator, so algebra, exact values and calculus by hand decide it."
    }
-  ]
+  ],
+  "revision": 2
  },
  {
   "id": "course-prim",
   "title": "Foundation: primary",
   "summary": "Kindergarten or Prep to Year 6",
-  "minutes": 10,
+  "minutes": 20,
   "section": "work",
   "course": {
    "states": "Australia"
@@ -1136,6 +2341,9 @@
       "Lessons follow the school curriculum in the child’s state."
      ],
      [
+      "Find the child’s real level first. It may be above or below their school year."
+     ],
+     [
       "Ask the child to explain the steps, not only give the answer."
      ],
      [
@@ -1147,7 +2355,99 @@
     ]
    },
    {
-    "heading": "Common gaps to watch for",
+    "heading": "A lesson that works",
+    "kind": "table",
+    "rows": [
+     [
+      "Part",
+      "What you do"
+     ],
+     [
+      "Start",
+      "Two or three quick questions on last week’s idea"
+     ],
+     [
+      "Teach",
+      "One new idea, with something to see or hold"
+     ],
+     [
+      "Do it together",
+      "Solve one aloud, with the children giving each step"
+     ],
+     [
+      "On their own",
+      "Four or five questions that get harder. Walk around and watch how they work"
+     ],
+     [
+      "Finish",
+      "Each child tells you one thing they learnt or found hard"
+     ]
+    ]
+   },
+   {
+    "heading": "What matters most at each stage",
+    "kind": "table",
+    "rows": [
+     [
+      "Years",
+      "Maths",
+      "English"
+     ],
+     [
+      "First year to Year 2",
+      "Counting, tens and ones, adding and taking away within 20, then 100",
+      "Sounds and letters, reading aloud, full sentences"
+     ],
+     [
+      "Years 3 and 4",
+      "Times tables, larger numbers, simple fractions, time",
+      "Reading for meaning, paragraphs, common spelling rules"
+     ],
+     [
+      "Years 5 and 6",
+      "Fractions, decimals, percentages, area, problems with several steps",
+      "What a writer suggests, planning, varied sentences, punctuation"
+     ]
+    ]
+   },
+   {
+    "heading": "Common gaps in maths",
+    "kind": "table",
+    "rows": [
+     [
+      "You see",
+      "The gap",
+      "Teach"
+     ],
+     [
+      "31 written for thirteen",
+      "Place value",
+      "Tens and ones they can hold"
+     ],
+     [
+      "40 − 18 = 38",
+      "Regrouping in subtraction",
+      "Break a ten into ones, with blocks"
+     ],
+     [
+      "0.12 said to be more than 0.3",
+      "Decimals read as whole numbers",
+      "A number line or money"
+     ],
+     [
+      "1/4 said to be more than 1/2",
+      "A bigger bottom number seen as a bigger fraction",
+      "Fold two equal strips of paper"
+     ],
+     [
+      "Adding every number in a word problem",
+      "Not picturing the story",
+      "Draw it, then say what is asked"
+     ]
+    ]
+   },
+   {
+    "heading": "Common gaps in English",
     "kind": "table",
     "rows": [
      [
@@ -1155,16 +2455,72 @@
       "Teach"
      ],
      [
-      "31 written for thirteen",
-      "Place value, with tens and ones they can hold"
-     ],
-     [
       "“s-h-i-p” for ship",
       "That “sh” is one sound"
      ],
      [
+      "Reads well but cannot say what happened",
+      "Stop after each paragraph and retell it"
+     ],
+     [
+      "“runing” or “makeing”",
+      "When to double a letter, and when to drop the e"
+     ],
+     [
       "A paragraph of facts with no main idea",
       "A topic sentence, then supporting details"
+     ],
+     [
+      "One very long sentence joined by “and”",
+      "Read it aloud and hear where it should stop"
+     ]
+    ]
+   },
+   {
+    "heading": "Worked example: finding the real problem",
+    "kind": "text",
+    "rows": [
+     [
+      "A Year 4 child writes 306 − 128 = 222. Do not just mark it wrong. Ask, “Show me how you did the ones.”"
+     ],
+     [
+      "The child says, “8 take away 6 is 2.” Now you know: they always take the smaller digit from the larger."
+     ],
+     [
+      "Go back to an easier one, 36 − 18, with blocks. Let them see there are not enough ones, and break a ten."
+     ],
+     [
+      "Then return to 306 − 128 and let them explain it to you. The answer is 178."
+     ]
+    ]
+   },
+   {
+    "heading": "Worked example: a harder question on the same idea",
+    "kind": "text",
+    "rows": [
+     [
+      "The class is finding the area of rectangles. One child has finished."
+     ],
+     [
+      "Do not give ten more of the same. Ask, “A rectangle has an area of 24 square centimetres. What could its perimeter be? How many answers can you find?”"
+     ],
+     [
+      "It is the same idea, turned around, and it makes the child search in an organised way."
+     ]
+    ]
+   },
+   {
+    "heading": "When to tell the centre admin",
+    "kind": "list",
+    "rows": [
+     [
+      "A child is far above or below the class after two or three lessons."
+     ],
+     [
+      "The same difficulty stays after you have taught it in different ways."
+     ],
+     [
+      "A child seems unable to see the board, hear you or settle. Describe what you see, and never suggest a diagnosis."
      ]
     ]
    }
@@ -1172,57 +2528,113 @@
   "sources": [],
   "quiz": [
    {
-    "question": "A child has the right answer but cannot explain it. What do you do?",
-    "right": "Ask them to show or draw the steps",
+    "question": "A child says 0.35 is more than 0.4 “because 35 is more than 4”. What helps most?",
+    "right": "Write 0.4 as 0.40, and place both on a number line",
     "wrong": [
-     "Move on, it is correct",
-     "Mark it wrong"
+     "Teach them that the longer decimal is always the smaller one",
+     "Ask them to learn the rule by heart",
+     "Give them more decimals to add"
     ],
-    "why": "Check the idea before moving on."
+    "why": "They are reading decimals as whole numbers. The idea that longer means smaller is wrong too: 0.45 is more than 0.4."
    },
    {
-    "question": "Two students finish early. What do you give them?",
-    "right": "A harder question on the same topic",
+    "question": "A child writes 52 − 37 = 25. What did they do?",
+    "right": "Took the smaller digit from the larger in each column",
     "wrong": [
-     "Another page of the same work",
-     "Free time on a phone"
+     "Added the two numbers when they should have subtracted",
+     "Forgot the tens column",
+     "Counted back one too many"
     ],
-    "why": "Depth beats more of the same."
+    "why": "7 − 2 is 5 and 5 − 3 is 2. They need to break a ten into ones. The answer is 15."
    },
    {
-    "question": "A child writes 31 for thirteen. What do they need?",
-    "right": "Place value",
+    "question": "A child writes 1/2 + 1/3 = 2/5. What do you do first?",
+    "right": "Show with paper strips that 2/5 is less than 1/2",
     "wrong": [
-     "Neater handwriting",
-     "Times tables"
+     "Give them the rule for a common denominator",
+     "Mark it wrong and move on to the next one, to keep pace",
+     "Let them check it on a calculator"
     ],
-    "why": "The tens and ones are swapped."
+    "why": "Adding something to a half cannot give less than a half. Once they see that, the rule makes sense."
    },
    {
-    "question": "Which is larger, 2/3 or 3/5?",
-    "right": "2/3",
+    "question": "What is 24 ÷ 6 × 2, and why?",
+    "right": "8, because you divide and multiply from left to right",
     "wrong": [
-     "3/5",
-     "They are equal"
+     "2, because you multiply first",
+     "8, because you always start with the largest number and go down",
+     "2, because you work from right to left"
     ],
-    "why": "10/15 is more than 9/15."
+    "why": "Division and multiplication have equal rank. A child who answers 2 thinks multiplication always comes first."
    },
    {
-    "question": "What is the first year of school called?",
-    "right": "Kindergarten in NSW, Prep in Victoria",
+    "question": "Year 6 question: A square has a perimeter of 36 cm. A rectangle has the same area and is 3 cm wide. What is the rectangle’s perimeter?",
+    "right": "60 cm",
     "wrong": [
-     "Prep in NSW, Kindergarten in Victoria",
-     "Year 1 in both states"
+     "36 cm",
+     "54 cm",
+     "81 cm"
     ],
-    "why": "Use the right name with families."
+    "why": "The square’s side is 9 cm and its area 81 cm². The rectangle is 27 cm long. A child who answers 36 thinks equal area means equal perimeter."
+   },
+   {
+    "question": "A Year 3 child reads aloud smoothly but cannot say what happened. What do you try?",
+    "right": "Stop after each paragraph and ask them to retell it",
+    "wrong": [
+     "Move them to a harder book",
+     "Have them read the same page again, faster and louder",
+     "Give them more spelling words"
+    ],
+    "why": "Saying the words is not the same as understanding them. Short stops make the child think about meaning."
+   },
+   {
+    "question": "A child writes “I hopped it would rain” and means “hoped”. What do you teach?",
+    "right": "Drop the e in hope to make hoped, and double the p in hop to make hopped",
+    "wrong": [
+     "Always double the last letter before -ed, as in hopped and stopped",
+     "Never double the letter before -ed",
+     "Write “hoped” ten times"
+    ],
+    "why": "Teach the pair together, because the difference is the lesson: hope, hoped and hop, hopped."
+   },
+   {
+    "question": "A child writes, “I seen him yesterday.” Which correction is right?",
+    "right": "“I saw him”, or “I have seen him” without “yesterday”",
+    "wrong": [
+     "“I have seen him yesterday”",
+     "“I seened him yesterday”",
+     "“I had saw him yesterday”"
+    ],
+    "why": "“Seen” needs “have”, and “have seen” does not go with a finished time such as yesterday."
+   },
+   {
+    "question": "A Year 4 child is stuck on 36 × 7 because they do not know 6 × 7. What is the best plan?",
+    "right": "A few minutes of table facts each lesson, and a grid to help with 36 × 7 now",
+    "wrong": [
+     "Only times tables in every lesson until each one is perfect, then go back to 36 × 7",
+     "Leave multiplication until Year 5",
+     "Let them use a calculator from now on"
+    ],
+    "why": "Close the gap little by little, and keep the child working at their year’s ideas."
+   },
+   {
+    "question": "One child finishes far ahead of the others. What do you give them?",
+    "right": "A harder question on the same idea, such as finding a missing number",
+    "wrong": [
+     "Ten more of the same kind",
+     "The first pages of next term’s topic, to work through alone",
+     "Time to help tidy the room"
+    ],
+    "why": "Going deeper keeps the child with the class and shows if they really understand."
    }
-  ]
+  ],
+  "revision": 2
  },
  {
   "id": "course-high",
   "title": "Foundation: high school",
   "summary": "Years 7 to 12",
-  "minutes": 10,
+  "minutes": 20,
   "section": "work",
   "course": {
    "states": "Australia"
@@ -1236,13 +2648,189 @@
       "Lessons follow the school curriculum in the student’s state."
      ],
      [
+      "Start from the student’s school topic, and mend the older gap behind it."
+     ],
+     [
       "Test a wrong rule with small numbers, so the student sees why it fails."
      ],
      [
-      "In essays: make a point, give evidence, then explain how it supports the argument."
+      "Never write any part of a school assessment for a student."
+     ]
+    ]
+   },
+   {
+    "heading": "A lesson that works",
+    "kind": "table",
+    "rows": [
+     [
+      "Part",
+      "What you do"
      ],
      [
-      "Never write any part of a school assessment for a student."
+      "Start",
+      "Ask what school is teaching now, and try one question from it"
+     ],
+     [
+      "Teach",
+      "One method, and why it works"
+     ],
+     [
+      "Practise",
+      "Easy, usual, then exam level. Ask for full working"
+     ],
+     [
+      "Finish",
+      "The student writes one thing to remember, and what to practise at home"
+     ]
+    ]
+   },
+   {
+    "heading": "What matters most at each stage",
+    "kind": "table",
+    "rows": [
+     [
+      "Years",
+      "Maths",
+      "English"
+     ],
+     [
+      "7 and 8",
+      "Negative numbers, fractions, ratio, first algebra",
+      "Paragraphs with evidence, and reading for what is implied"
+     ],
+     [
+      "9 and 10",
+      "Equations, graphs, Pythagoras and trigonometry, probability",
+      "Essays with an argument, and how language works on a reader"
+     ],
+     [
+      "11 and 12",
+      "The student’s own course, and past papers that fit the current syllabus",
+      "Answering the exact question, under time"
+     ]
+    ]
+   },
+   {
+    "heading": "Wrong rules students believe",
+    "kind": "table",
+    "rows": [
+     [
+      "The student writes",
+      "Show them",
+      "The truth"
+     ],
+     [
+      "(a + b)² = a² + b²",
+      "a = 1 and b = 2 give 9, not 5",
+      "a² + 2ab + b²"
+     ],
+     [
+      "2x + 3 = 5x",
+      "x = 2 gives 7, not 10",
+      "Only like terms can be added"
+     ],
+     [
+      "−3² = 9",
+      "The square belongs to the 3 only",
+      "−9, but (−3)² is 9"
+     ],
+     [
+      "(x + 6) ÷ 6 = x",
+      "x = 6 gives 2, not 6",
+      "Both parts must be divided"
+     ],
+     [
+      "1/x + 1/y = 1/(x + y)",
+      "x = y = 2 gives 1, not 1/4",
+      "(x + y)/(xy)"
+     ]
+    ]
+   },
+   {
+    "heading": "Essays: from weak to strong",
+    "kind": "table",
+    "rows": [
+     [
+      "You see",
+      "Teach"
+     ],
+     [
+      "The plot retold",
+      "A point first, then the evidence, then how it proves the point"
+     ],
+     [
+      "A quotation left on its own",
+      "One sentence on what its words suggest"
+     ],
+     [
+      "“This shows the theme”",
+      "Name the theme, and say what the text says about it"
+     ],
+     [
+      "Every paragraph sounds the same",
+      "A first sentence that moves the argument on"
+     ]
+    ]
+   },
+   {
+    "heading": "Worked example: maths",
+    "kind": "text",
+    "rows": [
+     [
+      "A student solves (x − 2)(x − 3) = 6 and writes x − 2 = 6 or x − 3 = 6."
+     ],
+     [
+      "Ask, “If two numbers multiply to give 0, what must be true? Is that so for 6?” The rule works only for 0."
+     ],
+     [
+      "Expand and move everything to one side: x² − 5x + 6 = 6, so x² − 5x = 0."
+     ],
+     [
+      "Factorise: x(x − 5) = 0, so x is 0 or 5. Check both: (−2)(−3) = 6 and (3)(2) = 6."
+     ]
+    ]
+   },
+   {
+    "heading": "Worked example: English",
+    "kind": "text",
+    "rows": [
+     [
+      "Weak: “Mr Lee is lonely. ‘He set two cups on the table.’ This shows he is lonely.”"
+     ],
+     [
+      "Ask, “Why two cups? Who is the second one for?”"
+     ],
+     [
+      "Better: “By setting out two cups when he lives alone, Mr Lee keeps acting as if his wife might return.”"
+     ],
+     [
+      "The question did the work. The student found the idea and wrote the sentence."
+     ]
+    ]
+   },
+   {
+    "heading": "Working with teenagers",
+    "kind": "table",
+    "rows": [
+     [
+      "You see",
+      "Do this"
+     ],
+     [
+      "“I’m just bad at maths”",
+      "Find one lost mark that was a single step, and fix it together"
+     ],
+     [
+      "Homework not done",
+      "Ask privately what got in the way, and set the most important part"
+     ],
+     [
+      "One-word answers",
+      "Let them write or point first, then talk"
+     ],
+     [
+      "Stress before exams",
+      "Make a short plan for the week, and tell the centre admin if you are worried"
      ]
     ]
    }
@@ -1250,51 +2838,107 @@
   "sources": [],
   "quiz": [
    {
-    "question": "Expand (x + 3)(x − 5).",
-    "right": "x² − 2x − 15",
+    "question": "A student writes √(9 + 16) = 3 + 4. How do you show the mistake?",
+    "right": "Work out both sides: √25 is 5, not 7",
     "wrong": [
-     "x² + 2x − 15",
-     "x² − 15"
+     "Tell them to use a calculator for roots",
+     "Say that roots can never be split",
+     "Give them ten more roots to practise"
     ],
-    "why": "−5x + 3x = −2x."
+    "why": "Testing with numbers lets the student see it. Roots can be split over multiplication, so “never” would be wrong too."
    },
    {
-    "question": "A student says (a + b)² = a² + b². How do you show the error?",
-    "right": "Try a = 1 and b = 2",
+    "question": "A student solves x² = 5x by dividing by x and gets x = 5. What have they lost?",
+    "right": "x = 0, because you cannot divide by something that may be zero",
     "wrong": [
-     "Tell them to memorise the rule",
-     "Give them a calculator"
+     "x = −5, because of the square",
+     "Nothing, because 5 is the only answer",
+     "x = 1, because x ÷ x is 1"
     ],
-    "why": "9 is not 5. The 2ab is missing."
+    "why": "Move everything to one side: x(x − 5) = 0. That gives both answers."
    },
    {
-    "question": "An essay retells the plot. What do you teach?",
-    "right": "Point, evidence, then explanation",
+    "question": "Student question: Solve 7 − 2x > 15.",
+    "right": "x < −4",
     "wrong": [
-     "Longer sentences",
-     "More quotes"
+     "x > −4",
+     "x < 4",
+     "x > 4"
     ],
-    "why": "The argument matters, not the story."
+    "why": "−2x > 8, and dividing by a negative number turns the sign around. Test x = −5: 7 + 10 is 17, which is more than 15."
    },
    {
-    "question": "A student has not done the homework. What do you do?",
-    "right": "Ask privately what got in the way",
+    "question": "Student question: Which line passes through (2, 3) and is perpendicular to y = 2x + 1?",
+    "right": "y = −½x + 4",
     "wrong": [
-     "Tell the class",
-     "Ignore it"
+     "y = −½x + 3",
+     "y = 2x − 1",
+     "y = ½x + 2"
     ],
-    "why": "Note it, and set the most important part."
+    "why": "The gradients multiply to give −1, so it is −½. A student who answers y = −½x + 3 used the 3 as the intercept."
    },
    {
-    "question": "Where do you check a Year 12 exam format?",
-    "right": "NESA for HSC, VCAA for VCE",
+    "question": "Student question: After a 15% discount a bag costs $68. What was the first price?",
+    "right": "$80",
     "wrong": [
-     "A student forum",
-     "Last year’s notes"
+     "$57.80",
+     "$78.20",
+     "$83"
     ],
-    "why": "Always use the official source."
+    "why": "$68 is 85% of the first price, and 68 ÷ 0.85 is 80. A student who answers $78.20 added 15% of the sale price."
+   },
+   {
+    "question": "Five houses sold for $600,000, $620,000, $640,000, $660,000 and $2,000,000. Which gives the best idea of a usual price?",
+    "right": "The median, $640,000",
+    "wrong": [
+     "The mean, $904,000",
+     "The range, $1,400,000",
+     "The middle of the lowest and highest, $1,300,000"
+    ],
+    "why": "One very high price pulls the mean above four of the five houses. The median is not affected."
+   },
+   {
+    "question": "Which sentence analyses the text, rather than retelling it?",
+    "right": "By leaving the letter unopened, Mara shows she fears the truth more than the silence.",
+    "wrong": [
+     "Mara gets a letter and puts it in a drawer.",
+     "After that, Mara’s brother asks about the letter.",
+     "The letter appears in chapter three and again in chapter nine."
+    ],
+    "why": "It says what an action means. The others only say what happens, or where."
+   },
+   {
+    "question": "Which sentence is written correctly?",
+    "right": "The experiment failed, so the students tried again.",
+    "wrong": [
+     "The experiment failed, the students tried again.",
+     "The experiment failed, however the students tried again.",
+     "The experiment failed the students tried again."
+    ],
+    "why": "A comma alone cannot join two sentences, and “however” does not join them either."
+   },
+   {
+    "question": "A Year 9 student gets a low mark and says, “I’m just bad at maths.” What do you do?",
+    "right": "Find one lost mark that was a single step, and fix it together",
+    "wrong": [
+     "Tell them they are very clever",
+     "Give them easier work from now on",
+     "Say that maths is not for everyone"
+    ],
+    "why": "Proof that a mistake can be fixed does more than praise. Easier work would confirm what they fear."
+   },
+   {
+    "question": "A Year 10 student asks which maths course to take in Year 11. What do you say?",
+    "right": "Share what you see in their work, and point them to their school’s advice",
+    "wrong": [
+     "Take the hardest one, because it looks best",
+     "Take the easiest one, because a higher mark matters more than the course",
+     "Tell them which one, because you know them best"
+    ],
+    "why": "You can describe strengths and gaps. The choice belongs to the student, the family and the school."
    }
-  ]
+  ],
+  "revision": 2
  },
  {
   "id": "safety-nsw",
