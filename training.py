@@ -204,7 +204,8 @@ def load_modules(db) -> Dict[str, dict]:
     modules = {}
     for module_id, original in MODULES.items():
         row = changed.get(module_id)
-        module = {**copy.deepcopy(original), "live": original.get("live", True), "revision": 1, "pass_from": 1}
+        module = {**copy.deepcopy(original), "live": original.get("live", True),
+                  "revision": original.get("revision", 1), "pass_from": 1}
         if row:
             module.update(row.content, live=row.live, revision=row.revision, pass_from=row.pass_from)
         modules[module_id] = module
